@@ -5291,3 +5291,103 @@ fn test_serve_advertised_ip_parsers() {
     assert_eq!(win[1].0, "Tailscale");
     assert_eq!(win[1].1.to_string(), "100.101.5.9");
 }
+
+#[test]
+fn test_serve_grouped_request_log_coalescing_and_cap() {
+    use crate::serve::{coalesce_grouped_event, ServeEvent, ServeGroupedEvent};
+    use std::collections::VecDeque;
+    use std::time::{Duration, Instant};
+
+    let mut q: VecDeque<ServeGroupedEvent> = VecDeque::new();
+    let t0 = Instant::now();
+
+    let mk =
+        |client: &str, method: &str, path: &str, bytes: u64, status: u16, dur_ms: f64| ServeEvent {
+            ts: "02:40:00".to_string(),
+            client: client.to_string(),
+            method: method.to_string(),
+            path: path.to_string(),
+            bytes,
+            status,
+            duration_ms: dur_ms,
+        };
+
+    // 1. Handshake /__blip creates its own row
+    assert!(coalesce_grouped_event(
+        &mut q,
+        &mk("192.168.1.10", "GET", "/__blip", 180, 200, 0.4),
+        t0,
+        10
+    ));
+    assert_eq!(q.len(), 1);
+
+    // 2. Concurrent /__down from Client A and /__up from Client B coalesce into 2 distinct rows
+    assert!(coalesce_grouped_event(
+        &mut q,
+        &mk("192.168.1.10", "GET", "/__down", 50_000_000, 200, 120.0),
+        t0 + Duration::from_millis(200),
+        10
+    ));
+    assert!(coalesce_grouped_event(
+        &mut q,
+        &mk("100.84.12.5", "POST", "/__up", 16_000_000, 200, 80.0),
+        t0 + Duration::from_millis(250),
+        10
+    ));
+    // Subsequent chunks from both clients merge in-place (returns false)
+    assert!(!coalesce_grouped_event(
+        &mut q,
+        &mk("192.168.1.10", "GET", "/__down", 250_000_000, 200, 200.0),
+        t0 + Duration::from_millis(900),
+        10
+    ));
+    assert!(!coalesce_grouped_event(
+        &mut q,
+        &mk("100.84.12.5", "POST", "/__up", 16_000_000, 200, 90.0),
+        t0 + Duration::from_millis(950),
+        10
+    ));
+    assert_eq!(q.len(), 3);
+    assert_eq!(q[0].client, "100.84.12.5");
+    assert_eq!(q[0].count, 2);
+    assert_eq!(q[0].bytes, 32_000_000);
+    assert_eq!(q[1].client, "192.168.1.10");
+    assert_eq!(q[1].count, 2);
+    assert_eq!(q[1].bytes, 300_000_000);
+    assert!(q[1].wall_duration_ms() >= 700.0);
+
+    // 3. Errors (401/413/503) are NEVER merged into 200 rows or each other
+    assert!(coalesce_grouped_event(
+        &mut q,
+        &mk("192.168.1.10", "GET", "/__down", 0, 401, 150.0),
+        t0 + Duration::from_millis(1000),
+        10
+    ));
+    assert!(coalesce_grouped_event(
+        &mut q,
+        &mk("192.168.1.10", "GET", "/__down", 0, 401, 150.0),
+        t0 + Duration::from_millis(1200),
+        10
+    ));
+    assert_eq!(q.len(), 5);
+
+    // 4. Same client after > 5s merge window starts a fresh grouped row
+    assert!(coalesce_grouped_event(
+        &mut q,
+        &mk("192.168.1.10", "GET", "/__down", 50_000_000, 200, 100.0),
+        t0 + Duration::from_secs(10),
+        10
+    ));
+    assert_eq!(q.len(), 6);
+
+    // 5. Ring-buffer cap enforces strict O(1) bounded memory
+    for i in 0..25 {
+        coalesce_grouped_event(
+            &mut q,
+            &mk("192.168.1.99", "GET", "/__blip", 180, 200, 0.5),
+            t0 + Duration::from_secs(20 + i),
+            10,
+        );
+    }
+    assert_eq!(q.len(), 10);
+}

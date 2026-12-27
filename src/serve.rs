@@ -7,13 +7,13 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::Local;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap};
@@ -43,7 +43,10 @@ const MAX_HEADER_LINES: usize = 64;
 const DEFAULT_DOWN_BYTES: u64 = 25_000_000;
 const PAYLOAD_BUF_LEN: usize = 1024 * 1024; // 1 MB shared incompressible payload buffer
 const UPLOAD_DRAIN_BUF_LEN: usize = 256 * 1024;
-const MAX_RECENT_EVENTS: usize = 64;
+pub const MAX_RECENT_EVENTS: usize = 2_000;
+pub const MAX_GROUPED_EVENTS: usize = 2_000;
+const GROUP_MERGE_WINDOW: Duration = Duration::from_secs(5);
+const GROUP_LOOKBACK: usize = 8;
 
 static INCOMPRESSIBLE_PAYLOAD: OnceLock<Vec<u8>> = OnceLock::new();
 
@@ -224,6 +227,95 @@ pub struct ServeEvent {
     pub duration_ms: f64,
 }
 
+#[derive(Debug, Clone)]
+pub struct ServeGroupedEvent {
+    pub ts: String,
+    pub client: String,
+    pub method: String,
+    pub path: String,
+    pub bytes: u64,
+    pub status: u16,
+    pub count: u64,
+    pub first_started_at: Instant,
+    pub last_finished_at: Instant,
+    pub single_duration_ms: f64,
+}
+
+impl ServeGroupedEvent {
+    pub fn wall_duration_ms(&self) -> f64 {
+        if self.count <= 1 {
+            self.single_duration_ms
+        } else {
+            let span_ms = self
+                .last_finished_at
+                .saturating_duration_since(self.first_started_at)
+                .as_secs_f64()
+                * 1000.0;
+            span_ms.max(self.single_duration_ms)
+        }
+    }
+}
+
+pub(crate) fn is_groupable_event(ev: &ServeEvent) -> bool {
+    ev.status == 200 && (ev.path == "/__down" || ev.path == "/__up")
+}
+
+/// Coalesce consecutive `200 OK` `/__down` or `/__up` transfer chunks from the same client
+/// within `GROUP_MERGE_WINDOW` into a single live-updating summary row while keeping
+/// handshakes (`/__blip`) and errors (`401`, `413`, `503`, `405`) as distinct rows.
+/// Returns `true` when a new row was pushed to front, `false` when merged into an existing row.
+pub(crate) fn coalesce_grouped_event(
+    q: &mut VecDeque<ServeGroupedEvent>,
+    ev: &ServeEvent,
+    now: Instant,
+    max_len: usize,
+) -> bool {
+    let dur = Duration::from_secs_f64((ev.duration_ms / 1000.0).max(0.0));
+    let started_at = now.checked_sub(dur).unwrap_or(now);
+
+    if is_groupable_event(ev) {
+        for row in q.iter_mut().take(GROUP_LOOKBACK) {
+            if row.client == ev.client
+                && row.method == ev.method
+                && row.path == ev.path
+                && row.status == ev.status
+                && now.saturating_duration_since(row.last_finished_at) <= GROUP_MERGE_WINDOW
+            {
+                row.ts = ev.ts.clone();
+                row.bytes = row.bytes.saturating_add(ev.bytes);
+                row.count = row.count.saturating_add(1);
+                if started_at < row.first_started_at {
+                    row.first_started_at = started_at;
+                }
+                if now > row.last_finished_at {
+                    row.last_finished_at = now;
+                }
+                if ev.duration_ms > row.single_duration_ms {
+                    row.single_duration_ms = ev.duration_ms;
+                }
+                return false;
+            }
+        }
+    }
+
+    if q.len() >= max_len && max_len > 0 {
+        q.pop_back();
+    }
+    q.push_front(ServeGroupedEvent {
+        ts: ev.ts.clone(),
+        client: ev.client.clone(),
+        method: ev.method.clone(),
+        path: ev.path.clone(),
+        bytes: ev.bytes,
+        status: ev.status,
+        count: 1,
+        first_started_at: started_at,
+        last_finished_at: now,
+        single_duration_ms: ev.duration_ms,
+    });
+    true
+}
+
 pub struct ServeStats {
     pub started_at: Instant,
     pub active_connections: AtomicUsize,
@@ -234,7 +326,10 @@ pub struct ServeStats {
     pub rejected_limit: AtomicU64,
     pub bytes_sent: AtomicU64,
     pub bytes_received: AtomicU64,
+    pub raw_event_seq: AtomicU64,
+    pub grouped_event_seq: AtomicU64,
     pub recent_events: Mutex<VecDeque<ServeEvent>>,
+    pub grouped_events: Mutex<VecDeque<ServeGroupedEvent>>,
     event_tx: Mutex<Option<mpsc::Sender<ServeEvent>>>,
 }
 
@@ -250,22 +345,38 @@ impl ServeStats {
             rejected_limit: AtomicU64::new(0),
             bytes_sent: AtomicU64::new(0),
             bytes_received: AtomicU64::new(0),
-            recent_events: Mutex::new(VecDeque::with_capacity(MAX_RECENT_EVENTS)),
+            raw_event_seq: AtomicU64::new(0),
+            grouped_event_seq: AtomicU64::new(0),
+            recent_events: Mutex::new(VecDeque::with_capacity(256)),
+            grouped_events: Mutex::new(VecDeque::with_capacity(256)),
             event_tx: Mutex::new(event_tx),
         }
     }
 
     fn record_event(&self, ev: ServeEvent) {
+        let now = Instant::now();
+        if let Ok(mut g) = self.grouped_events.lock() {
+            if coalesce_grouped_event(&mut g, &ev, now, MAX_GROUPED_EVENTS) {
+                self.grouped_event_seq.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         if let Ok(mut q) = self.recent_events.lock() {
             if q.len() >= MAX_RECENT_EVENTS {
                 q.pop_back();
             }
             q.push_front(ev.clone());
+            self.raw_event_seq.fetch_add(1, Ordering::Relaxed);
         }
         if let Ok(guard) = self.event_tx.lock() {
             if let Some(ref tx) = *guard {
                 let _ = tx.send(ev);
             }
+        }
+    }
+
+    fn disable_event_stream(&self) {
+        if let Ok(mut guard) = self.event_tx.lock() {
+            *guard = None;
         }
     }
 }
@@ -345,6 +456,13 @@ impl BlipServer {
 
     pub fn take_event_rx(&mut self) -> Option<mpsc::Receiver<ServeEvent>> {
         self.event_rx.take()
+    }
+
+    /// Drop the streaming channel when consumers read bounded ring buffers directly (TUI mode),
+    /// ensuring zero unbounded channel growth across long-lived servers.
+    pub fn disable_event_stream(&mut self) {
+        self.stats.disable_event_stream();
+        self.event_rx = None;
     }
 
     pub fn stop(&mut self) {
@@ -1081,6 +1199,17 @@ fn format_bytes_human(bytes: u64) -> String {
     }
 }
 
+fn format_duration_human(ms: f64) -> String {
+    if ms >= 60_000.0 {
+        let secs = (ms / 1000.0).round() as u64;
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else if ms >= 1_000.0 {
+        format!("{:.2} s", ms / 1000.0)
+    } else {
+        format!("{ms:.1} ms")
+    }
+}
+
 fn format_uptime(d: Duration) -> String {
     let secs = d.as_secs();
     let h = secs / 3600;
@@ -1394,6 +1523,11 @@ struct ServeTuiState {
     privacy: bool,
     no_color: bool,
     unit: SpeedUnit,
+    grouped_view: bool,
+    selected_idx: usize,
+    scroll_offset: usize,
+    last_seen_seq: u64,
+    last_vis_h: usize,
     last_sample_at: Instant,
     last_sent: u64,
     last_recv: u64,
@@ -1405,6 +1539,65 @@ struct ServeTuiState {
     up_samples: Vec<f64>,
 }
 
+impl ServeTuiState {
+    fn active_seq(&self, stats: &ServeStats) -> u64 {
+        if self.grouped_view {
+            stats.grouped_event_seq.load(Ordering::Relaxed)
+        } else {
+            stats.raw_event_seq.load(Ordering::Relaxed)
+        }
+    }
+
+    fn active_len(&self, stats: &ServeStats) -> usize {
+        if self.grouped_view {
+            stats.grouped_events.lock().map(|q| q.len()).unwrap_or(0)
+        } else {
+            stats.recent_events.lock().map(|q| q.len()).unwrap_or(0)
+        }
+    }
+
+    /// Maintain live auto-follow at row 0, or freeze the user's reading position when scrolled down
+    /// as new rows arrive at the top.
+    fn sync_scroll_for_new_events(&mut self, cur_seq: u64, total_len: usize) {
+        let added = cur_seq.saturating_sub(self.last_seen_seq) as usize;
+        if added > 0 {
+            if self.selected_idx > 0 || self.scroll_offset > 0 {
+                let max_idx = total_len.saturating_sub(1);
+                self.selected_idx = self.selected_idx.saturating_add(added).min(max_idx);
+                self.scroll_offset = self.scroll_offset.saturating_add(added).min(max_idx);
+            }
+            self.last_seen_seq = cur_seq;
+        }
+        self.clamp_viewport(total_len);
+    }
+
+    fn clamp_viewport(&mut self, total_len: usize) {
+        if total_len == 0 {
+            self.selected_idx = 0;
+            self.scroll_offset = 0;
+            return;
+        }
+        let max_idx = total_len - 1;
+        if self.selected_idx > max_idx {
+            self.selected_idx = max_idx;
+        }
+        let vis_h = self.last_vis_h.max(1);
+        if self.selected_idx < self.scroll_offset {
+            self.scroll_offset = self.selected_idx;
+        } else if self.selected_idx >= self.scroll_offset + vis_h {
+            self.scroll_offset = self.selected_idx + 1 - vis_h;
+        }
+        let max_scroll = total_len.saturating_sub(vis_h);
+        if self.scroll_offset > max_scroll {
+            self.scroll_offset = max_scroll;
+        }
+    }
+
+    fn is_paused(&self) -> bool {
+        self.selected_idx > 0 || self.scroll_offset > 0
+    }
+}
+
 fn run_serve_tui(cfg: ServeConfig) -> i32 {
     let mut server = match BlipServer::start(cfg.clone()) {
         Ok(s) => s,
@@ -1413,6 +1606,7 @@ fn run_serve_tui(cfg: ServeConfig) -> i32 {
             return 1;
         }
     };
+    server.disable_event_stream();
     let stop = server.stop_flag();
     let _ = ctrlc::set_handler(move || {
         stop.store(true, Ordering::Relaxed);
@@ -1447,6 +1641,11 @@ fn run_serve_tui(cfg: ServeConfig) -> i32 {
         privacy: cfg.privacy,
         no_color: cfg.no_color,
         unit: SpeedUnit::Auto,
+        grouped_view: true,
+        selected_idx: 0,
+        scroll_offset: 0,
+        last_seen_seq: 0,
+        last_vis_h: 10,
         last_sample_at: Instant::now(),
         last_sent: 0,
         last_recv: 0,
@@ -1499,10 +1698,14 @@ fn run_serve_tui(cfg: ServeConfig) -> i32 {
                 ui.last_sample_at = now;
             }
 
+            let cur_seq = ui.active_seq(&stats);
+            let total_len = ui.active_len(&stats);
+            ui.sync_scroll_for_new_events(cur_seq, total_len);
+
             terminal.draw(|f| {
                 render_serve_tui(
                     f,
-                    &ui,
+                    &mut ui,
                     &cfg,
                     &stats,
                     addr,
@@ -1516,10 +1719,63 @@ fn run_serve_tui(cfg: ServeConfig) -> i32 {
             if event::poll(Duration::from_millis(40))? {
                 if let Event::Key(key) = event::read()? {
                     if key.kind == KeyEventKind::Press {
+                        let total_len = ui.active_len(&stats);
+                        let max_idx = total_len.saturating_sub(1);
+                        let page = ui.last_vis_h.max(1);
+                        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                         match key.code {
                             KeyCode::Char('q' | 'Q') | KeyCode::Esc => {
                                 stop_check.store(true, Ordering::Relaxed);
                                 break;
+                            }
+                            KeyCode::Char('c') if ctrl => {
+                                stop_check.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            KeyCode::Up | KeyCode::Char('k') => {
+                                ui.selected_idx = ui.selected_idx.saturating_sub(1);
+                                ui.clamp_viewport(total_len);
+                            }
+                            KeyCode::Down | KeyCode::Char('j') => {
+                                if total_len > 0 {
+                                    ui.selected_idx = (ui.selected_idx + 1).min(max_idx);
+                                    ui.clamp_viewport(total_len);
+                                }
+                            }
+                            KeyCode::PageUp => {
+                                ui.selected_idx = ui.selected_idx.saturating_sub(page);
+                                ui.clamp_viewport(total_len);
+                            }
+                            KeyCode::Char('u') if ctrl => {
+                                ui.selected_idx = ui.selected_idx.saturating_sub(page);
+                                ui.clamp_viewport(total_len);
+                            }
+                            KeyCode::PageDown => {
+                                if total_len > 0 {
+                                    ui.selected_idx = (ui.selected_idx + page).min(max_idx);
+                                    ui.clamp_viewport(total_len);
+                                }
+                            }
+                            KeyCode::Char('d') if ctrl => {
+                                if total_len > 0 {
+                                    ui.selected_idx = (ui.selected_idx + page).min(max_idx);
+                                    ui.clamp_viewport(total_len);
+                                }
+                            }
+                            KeyCode::Home | KeyCode::Char('g') => {
+                                ui.selected_idx = 0;
+                                ui.scroll_offset = 0;
+                                ui.last_seen_seq = ui.active_seq(&stats);
+                            }
+                            KeyCode::End | KeyCode::Char('G') => {
+                                ui.selected_idx = max_idx;
+                                ui.clamp_viewport(total_len);
+                            }
+                            KeyCode::Char('v' | 'V') => {
+                                ui.grouped_view = !ui.grouped_view;
+                                ui.selected_idx = 0;
+                                ui.scroll_offset = 0;
+                                ui.last_seen_seq = ui.active_seq(&stats);
                             }
                             KeyCode::Char('c' | 'C') => {
                                 ui.theme = next_theme(&ui.theme).to_string();
@@ -1554,7 +1810,7 @@ fn run_serve_tui(cfg: ServeConfig) -> i32 {
 #[allow(clippy::too_many_arguments)]
 fn render_serve_tui(
     f: &mut Frame,
-    ui: &ServeTuiState,
+    ui: &mut ServeTuiState,
     cfg: &ServeConfig,
     stats: &ServeStats,
     addr: SocketAddr,
@@ -1845,24 +2101,134 @@ fn render_serve_tui(
         colors.up,
     );
 
-    // 3. Recent Requests Log Table
-    let log_block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(border_type)
-        .padding(Padding::horizontal(1))
-        .border_style(Style::default().fg(colors.muted))
-        .title(Span::styled(
+    // 3. Recent Requests Log Table (smart grouped bursts or bounded raw ring buffer, scrollable)
+    let est_vis_h = root[2].height.saturating_sub(3) as usize;
+    ui.last_vis_h = est_vis_h.max(1);
+
+    // Copy ONLY the visible window from the bounded ring buffer (O(vis_h) per frame, zero full clones)
+    struct DisplayLogRow {
+        ts: String,
+        client: String,
+        method: String,
+        endpoint: String,
+        bytes: u64,
+        duration_ms: f64,
+        status: u16,
+    }
+    let (total_rows, total_ever, page_rows): (usize, u64, Vec<DisplayLogRow>) = if ui.grouped_view {
+        let total_ever = stats.grouped_event_seq.load(Ordering::Relaxed);
+        if let Ok(q) = stats.grouped_events.lock() {
+            let n = q.len();
+            ui.clamp_viewport(n);
+            let slice = q
+                .iter()
+                .skip(ui.scroll_offset)
+                .take(ui.last_vis_h)
+                .map(|g| {
+                    let ep = if g.count > 1 {
+                        to_ascii(&format!("{} ×{}", g.path, g.count))
+                    } else {
+                        g.path.clone()
+                    };
+                    DisplayLogRow {
+                        ts: g.ts.clone(),
+                        client: g.client.clone(),
+                        method: g.method.clone(),
+                        endpoint: ep,
+                        bytes: g.bytes,
+                        duration_ms: g.wall_duration_ms(),
+                        status: g.status,
+                    }
+                })
+                .collect();
+            (n, total_ever, slice)
+        } else {
+            (0, total_ever, Vec::new())
+        }
+    } else {
+        let total_ever = stats.raw_event_seq.load(Ordering::Relaxed);
+        if let Ok(q) = stats.recent_events.lock() {
+            let n = q.len();
+            ui.clamp_viewport(n);
+            let slice = q
+                .iter()
+                .skip(ui.scroll_offset)
+                .take(ui.last_vis_h)
+                .map(|ev| DisplayLogRow {
+                    ts: ev.ts.clone(),
+                    client: ev.client.clone(),
+                    method: ev.method.clone(),
+                    endpoint: ev.path.clone(),
+                    bytes: ev.bytes,
+                    duration_ms: ev.duration_ms,
+                    status: ev.status,
+                })
+                .collect();
+            (n, total_ever, slice)
+        } else {
+            (0, total_ever, Vec::new())
+        }
+    };
+
+    let mode_lbl = if ui.grouped_view { "Grouped" } else { "Raw" };
+    let title_sep = if use_unicode() { " · " } else { " | " };
+    let mut log_title_spans = vec![
+        Span::styled(
             " RECENT REQUESTS ",
             Style::default()
                 .fg(colors.white)
                 .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(title_sep, Style::default().fg(colors.muted)),
+        Span::styled(
+            format!("[V] {mode_lbl} "),
+            Style::default()
+                .fg(colors.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if ui.is_paused() && total_rows > 0 {
+        log_title_spans.push(Span::styled(title_sep, Style::default().fg(colors.muted)));
+        log_title_spans.push(Span::styled(
+            "PAUSED ([Home] Live) ",
+            Style::default()
+                .fg(colors.warn)
+                .add_modifier(Modifier::BOLD),
         ));
+    }
+
+    let mut log_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .padding(Padding::horizontal(1))
+        .border_style(Style::default().fg(if ui.is_paused() && total_rows > 0 {
+            colors.accent
+        } else {
+            colors.muted
+        }))
+        .title(Line::from(log_title_spans));
+
+    if total_rows > 0 {
+        let start_row = (ui.scroll_offset + 1).min(total_rows);
+        let end_row = (ui.scroll_offset + page_rows.len()).min(total_rows);
+        let cap_note = if total_ever as usize > total_rows {
+            format!(" (last {total_rows} of {total_ever})")
+        } else {
+            String::new()
+        };
+        let pos_txt = to_ascii(&format!(" {start_row}–{end_row} / {total_rows}{cap_note} "));
+        log_block = log_block.title_top(
+            Line::from(Span::styled(pos_txt, Style::default().fg(colors.muted)))
+                .alignment(Alignment::Right),
+        );
+    }
+
     let log_inner = log_block.inner(root[2]);
     f.render_widget(log_block, root[2]);
 
     if log_inner.height >= 2 {
         let hdr = format!(
-            "{:<10}  {:<18}  {:<5}  {:<10}  {:>10}  {:>9}  {}",
+            "{:<9} {:<16} {:<5} {:<14} {:>9} {:>9}  {}",
             "Time", "Client", "Verb", "Endpoint", "Size", "Duration", "Status"
         );
         f.render_widget(
@@ -1875,13 +2241,8 @@ fn render_serve_tui(
             Rect::new(log_inner.x, log_inner.y, log_inner.width, 1),
         );
 
-        let events: Vec<ServeEvent> = stats
-            .recent_events
-            .lock()
-            .map(|q| q.iter().cloned().collect())
-            .unwrap_or_default();
         let vis_h = log_inner.height.saturating_sub(1) as usize;
-        if events.is_empty() {
+        if page_rows.is_empty() {
             let mut wait_lines: Vec<Line<'static>> = Vec::new();
             for (lbl, cmd) in &client_hints {
                 wait_lines.push(Line::from(vec![
@@ -1904,49 +2265,62 @@ fn render_serve_tui(
                 Rect::new(log_inner.x, log_inner.y + 1, log_inner.width, avail_h),
             );
         } else {
-            for (idx, ev) in events.iter().take(vis_h).enumerate() {
-                let client_disp = if ui.privacy {
+            let show_selection = ui.is_paused() || total_rows > vis_h;
+            for (idx, ev) in page_rows.iter().take(vis_h).enumerate() {
+                let abs_idx = ui.scroll_offset + idx;
+                let selected = show_selection && abs_idx == ui.selected_idx;
+                let client_disp: String = if ui.privacy {
                     MASK_VISUAL.to_string()
                 } else {
-                    ev.client.chars().take(18).collect()
+                    ev.client.chars().take(16).collect()
                 };
+                let ep_disp: String = ev.endpoint.chars().take(14).collect();
+                let dur_disp = format_duration_human(ev.duration_ms);
                 let st_col = if ev.status < 400 {
                     colors.down
                 } else {
                     colors.warn
                 };
-                let line = Line::from(vec![
-                    Span::styled(
-                        format!("{:<10}  ", ev.ts),
-                        Style::default().fg(colors.muted),
+                let bg = if selected {
+                    Some(colors.select_bg)
+                } else {
+                    None
+                };
+                let mk_st = |fg: ratatui::style::Color, bold: bool| -> Style {
+                    let mut s = Style::default().fg(fg);
+                    if let Some(b) = bg {
+                        s = s.bg(b);
+                    }
+                    if bold {
+                        s = s.add_modifier(Modifier::BOLD);
+                    }
+                    s
+                };
+                let row_cells = [
+                    (format!("{:<9} ", ev.ts), mk_st(colors.muted, false)),
+                    (format!("{client_disp:<16} "), mk_st(colors.white, selected)),
+                    (format!("{:<5} ", ev.method), mk_st(colors.accent, false)),
+                    (format!("{ep_disp:<14} "), mk_st(colors.white, selected)),
+                    (
+                        format!("{:>9} ", format_bytes_human(ev.bytes)),
+                        mk_st(colors.muted, false),
                     ),
-                    Span::styled(
-                        format!("{client_disp:<18}  "),
-                        Style::default().fg(colors.white),
-                    ),
-                    Span::styled(
-                        format!("{:<5}  ", ev.method),
-                        Style::default().fg(colors.accent),
-                    ),
-                    Span::styled(
-                        format!("{:<10}  ", ev.path.chars().take(10).collect::<String>()),
-                        Style::default().fg(colors.white),
-                    ),
-                    Span::styled(
-                        format!("{:>10}  ", format_bytes_human(ev.bytes)),
-                        Style::default().fg(colors.muted),
-                    ),
-                    Span::styled(
-                        format!("{:>6.1} ms  ", ev.duration_ms),
-                        Style::default().fg(colors.muted),
-                    ),
-                    Span::styled(
-                        ev.status.to_string(),
-                        Style::default().fg(st_col).add_modifier(Modifier::BOLD),
-                    ),
-                ]);
+                    (format!("{dur_disp:>9}  "), mk_st(colors.muted, false)),
+                    (ev.status.to_string(), mk_st(st_col, true)),
+                ];
+                let used_w: usize = row_cells.iter().map(|(s, _)| s.chars().count()).sum();
+                let mut spans: Vec<Span<'static>> = row_cells
+                    .into_iter()
+                    .map(|(s, st)| Span::styled(s, st))
+                    .collect();
+                if selected && (log_inner.width as usize) > used_w {
+                    spans.push(Span::styled(
+                        " ".repeat((log_inner.width as usize) - used_w),
+                        Style::default().bg(colors.select_bg),
+                    ));
+                }
                 f.render_widget(
-                    Paragraph::new(line),
+                    Paragraph::new(Line::from(spans)),
                     Rect::new(
                         log_inner.x,
                         log_inner.y + 1 + idx as u16,
@@ -1958,13 +2332,22 @@ fn render_serve_tui(
         }
     }
 
-    // 4. Footer
-    let priv_lbl = if ui.privacy {
-        "P Privacy (ON)"
+    // 4. Footer (responsive for 80-col and wide terminals)
+    let footer = if area.width >= 96 {
+        let priv_lbl = if ui.privacy {
+            "P Privacy (ON)"
+        } else {
+            "P Privacy"
+        };
+        to_ascii(&format!(
+            "↑↓/PgUp/PgDn Scroll   Home Live   V {mode_lbl}   {priv_lbl}   M Units   C Theme   Q Stop"
+        ))
     } else {
-        "P Privacy"
+        let priv_lbl = if ui.privacy { "P Priv(ON)" } else { "P Priv" };
+        to_ascii(&format!(
+            "↑↓ Scroll  Home Live  V {mode_lbl}  {priv_lbl}  M Unit  C Theme  Q Stop"
+        ))
     };
-    let footer = format!("{priv_lbl}   M Units   C Theme   Q / Esc Stop Server");
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
             footer,
