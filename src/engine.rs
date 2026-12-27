@@ -687,7 +687,7 @@ impl SpeedTestRunner {
                 {
                     call_req(true).map_err(|e| match *e {
                         ureq::Error::Status(401, _) => TestError::Permission(
-                            "HTTP 401 Unauthorized (pass --server-token or set BLIP_SERVER_TOKEN)"
+                            "HTTP 401 Unauthorized (pass --token <CODE> or set BLIP_SERVER_TOKEN)"
                                 .to_string(),
                         ),
                         ureq::Error::Status(403, _) => {
@@ -700,7 +700,7 @@ impl SpeedTestRunner {
                 Err(e) => match *e {
                     ureq::Error::Status(401, _) => {
                         return Err(TestError::Permission(
-                            "HTTP 401 Unauthorized (pass --server-token or set BLIP_SERVER_TOKEN)"
+                            "HTTP 401 Unauthorized (pass --token <CODE> or set BLIP_SERVER_TOKEN)"
                                 .to_string(),
                         ));
                     }
@@ -1335,7 +1335,7 @@ impl SpeedTestRunner {
                             let mut slot = err_slot.lock().unwrap();
                             if slot.is_none() {
                                 *slot = Some(TestError::Permission(
-                                    "HTTP 401 Unauthorized (pass --server-token or set BLIP_SERVER_TOKEN)"
+                                    "HTTP 401 Unauthorized (pass --token <CODE> or set BLIP_SERVER_TOKEN)"
                                         .to_string(),
                                 ));
                             }

@@ -16,7 +16,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Serialize;
@@ -1575,7 +1575,8 @@ fn render_serve_tui(
         f.render_widget(
             Paragraph::new(format!(
                 "blip --serve listening on http://{addr} (enlarge terminal or use --cli)"
-            )),
+            ))
+            .wrap(Wrap { trim: true }),
             area,
         );
         return;
@@ -1679,10 +1680,34 @@ fn render_serve_tui(
         format!("http://{addr}")
     };
     let client_hints = build_serve_client_hints(addr, cfg, lan_ip, tailscale_ip, ui.privacy);
-    let primary_cmd = client_hints
+    let profile_inner_w = hdr_cols[1].width.saturating_sub(4) as usize;
+    let primary_cmd_full = client_hints
         .first()
         .map(|(_, c)| c.clone())
         .unwrap_or_else(|| format!("blip --server http://{addr}"));
+    let primary_cmd = if 9 + primary_cmd_full.chars().count() <= profile_inner_w {
+        primary_cmd_full
+    } else {
+        // Compact form for narrow 80-col terminals (full command also appears in Recent Requests)
+        primary_cmd_full
+            .strip_prefix("blip --server ")
+            .unwrap_or(&primary_cmd_full)
+            .to_string()
+    };
+    let streams_text = if profile_inner_w >= 54 {
+        (
+            format!(
+                "{active} active / {peak} peak / {} max",
+                cfg.max_connections
+            ),
+            format!("   Cap: {} MB/req", cfg.max_request_mb),
+        )
+    } else {
+        (
+            format!("{active}/{peak}/{} cur/pk/max", cfg.max_connections),
+            format!("  Cap {} MB", cfg.max_request_mb),
+        )
+    };
     let profile_lines = vec![
         Line::from(vec![
             Span::styled("Listen   ", Style::default().fg(colors.muted)),
@@ -1704,17 +1729,8 @@ fn render_serve_tui(
         ]),
         Line::from(vec![
             Span::styled("Streams  ", Style::default().fg(colors.muted)),
-            Span::styled(
-                format!(
-                    "{active} active / {peak} peak / {} max",
-                    cfg.max_connections
-                ),
-                Style::default().fg(colors.white),
-            ),
-            Span::styled(
-                format!("   Cap: {} MB/req", cfg.max_request_mb),
-                Style::default().fg(colors.muted),
-            ),
+            Span::styled(streams_text.0, Style::default().fg(colors.white)),
+            Span::styled(streams_text.1, Style::default().fg(colors.muted)),
         ]),
         Line::from(vec![
             Span::styled("Requests ", Style::default().fg(colors.muted)),
@@ -1779,19 +1795,19 @@ fn render_serve_tui(
         }
         let (num, unit_str) = format_speed_parts(cur_mbps, ui.unit, false);
         let (p_num, p_unit) = format_speed_parts(peak_mbps, ui.unit, false);
+        let total_str = format_bytes_human(total_bytes);
+        let detail_txt = if inner.width >= 44 {
+            format!("   Peak {p_num} {p_unit}   Total {total_str}")
+        } else {
+            to_ascii(&format!(" · Pk {p_num} {p_unit} · {total_str}"))
+        };
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(
                     format!("{num} {unit_str}"),
                     Style::default().fg(col).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(
-                    format!(
-                        "   Peak {p_num} {p_unit}   Total {}",
-                        format_bytes_human(total_bytes)
-                    ),
-                    Style::default().fg(colors.muted),
-                ),
+                Span::styled(detail_txt, Style::default().fg(colors.muted)),
             ])),
             Rect::new(inner.x, inner.y, inner.width, 1),
         );
