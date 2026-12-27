@@ -409,6 +409,7 @@ blip --history --db /path/to.db     # Use a custom SQLite database
 | `--fastest` | `false` | Probe up to 10 candidate servers in parallel and pick the lowest-RTT healthy node (conflicts with `--server`) |
 | `--country COUNTRY` | — | Select a test server by country code or name (e.g., `BE`, `DE`, `Germany`) |
 | `--list-servers` | `false` | List available test servers (filter with `--country`, supports `--json`) and exit |
+| `--ca-cert PATH` | — | Path to a custom PEM CA certificate bundle (overrides `BLIP_CA_CERT` / `SSL_CERT_FILE`; OS system CAs are trusted by default) |
 | `--expect-edge IATA` | — | Warn on `stderr` and set `"edge_matched"` in JSON if Cloudflare edge IATA differs (e.g., `BOM`) |
 | `--install-desktop` | `false` | Install a Linux `.desktop` launcher (`~/.local/share/applications/blip.desktop`) and exit |
 | `--uninstall-desktop` | `false` | Remove the Linux `.desktop` launcher and exit |
@@ -454,6 +455,7 @@ Override the path with `BLIP_CONFIG`. Precedence is **CLI flag > env var > confi
   "color": true,
   "unicode": true,
   "db": "~/.blip/history.db",
+  "ca_cert": "~/.blip/custom-ca.pem",
   "update_interval": "24h",
   "theme": "default",
   "server": "cloudflare",
@@ -476,7 +478,7 @@ Override the path with `BLIP_CONFIG`. Precedence is **CLI flag > env var > confi
 }
 ```
 
-- `size`: `25`, `50`, or `100` • `duration`: `2`–`60`s • `streams`: `"auto"` or `1`–`16` • `max_bytes`: `10`–`10000` MB • `plan_down_mbps` / `plan_up_mbps`: `0.5`–`100000` Mbps (optional ISP plan speeds for saturation guard) • `update_interval`: seconds or `30s`/`15m`/`24h`/`7d` • `theme`: any built-in name (or `BLIP_THEME`).
+- `size`: `25`, `50`, or `100` • `duration`: `2`–`60`s • `streams`: `"auto"` or `1`–`16` • `max_bytes`: `10`–`10000` MB • `plan_down_mbps` / `plan_up_mbps`: `0.5`–`100000` Mbps (optional ISP plan speeds for saturation guard) • `ca_cert`: path to a custom PEM CA bundle (OS system CAs are trusted by default alongside bundled `webpki-roots`, plus `BLIP_CA_CERT` / `SSL_CERT_FILE`) • `update_interval`: seconds or `30s`/`15m`/`24h`/`7d` • `theme`: any built-in name (or `BLIP_THEME`).
 - Unknown or invalid keys are reported on `stderr` and skipped so a bad config never blocks `blip`.
 - Omitting `unicode` auto-detects (`TERM=dumb` → ASCII); `BLIP_NO_UNICODE=1` forces ASCII. `--no-privacy`, `--color`, and `--unicode` override config for a single run.
 
@@ -556,7 +558,7 @@ blip --doctor --offline  # skip DNS and endpoint probes
 | Boxes/bars render as `?` | Use `blip --no-unicode`, `install.sh --no-unicode`, or `BLIP_NO_UNICODE=1`. |
 | macOS blocks the binary | `xattr -d com.apple.quarantine "$(command -v blip)"` |
 | `unsupported ... architecture` | Build [from source](#from-source): `cargo install --git https://github.com/picogeeks/blip`. |
-| Test fails behind firewall/proxy | `blip` falls back automatically; try another `--server` or run `blip --doctor`. |
+| Test fails behind corporate proxy / private HTTPS CA | `blip` trusts OS system CAs by default; pass `--ca-cert /path/to/ca.pem` (or `SSL_CERT_FILE`) and run `blip --doctor` to verify TLS trust. |
 | History looks empty | Verify you're reading the same `--db` path you tested with. |
 
 ---

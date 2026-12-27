@@ -8,6 +8,7 @@ mod export;
 mod history;
 mod servers;
 mod theme;
+mod tls;
 mod tui;
 mod update;
 
@@ -79,6 +80,7 @@ fn main() {
         plan_down_mbps,
         plan_up_mbps,
         db: args.db.clone(),
+        ca_cert: args.ca_cert.clone(),
         privacy: if args.privacy {
             Some(true)
         } else if args.no_privacy {
@@ -108,6 +110,13 @@ fn main() {
     let settings = resolve_settings(&overrides, &config);
     set_unicode(settings.unicode);
 
+    if let Err(err) = crate::tls::init_tls(settings.ca_cert.as_deref()) {
+        if !args.doctor {
+            eprintln!("blip: invalid CA certificate: {err}");
+            std::process::exit(2);
+        }
+    }
+
     let preset_idx = size_preset_for_mb(settings.size);
 
     let as_json = args.json || args.format == Some(OutputFormat::Json);
@@ -117,7 +126,11 @@ fn main() {
     }
 
     if args.changelog {
-        std::process::exit(run_cli_changelog(as_json, settings.no_color, &settings.theme));
+        std::process::exit(run_cli_changelog(
+            as_json,
+            settings.no_color,
+            &settings.theme,
+        ));
     }
 
     if args.doctor {
@@ -258,7 +271,8 @@ fn main() {
         }
     };
 
-    if args.cli || args.simple || args.csv || args.json || args.format.is_some() || args.bufferbloat {
+    if args.cli || args.simple || args.csv || args.json || args.format.is_some() || args.bufferbloat
+    {
         let (selected_server, fastest_note) = resolve_selected_server();
         let format = resolve_cli_format(&args);
         let code = run_cli_test(

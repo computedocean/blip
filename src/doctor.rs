@@ -77,7 +77,7 @@ fn check_unicode() -> (&'static str, String) {
 }
 
 fn check_tls() -> (&'static str, String) {
-    ("ok", "rustls + webpki-roots bundled".to_string())
+    crate::tls::doctor_check()
 }
 
 fn check_dns(host: &str) -> (&'static str, String) {
@@ -96,7 +96,7 @@ fn check_dns(host: &str) -> (&'static str, String) {
 }
 
 fn check_endpoint() -> (&'static str, String) {
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::tls::agent_builder()
         .timeout(Duration::from_secs(5))
         .user_agent(USER_AGENT_BROWSER)
         .build();
