@@ -6250,8 +6250,13 @@ impl BlipTuiApp {
         border_type: BorderType,
     ) {
         let w = 74u16.min(area.width.saturating_sub(4));
-        let h = 18u16.min(area.height.saturating_sub(4));
-        let rect = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
+        let h = 15u16.min(area.height.saturating_sub(2));
+        let rect = Rect::new(
+            area.width.saturating_sub(w) / 2,
+            area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
         f.render_widget(Clear, rect);
 
         let title = if self.server_form.editing_id.is_some() {
@@ -6262,7 +6267,7 @@ impl BlipTuiApp {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(border_type)
-            .padding(Padding::new(2, 2, 1, 1))
+            .padding(Padding::horizontal(1))
             .border_style(Style::default().fg(colors.accent))
             .title(Span::styled(
                 title,
@@ -6309,9 +6314,10 @@ impl BlipTuiApp {
             ("Auth Token", token_disp, "optional (Bearer / X-Blip-Token)"),
         ];
 
+        let sep1_y = inner.y + inner.height - 4;
         for (idx, (label, val, hint)) in fields.iter().enumerate() {
-            let y = inner.y + idx as u16;
-            if y + 3 >= inner.y + inner.height {
+            let y = inner.y + 1 + idx as u16;
+            if y >= sep1_y {
                 break;
             }
             let focused = idx == self.server_form.field_idx;
@@ -6355,12 +6361,15 @@ impl BlipTuiApp {
             }
             f.render_widget(
                 Paragraph::new(Line::from(spans)),
-                Rect::new(inner.x, y, inner.width, 1),
+                Rect::new(inner.x + 1, y, inner.width.saturating_sub(2), 1),
             );
         }
 
-        let sep_y = inner.y + inner.height - 3;
-        render_bottom_sep_with_scroll(f, inner.x, sep_y, inner.width, 0, 1, 1, colors);
+        let rule = to_ascii(&"─".repeat(inner.width as usize));
+        f.render_widget(
+            Paragraph::new(rule.as_str()).style(Style::default().fg(colors.muted)),
+            Rect::new(inner.x, sep1_y, inner.width, 1),
+        );
 
         let ellipsize = |txt: &str, max_w: usize| -> String {
             let ascii = to_ascii(txt);
@@ -6375,55 +6384,46 @@ impl BlipTuiApp {
             }
         };
 
-        let status_y = inner.y + inner.height - 2;
-        let max_w = inner.width as usize;
-        if let Some(ref err) = self.server_form.error {
-            f.render_widget(
-                Paragraph::new(Span::styled(
-                    ellipsize(&format!("Error: {err}"), max_w),
-                    Style::default()
-                        .fg(colors.warn)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Rect::new(inner.x, status_y, inner.width, 1),
-            );
+        let status_y = inner.y + inner.height - 3;
+        let max_w = inner.width.saturating_sub(2) as usize;
+        let (status_txt, status_st) = if let Some(ref err) = self.server_form.error {
+            (
+                ellipsize(&format!("Error: {err}"), max_w),
+                Style::default()
+                    .fg(colors.warn)
+                    .add_modifier(Modifier::BOLD),
+            )
         } else if let Some((ref msg, ok)) = self.server_form.probe_status {
-            f.render_widget(
-                Paragraph::new(Span::styled(
-                    ellipsize(&format!("Probe: {msg}"), max_w),
-                    Style::default().fg(if ok { colors.down } else { colors.warn }),
-                )),
-                Rect::new(inner.x, status_y, inner.width, 1),
-            );
+            (
+                ellipsize(&format!("Probe: {msg}"), max_w),
+                Style::default().fg(if ok { colors.down } else { colors.warn }),
+            )
         } else {
-            f.render_widget(
-                Paragraph::new(Span::styled(
-                    ellipsize(
-                        "Saved atomically to ~/.blip/config.json (0600 perms)",
-                        max_w,
-                    ),
-                    Style::default().fg(colors.muted),
-                )),
-                Rect::new(inner.x, status_y, inner.width, 1),
-            );
-        }
-
-        let key_st = Style::default()
-            .fg(colors.accent)
-            .add_modifier(Modifier::BOLD);
-        let lbl_st = Style::default().fg(colors.muted);
-        let footer_line = Line::from(vec![
-            Span::styled(to_ascii("[Tab/↑↓]"), key_st),
-            Span::styled(" Field   ", lbl_st),
-            Span::styled("[Ctrl+T]", key_st),
-            Span::styled(" Test Probe   ", lbl_st),
-            Span::styled("[Enter]", key_st),
-            Span::styled(" Save   ", lbl_st),
-            Span::styled("[Esc]", key_st),
-            Span::styled(" Back", lbl_st),
-        ]);
+            (
+                ellipsize(
+                    "Saved atomically to ~/.blip/config.json (0600 perms)",
+                    max_w,
+                ),
+                Style::default().fg(colors.muted),
+            )
+        };
         f.render_widget(
-            Paragraph::new(footer_line).centered(),
+            Paragraph::new(Line::from(Span::styled(status_txt, status_st))).centered(),
+            Rect::new(inner.x + 1, status_y, inner.width.saturating_sub(2), 1),
+        );
+
+        let sep2_y = inner.y + inner.height - 2;
+        f.render_widget(
+            Paragraph::new(rule).style(Style::default().fg(colors.muted)),
+            Rect::new(inner.x, sep2_y, inner.width, 1),
+        );
+
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                to_ascii("Tab/↑↓ Field   Ctrl+T Test Probe   Enter Save   Esc Back"),
+                Style::default().fg(colors.muted),
+            )))
+            .centered(),
             Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
         );
     }
@@ -6436,22 +6436,27 @@ impl BlipTuiApp {
         border_type: BorderType,
     ) {
         let w = 92u16.min(area.width.saturating_sub(4));
-        let h = 24u16.min(area.height.saturating_sub(4));
-        let rect = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
+        let h = 24u16.min(area.height.saturating_sub(2));
+        let rect = Rect::new(
+            area.width.saturating_sub(w) / 2,
+            area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
         f.render_widget(Clear, rect);
 
-        let view_badge = if self.server_trusted_only {
-            " [TRUSTED] "
+        let view_title = if self.server_trusted_only {
+            " SERVER PICKER · TRUSTED "
         } else {
-            " [ALL] "
+            " SERVER PICKER · ALL "
         };
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(border_type)
-            .padding(Padding::new(2, 2, 1, 1))
+            .padding(Padding::horizontal(1))
             .border_style(Style::default().fg(colors.accent))
             .title(Span::styled(
-                format!(" SERVER PICKER{view_badge}"),
+                to_ascii(view_title),
                 Style::default()
                     .fg(colors.accent)
                     .add_modifier(Modifier::BOLD),
@@ -6459,7 +6464,7 @@ impl BlipTuiApp {
         let inner = block.inner(rect);
         f.render_widget(block, rect);
 
-        if inner.height < 8 {
+        if inner.height < 10 {
             return;
         }
 
@@ -6485,7 +6490,7 @@ impl BlipTuiApp {
             self.server_filter.clone()
         };
         let filter_line = Line::from(vec![
-            Span::styled("Filter: ", Style::default().fg(colors.muted)),
+            Span::styled(" Filter: ", Style::default().fg(colors.muted)),
             Span::styled(
                 filter_disp,
                 if self.server_filtering || !self.server_filter.is_empty() {
@@ -6520,8 +6525,14 @@ impl BlipTuiApp {
             Rect::new(inner.x, inner.y + 1, inner.width, 1),
         );
 
-        let bottom_rows: u16 = if self.server_filtering { 3 } else { 4 };
-        let list_h = inner.height.saturating_sub(2 + bottom_rows) as usize;
+        let rule = to_ascii(&"─".repeat(inner.width as usize));
+        f.render_widget(
+            Paragraph::new(rule.as_str()).style(Style::default().fg(colors.muted)),
+            Rect::new(inner.x, inner.y + 2, inner.width, 1),
+        );
+
+        let bottom_rows: u16 = if self.server_filtering { 4 } else { 5 };
+        let list_h = inner.height.saturating_sub(3 + bottom_rows) as usize;
         if self.server_selected_idx < self.server_scroll {
             self.server_scroll = self.server_selected_idx;
         } else if list_h > 0 && self.server_selected_idx >= self.server_scroll + list_h {
@@ -6531,10 +6542,10 @@ impl BlipTuiApp {
         if filtered.is_empty() && list_h > 0 {
             f.render_widget(
                 Paragraph::new(Span::styled(
-                    "No servers match that filter (press [V] to toggle view or Ctrl+U to clear)",
+                    " No servers match that filter (press V to toggle view or Ctrl+U to clear)",
                     Style::default().fg(colors.muted),
                 )),
-                Rect::new(inner.x, inner.y + 3, inner.width, 1),
+                Rect::new(inner.x, inner.y + 4, inner.width, 1),
             );
         } else {
             for (vis_idx, srv) in filtered
@@ -6645,16 +6656,16 @@ impl BlipTuiApp {
                 }
                 f.render_widget(
                     Paragraph::new(Line::from(spans)),
-                    Rect::new(inner.x, inner.y + 2 + vis_idx as u16, inner.width, 1),
+                    Rect::new(inner.x, inner.y + 3 + vis_idx as u16, inner.width, 1),
                 );
             }
         }
 
-        let sep_y = inner.y + inner.height - bottom_rows;
+        let sep1_y = inner.y + inner.height - bottom_rows;
         render_bottom_sep_with_scroll(
             f,
             inner.x,
-            sep_y,
+            sep1_y,
             inner.width,
             self.server_scroll,
             list_h,
@@ -6677,16 +6688,17 @@ impl BlipTuiApp {
 
         let sel_srv = filtered.get(self.server_selected_idx);
         let sel_is_custom = sel_srv.is_some_and(|s| s.trust == TrustTier::Custom);
-        let note_y = sep_y + 1;
-        let max_w = inner.width as usize;
+        let note_y = sep1_y + 1;
+        let max_w = inner.width.saturating_sub(2) as usize;
 
         if let Some((ref msg, is_err, _)) = self.server_modal_msg {
             f.render_widget(
-                Paragraph::new(Span::styled(
+                Paragraph::new(Line::from(Span::styled(
                     ellipsize(msg, max_w),
                     Style::default().fg(if is_err { colors.warn } else { colors.down }),
-                )),
-                Rect::new(inner.x, note_y, inner.width, 1),
+                )))
+                .centered(),
+                Rect::new(inner.x + 1, note_y, inner.width.saturating_sub(2), 1),
             );
         } else if let Some(sel) = sel_srv {
             let (note_txt, note_col) = if sel.is_download_only() {
@@ -6709,71 +6721,50 @@ impl BlipTuiApp {
                 )
             };
             f.render_widget(
-                Paragraph::new(Span::styled(
+                Paragraph::new(Line::from(Span::styled(
                     ellipsize(&note_txt, max_w),
                     Style::default().fg(note_col),
-                )),
-                Rect::new(inner.x, note_y, inner.width, 1),
+                )))
+                .centered(),
+                Rect::new(inner.x + 1, note_y, inner.width.saturating_sub(2), 1),
             );
         }
 
-        let key_st = Style::default()
-            .fg(colors.accent)
-            .add_modifier(Modifier::BOLD);
-        let lbl_st = Style::default().fg(colors.muted);
+        let sep2_y = sep1_y + 2;
+        f.render_widget(
+            Paragraph::new(rule).style(Style::default().fg(colors.muted)),
+            Rect::new(inner.x, sep2_y, inner.width, 1),
+        );
+
+        let muted_st = Style::default().fg(colors.muted);
         let dim_st = Style::default()
             .fg(colors.muted)
             .add_modifier(Modifier::DIM);
 
         if self.server_filtering {
-            let filter_footer = Line::from(vec![
-                Span::styled("[Enter]", key_st),
-                Span::styled(" Done   ", lbl_st),
-                Span::styled(to_ascii("[↑/↓]"), key_st),
-                Span::styled(" Move   ", lbl_st),
-                Span::styled("[Ctrl+U]", key_st),
-                Span::styled(" Clear   ", lbl_st),
-                Span::styled("[Esc]", key_st),
-                Span::styled(" Reset", lbl_st),
-            ]);
             f.render_widget(
-                Paragraph::new(filter_footer).centered(),
+                Paragraph::new(Line::from(Span::styled(
+                    to_ascii("Enter Done   ↑/↓ Move   Ctrl+U Clear   Esc Reset"),
+                    muted_st,
+                )))
+                .centered(),
                 Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
             );
         } else {
             let view_lbl = if self.server_trusted_only {
-                " All"
+                "V All"
             } else {
-                " Trusted"
+                "V Trusted"
             };
-            let row1 = Line::from(vec![
-                Span::styled("[Enter]", key_st),
-                Span::styled(" Select   ", lbl_st),
-                Span::styled("[/]", key_st),
-                Span::styled(" Filter   ", lbl_st),
-                Span::styled("[F]", key_st),
-                Span::styled(" Fastest   ", lbl_st),
-                Span::styled("[*]", key_st),
-                Span::styled(" Pin   ", lbl_st),
-                Span::styled("[V]", key_st),
-                Span::styled(view_lbl, lbl_st),
-            ]);
-            let edit_key_st = if sel_is_custom { key_st } else { dim_st };
-            let edit_lbl_st = if sel_is_custom { lbl_st } else { dim_st };
+            let row1 = format!("Enter Select   / Filter   F Fastest   * Pin   {view_lbl}");
+            let edit_st = if sel_is_custom { muted_st } else { dim_st };
             let row2 = Line::from(vec![
-                Span::styled("[A]", key_st),
-                Span::styled(" Add   ", lbl_st),
-                Span::styled("[E]", edit_key_st),
-                Span::styled(" Edit   ", edit_lbl_st),
-                Span::styled("[D]", edit_key_st),
-                Span::styled(" Delete   ", edit_lbl_st),
-                Span::styled("[R]", key_st),
-                Span::styled(" Refresh   ", lbl_st),
-                Span::styled("[Esc]", key_st),
-                Span::styled(" Close", lbl_st),
+                Span::styled("A Add   ", muted_st),
+                Span::styled("E Edit   D Delete", edit_st),
+                Span::styled("   R Refresh   Esc Close", muted_st),
             ]);
             f.render_widget(
-                Paragraph::new(row1).centered(),
+                Paragraph::new(Line::from(Span::styled(row1, muted_st))).centered(),
                 Rect::new(inner.x, inner.y + inner.height - 2, inner.width, 1),
             );
             f.render_widget(
