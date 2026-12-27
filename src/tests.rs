@@ -2809,6 +2809,7 @@ fn test_bounded_http_response_reads() {
         while !stop_bg.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let mut req_buf = [0u8; 2048];
                     let n = stream.read(&mut req_buf).unwrap_or(0);
@@ -3497,7 +3498,8 @@ fn test_pick_fastest_server_mock_offline() {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut sock, _)) => {
-                        let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+                        let _ = sock.set_nonblocking(false);
+                        let _ = sock.set_read_timeout(Some(Duration::from_millis(1000)));
                         std::thread::spawn(move || {
                             let mut buf = [0u8; 2048];
                             // Handle warmup + timed request on keep-alive connection.
@@ -3925,6 +3927,7 @@ fn test_detect_url_provider_mock_http_offline() {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let h = handler.clone();
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                         let mut buf = [0u8; 2048];
@@ -4027,6 +4030,7 @@ fn test_download_only_engine_run_skips_upload_offline() {
                     let tok = token_bg.clone();
                     let data = payload.clone();
                     std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                         let mut buf = [0u8; 4096];
@@ -4278,6 +4282,7 @@ fn test_pinned_servers_trusted_filter_and_fastest_trust_scope() {
                 match listener.accept() {
                     Ok((mut s, _)) => {
                         std::thread::spawn(move || {
+                            let _ = s.set_nonblocking(false);
                             let mut buf = [0u8; 512];
                             let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
                             while let Ok(n) = s.read(&mut buf) {
