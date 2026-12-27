@@ -53,7 +53,7 @@ For the exact mathematical formulas and algorithms `blip` runs, see [`docs/metho
 - **UDP & STUN (RFC 5389):**
   *User Datagram Protocol* — lightweight, connectionless packets with no built-in retransmission (used for voice/video calls, gaming, WireGuard VPNs, QUIC/HTTP3, and telecom capacity tests like IETF RFC 9097). On Cloudflare endpoints, `blip` sends pure-Rust RFC 5389 UDP STUN Binding probes (`200` / `400` idle packets plus background loaded UDP probes) to measure real data-plane packet loss.
 - **TLS (`TLS 1.3`, `rustls`, CA Certificates):**
-  *Transport Layer Security* — encrypts traffic between client and server (`HTTPS`). `blip` bundles `rustls` + root **CA** (Certificate Authority) certificates directly inside the binary so it works identically across OSes without system OpenSSL.
+  *Transport Layer Security* — encrypts traffic between client and server (`HTTPS`). `blip` uses pure-Rust `rustls` (zero OpenSSL dependency), trusts your **OS system CA store** by default alongside bundled `webpki-roots` fallback for minimal containers, and supports private PEM CA bundles via `--ca-cert`, `BLIP_CA_CERT`, or `SSL_CERT_FILE` while always enforcing strict certificate and hostname verification.
 - **HTTP Keep-Alive & TTFB (Time to First Byte):**
   **Keep-Alive** reuses an already-open TCP/TLS connection across requests so ping measurements reflect pure network round-trip time instead of setup overhead. **TTFB** is how long a server takes to send back the very first byte after receiving a request.
 - **Connection Waterfall:**
@@ -95,7 +95,7 @@ For the exact mathematical formulas and algorithms `blip` runs, see [`docs/metho
 - **Webhook:**
   An automated HTTP `POST` notification sent to another service (Discord, Slack, ntfy, Gotify, PagerDuty) when an event occurs (such as a speed drop or outage).
 - **SSRF (Server-Side Request Forgery):**
-  A security vulnerability where an application is tricked into sending HTTP requests to unintended internal addresses (like `169.254.169.254` cloud metadata or private admin panels). Important to guard against when adding webhook or custom-server features.
+  A security vulnerability where an application is tricked into sending HTTP requests to unintended internal addresses (like `169.254.169.254` cloud metadata or private admin panels). `blip` enforces DNS-level Anti-SSRF protection and HTTPS-only standard port checks across remote `verified` and `community` server catalogs (blocking loopback, RFC 1918, CGNAT, link-local, and IPv6 ULA targets), while keeping explicit user-defined `custom` endpoints unrestricted for private LAN/homelab testing.
 - **SemVer (Semantic Versioning — `MAJOR.MINOR.PATCH`):**
   Versioning convention where `PATCH` (`0.10.1`) is backwards-compatible bug fixes, `MINOR` (`0.11.0`) adds backwards-compatible features, and `MAJOR` (`1.0.0` → `2.0.0`) signals breaking changes to CLI flags or JSON schemas.
 - **SBOM & SLSA:**

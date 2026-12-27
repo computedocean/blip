@@ -5391,3 +5391,68 @@ fn test_serve_grouped_request_log_coalescing_and_cap() {
     }
     assert_eq!(q.len(), 10);
 }
+
+#[test]
+fn test_per_phase_timings_full_and_download_only() {
+    use crate::engine::{SpeedTestRunner, TestOptions};
+    use crate::serve::{BlipServer, ServeConfig};
+    use crate::servers::{resolve_server_with_options, ServerKindHint, ServerResolveOptions};
+
+    let mut srv = BlipServer::start(ServeConfig {
+        bind: "127.0.0.1:0".to_string(),
+        token: None,
+        max_connections: 32,
+        max_request_mb: 100,
+        ..ServeConfig::default()
+    })
+    .unwrap();
+    let url = format!("http://{}", srv.addr());
+    let spec = resolve_server_with_options(
+        Some(&url),
+        None,
+        &[],
+        &ServerResolveOptions {
+            kind: ServerKindHint::Blip,
+            allow_network_probe: false,
+            ..ServerResolveOptions::default()
+        },
+    )
+    .unwrap();
+
+    let full = SpeedTestRunner::new()
+        .run_test_with_options(
+            &spec,
+            TestOptions {
+                duration_secs: 2,
+                streams: Some(1),
+                max_down_bytes: 20_000_000,
+                max_up_bytes: 8_000_000,
+                explicit_max_bytes: true,
+                ..TestOptions::default()
+            },
+        )
+        .expect("full loopback run should pass");
+    assert!(full.timings.down_elapsed_s > 0.0);
+    assert!(full.timings.up_elapsed_s > 0.0);
+    assert!(full.timings.down_steady_secs >= 0.0);
+    assert!(full.timings.up_steady_secs >= 0.0);
+
+    let dl_only = SpeedTestRunner::new()
+        .run_test_with_options(
+            &spec,
+            TestOptions {
+                duration_secs: 2,
+                streams: Some(1),
+                max_down_bytes: 10_000_000,
+                explicit_max_bytes: true,
+                download_only: true,
+                ..TestOptions::default()
+            },
+        )
+        .expect("download-only loopback run should pass");
+    assert!(dl_only.timings.down_elapsed_s > 0.0);
+    assert_eq!(dl_only.timings.up_elapsed_s, 0.0);
+    assert_eq!(dl_only.timings.up_steady_secs, 0.0);
+
+    srv.stop();
+}

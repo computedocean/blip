@@ -11,12 +11,15 @@ All bandwidth caps, TCP congestion control (CUBIC/BBR), queueing delay (bloated
 FIFO vs. fq_codel SQM), and packet drops happen 100% inside the Linux kernel
 network stack (with TSO/GSO/GRO disabled so `tc` shapes real 1500B frames).
 
-Inside `blip_srv`, a zero-throttling keep-alive HTTP/1.1 LibreSpeed server runs
-alongside `iperf3 -s` (ground-truth raw TCP throughput) and optional `irtt server`
-(ground-truth UDP RTT/loss). Inside `blip_cli`, `blip`, `iperf3`, `librespeed-cli`,
-and `irtt` are benchmarked over the EXACT same virtual wire.
+Inside `blip_srv`, the native Rust `blip --serve` HTTP/1.1 server (port `5210`,
+capable of 10+ Gbps over `veth`) runs alongside `iperf3 -s` (ground-truth raw
+TCP throughput), optional `irtt server` (ground-truth UDP RTT/loss), and a
+lightweight LibreSpeed server (port `8080`) for `librespeed-cli` and legacy
+baseline binaries. Inside `blip_cli`, `blip`, `iperf3`, `librespeed-cli`, and
+`irtt` are benchmarked over the EXACT same virtual wire.
 
-Requires: Linux with root/`sudo`, `ip` (iproute2), `tc`, and `iperf3`.
+Requires: Linux with root/`sudo` (`CAP_NET_ADMIN`), kernel `sch_htb`,
+`sch_fq_codel`, and `sch_netem`, plus `ip` (iproute2), `tc`, and `iperf3`.
 Optional: `ethtool`, `librespeed-cli`, `irtt`.
 """
 
@@ -45,6 +48,9 @@ DEFAULT_BLIP_BIN = REPO_ROOT / "target" / "release" / "blip"
 NS_CLI = "blip_cli"
 NS_RTR = "blip_rtr"
 NS_SRV = "blip_srv"
+NS_PREFLIGHT = "blip_preflight"
+BLIP_SERVE_PORT = 5210
+LIBRESPEED_PORT = 8080
 
 
 @dataclass(frozen=True)
@@ -59,11 +65,14 @@ class KernelProfile:
     bfifo_limit_kb: int = 1200  # ~200-400 ms of real kernel queue at 25-50 Mbps
     duration_s: int = 8
     bufferbloat_mode: bool = False
+    iperf_streams: int = 4
+    requires_native_server: bool = False
     expect_bloat_min_ms: float | None = None
     expect_bloat_max_ms: float | None = None
     expect_loss_min_pct: float | None = None
     expect_loss_max_pct: float | None = None
     throughput_tol_vs_iperf_pct: float = 18.0
+    max_inflation_vs_iperf_pct: float | None = None
 
 
 PROFILES: list[KernelProfile] = [
@@ -84,6 +93,20 @@ PROFILES: list[KernelProfile] = [
         rtt_ms=40.0,
         qdisc="fq_codel",
         expect_bloat_max_ms=45.0,
+    ),
+    KernelProfile(
+        name="kernel-2500m-20ms-fqcodel",
+        description="2.5/2.5 Gbps, 20 ms RTT, fq_codel SQM — multi-gigabit zero-inflation validation vs iperf3 -P 16",
+        down_mbps=2500.0,
+        up_mbps=2500.0,
+        rtt_ms=20.0,
+        qdisc="fq_codel",
+        duration_s=8,
+        iperf_streams=16,
+        requires_native_server=True,
+        expect_bloat_max_ms=50.0,
+        throughput_tol_vs_iperf_pct=20.0,
+        max_inflation_vs_iperf_pct=10.0,
     ),
     KernelProfile(
         name="kernel-50m-20ms-bloated-fifo",
@@ -116,17 +139,105 @@ def sh(cmd: list[str], check: bool = True, timeout: int = 30) -> subprocess.Comp
 
 
 def cleanup_namespaces() -> None:
-    for ns in (NS_CLI, NS_RTR, NS_SRV):
+    for ns in (NS_CLI, NS_RTR, NS_SRV, NS_PREFLIGHT):
         subprocess.run(["ip", "netns", "delete", ns], capture_output=True)
 
 
-def disable_offloads(ns: str, dev: str) -> None:
+def preflight_check() -> tuple[bool, str]:
+    """Verify Linux kernel capabilities and tc qdiscs (ip netns, sch_htb, sch_fq_codel, sch_netem)
+    before mutating production namespaces so unsupported sandboxes/containers/WSL2 exit cleanly."""
+    if platform.system() != "Linux":
+        return (
+            False,
+            "stage2_netem.py requires Linux with kernel `tc netem` and `ip netns` "
+            "(macOS/Windows do not support Linux tc).\n"
+            "Run this inside Linux CI (GitHub Actions ubuntu-latest) or a Linux VM with sudo.",
+        )
+    if os.geteuid() != 0:
+        return (
+            False,
+            "stage2_netem.py requires root / CAP_NET_ADMIN privileges (run with sudo or "
+            "`docker run --cap-add=NET_ADMIN`).",
+        )
+    missing_bins = [req for req in ("ip", "tc", "iperf3") if not shutil.which(req)]
+    if missing_bins:
+        return (
+            False,
+            f"Missing required tool(s): {', '.join(missing_bins)} "
+            "(install with `sudo apt-get install -y iproute2 iperf3 ethtool`).",
+        )
+
+    # Probe netns creation + kernel qdiscs (htb, fq_codel, netem) inside a throwaway namespace
+    subprocess.run(["ip", "netns", "delete", NS_PREFLIGHT], capture_output=True)
+    try:
+        r_ns = sh(["ip", "netns", "add", NS_PREFLIGHT], check=False)
+        if r_ns.returncode != 0:
+            err = (r_ns.stderr or r_ns.stdout).strip()
+            return (
+                False,
+                f"Cannot create Linux network namespace (`ip netns add`): {err}\n"
+                "Ensure CAP_NET_ADMIN is granted (e.g. `sudo` or `docker run --cap-add=NET_ADMIN --privileged`).",
+            )
+        sh(["ip", "netns", "exec", NS_PREFLIGHT, "ip", "link", "set", "lo", "up"], check=False)
+
+        qdisc_probes = [
+            (
+                "sch_htb",
+                ["ip", "netns", "exec", NS_PREFLIGHT, "tc", "qdisc", "replace", "dev", "lo", "root", "handle", "1:", "htb", "default", "10"],
+                "sudo modprobe sch_htb",
+            ),
+            (
+                "sch_fq_codel",
+                ["ip", "netns", "exec", NS_PREFLIGHT, "tc", "qdisc", "replace", "dev", "lo", "root", "fq_codel"],
+                "sudo modprobe sch_fq_codel",
+            ),
+            (
+                "sch_netem",
+                ["ip", "netns", "exec", NS_PREFLIGHT, "tc", "qdisc", "replace", "dev", "lo", "root", "netem", "delay", "1ms"],
+                "sudo modprobe sch_netem",
+            ),
+        ]
+        for mod_name, probe_cmd, fix_hint in qdisc_probes:
+            res = sh(probe_cmd, check=False)
+            if res.returncode != 0:
+                err = (res.stderr or res.stdout).strip()
+                return (
+                    False,
+                    f"Linux kernel qdisc `{mod_name}` is unavailable in this environment: {err}\n"
+                    f"Hint: On full Linux kernels run `{fix_hint}` (on minimal containers or WSL2, "
+                    "enable CONFIG_NET_SCH_HTB / CONFIG_NET_SCH_FQ_CODEL / CONFIG_NET_SCH_NETEM or run on a standard Linux VM/CI runner).",
+                )
+        return (True, "")
+    finally:
+        subprocess.run(["ip", "netns", "delete", NS_PREFLIGHT], capture_output=True)
+
+
+def set_offloads(ns: str, dev: str, enabled: bool) -> None:
     if not shutil.which("ethtool"):
         return
+    state = "on" if enabled else "off"
     subprocess.run(
-        ["ip", "netns", "exec", ns, "ethtool", "-K", dev, "tso", "off", "gso", "off", "gro", "off"],
+        ["ip", "netns", "exec", ns, "ethtool", "-K", dev, "tso", state, "gso", state, "gro", state],
         capture_output=True,
     )
+
+
+def tune_tcp_buffers() -> None:
+    """Raise kernel TCP socket buffer ceilings (16 MB) so 2.5 Gbps x 20 ms BDP (6.25 MB)
+    never stalls on default 212 KB / 6 MB socket buffers."""
+    host_sysctls = [
+        "net.core.rmem_max=16777216",
+        "net.core.wmem_max=16777216",
+    ]
+    ns_sysctls = [
+        "net.ipv4.tcp_rmem=4096 262144 16777216",
+        "net.ipv4.tcp_wmem=4096 262144 16777216",
+    ]
+    for kv in host_sysctls:
+        subprocess.run(["sysctl", "-q", "-w", kv], capture_output=True)
+    for ns in (NS_CLI, NS_RTR, NS_SRV):
+        for kv in host_sysctls + ns_sysctls:
+            subprocess.run(["ip", "netns", "exec", ns, "sysctl", "-q", "-w", kv], capture_output=True)
 
 
 def setup_topology() -> None:
@@ -147,30 +258,33 @@ def setup_topology() -> None:
 
     # Addressing & routing
     sh(["ip", "netns", "exec", NS_CLI, "ip", "addr", "add", "10.201.1.2/24", "dev", "veth-c0"])
-    sh(["ip", "netns", "exec", NS_CLI, "ip", "link", "set", "veth-c0", "up"])
+    sh(["ip", "netns", "exec", NS_CLI, "ip", "link", "set", "veth-c0", "txqueuelen", "10000", "up"])
     sh(["ip", "netns", "exec", NS_CLI, "ip", "route", "add", "default", "via", "10.201.1.1"])
 
     sh(["ip", "netns", "exec", NS_RTR, "ip", "addr", "add", "10.201.1.1/24", "dev", "veth-rc"])
-    sh(["ip", "netns", "exec", NS_RTR, "ip", "link", "set", "veth-rc", "up"])
+    sh(["ip", "netns", "exec", NS_RTR, "ip", "link", "set", "veth-rc", "txqueuelen", "10000", "up"])
     sh(["ip", "netns", "exec", NS_RTR, "ip", "addr", "add", "10.201.2.1/24", "dev", "veth-rs"])
-    sh(["ip", "netns", "exec", NS_RTR, "ip", "link", "set", "veth-rs", "up"])
+    sh(["ip", "netns", "exec", NS_RTR, "ip", "link", "set", "veth-rs", "txqueuelen", "10000", "up"])
     sh(["ip", "netns", "exec", NS_RTR, "sysctl", "-q", "-w", "net.ipv4.ip_forward=1"])
 
     sh(["ip", "netns", "exec", NS_SRV, "ip", "addr", "add", "10.201.2.2/24", "dev", "veth-s0"])
-    sh(["ip", "netns", "exec", NS_SRV, "ip", "link", "set", "veth-s0", "up"])
+    sh(["ip", "netns", "exec", NS_SRV, "ip", "link", "set", "veth-s0", "txqueuelen", "10000", "up"])
     sh(["ip", "netns", "exec", NS_SRV, "ip", "route", "add", "default", "via", "10.201.2.1"])
 
+    tune_tcp_buffers()
     for ns, dev in (
         (NS_CLI, "veth-c0"),
         (NS_RTR, "veth-rc"),
         (NS_RTR, "veth-rs"),
         (NS_SRV, "veth-s0"),
     ):
-        disable_offloads(ns, dev)
+        set_offloads(ns, dev, enabled=False)
 
 
 def apply_qdiscs(p: KernelProfile) -> None:
-    # Clear existing qdiscs
+    is_multigig = max(p.down_mbps, p.up_mbps) >= 1000.0
+    # Clear existing qdiscs and configure offloads (disabled for <=100M exact 1500B framing;
+    # enabled for >=1G so 4-vCPU CI VMs saturate 2.5 Gbps cleanly without softirq CPU collapse).
     for ns, dev in (
         (NS_CLI, "veth-c0"),
         (NS_RTR, "veth-rc"),
@@ -178,19 +292,26 @@ def apply_qdiscs(p: KernelProfile) -> None:
         (NS_SRV, "veth-s0"),
     ):
         subprocess.run(["ip", "netns", "exec", ns, "tc", "qdisc", "del", "dev", dev, "root"], capture_output=True)
+        set_offloads(ns, dev, enabled=is_multigig)
 
     # 1. Bottleneck shaping on Client <-> Router link:
     #    - Router egress (veth-rc) = DOWNLOAD rate + router queue
     #    - Client egress (veth-c0) = UPLOAD rate + client/modem queue
     for ns, dev, rate_mbps in ((NS_RTR, "veth-rc", p.down_mbps), (NS_CLI, "veth-c0", p.up_mbps)):
         sh(["ip", "netns", "exec", ns, "tc", "qdisc", "add", "dev", dev, "root", "handle", "1:", "htb", "default", "10"])
-        sh([
+        htb_cmd = [
             "ip", "netns", "exec", ns, "tc", "class", "add", "dev", dev,
             "parent", "1:", "classid", "1:10", "htb",
             "rate", f"{rate_mbps}mbit", "ceil", f"{rate_mbps}mbit",
-        ])
+        ]
+        if rate_mbps >= 1000.0:
+            htb_cmd.extend(["burst", "2m", "cburst", "2m", "quantum", "65535"])
+        sh(htb_cmd)
         if p.qdisc == "fq_codel":
-            sh(["ip", "netns", "exec", ns, "tc", "qdisc", "add", "dev", dev, "parent", "1:10", "handle", "10:", "fq_codel"])
+            fq_cmd = ["ip", "netns", "exec", ns, "tc", "qdisc", "add", "dev", dev, "parent", "1:10", "handle", "10:", "fq_codel"]
+            if rate_mbps >= 1000.0:
+                fq_cmd.extend(["limit", "10240"])
+            sh(fq_cmd)
         else:
             # Deep unmanaged byte-FIFO queue simulates a bloated ISP/CPE buffer.
             limit_bytes = p.bfifo_limit_kb * 1024
@@ -208,6 +329,9 @@ def apply_qdiscs(p: KernelProfile) -> None:
             "ip", "netns", "exec", ns, "tc", "qdisc", "add", "dev", dev,
             "root", "netem", "delay", f"{one_way_ms:.2f}ms",
         ]
+        if is_multigig:
+            # Default netem limit (1000 packets) overflows at 2.5 Gbps x 10 ms (~2084 packets in flight).
+            cmd.extend(["limit", "20000"])
         if one_way_loss > 0:
             cmd.extend(["loss", f"{one_way_loss:.3f}%"])
         sh(cmd)
@@ -320,11 +444,21 @@ srv.serve_forever()
 """
 
 
-def run_iperf3_ground_truth(duration_s: int, reverse: bool) -> float:
-    cmd = ["ip", "netns", "exec", NS_CLI, "iperf3", "-c", "10.201.2.2", "-P", "4", "-t", str(duration_s), "-O", "1", "-J"]
+def blip_supports_serve(blip_bin: Path) -> bool:
+    if not blip_bin.exists():
+        return False
+    res = subprocess.run([str(blip_bin), "--help"], capture_output=True, text=True, timeout=10)
+    return res.returncode == 0 and "--serve" in res.stdout
+
+
+def run_iperf3_ground_truth(duration_s: int, reverse: bool, streams: int = 4) -> float:
+    cmd = [
+        "ip", "netns", "exec", NS_CLI, "iperf3",
+        "-c", "10.201.2.2", "-P", str(streams), "-t", str(duration_s), "-O", "1", "-J",
+    ]
     if reverse:
         cmd.append("-R")
-    proc = sh(cmd, check=True, timeout=duration_s + 25)
+    proc = sh(cmd, check=True, timeout=duration_s + 30)
     data = json.loads(proc.stdout)
     end = data.get("end") or {}
     key = "sum_received" if reverse else "sum_sent"
@@ -381,11 +515,16 @@ def run_librespeed_in_netns(local_json: Path) -> dict[str, Any] | None:
         return None
 
 
-def run_blip_in_netns(blip_bin: Path, duration_s: int, bufferbloat_mode: bool = False) -> dict[str, Any]:
+def run_blip_in_netns(
+    blip_bin: Path,
+    server_url: str,
+    duration_s: int,
+    bufferbloat_mode: bool = False,
+) -> dict[str, Any]:
     cmd = [
         "ip", "netns", "exec", NS_CLI, str(blip_bin),
         "--cli", "--no-save", "--no-update-check", "--json",
-        "--server", "http://10.201.2.2:8080/",
+        "--server", server_url,
         "--duration", str(duration_s),
     ]
     if bufferbloat_mode:
@@ -393,7 +532,7 @@ def run_blip_in_netns(blip_bin: Path, duration_s: int, bufferbloat_mode: bool = 
     proc = sh(
         cmd,
         check=True,
-        timeout=duration_s * 6 + 45,
+        timeout=duration_s * 6 + 60,
     )
     return json.loads(proc.stdout)
 
@@ -408,29 +547,34 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Stage 2 · Linux Kernel `tc netem` Emulation comparing blip against iperf3, irtt, and librespeed-cli."
     )
-    parser.add_argument("--blip-bin", type=Path, default=DEFAULT_BLIP_BIN, help="Path to blip binary")
+    parser.add_argument("--blip-bin", type=Path, default=DEFAULT_BLIP_BIN, help="Path to blip binary under test")
+    parser.add_argument(
+        "--serve-bin",
+        type=Path,
+        default=None,
+        help="Optional blip binary to run `blip --serve` inside blip_srv (defaults to --blip-bin if supported, else target/release/blip)",
+    )
     parser.add_argument("--profiles", default="", help="Comma-separated subset of kernel profiles")
     parser.add_argument("--json-out", type=Path, default=None, help="Write full Stage 2 kernel JSON report")
+    parser.add_argument("--preflight-only", action="store_true", help="Run kernel netem/fq_codel preflight checks and exit")
     parser.add_argument("--assert", dest="do_assert", action="store_true", help="Exit non-zero if any profile fails")
     args = parser.parse_args()
 
-    if platform.system() != "Linux":
-        print(
-            "stage2_netem.py requires Linux with kernel `tc netem` and `ip netns` (macOS/Windows do not support Linux tc).\n"
-            "Run this inside Linux CI (GitHub Actions ubuntu-latest) or a Linux VM with sudo.",
-            file=sys.stderr,
-        )
+    ok_pre, err_pre = preflight_check()
+    if not ok_pre:
+        print(err_pre, file=sys.stderr)
         return 2
-    if os.geteuid() != 0:
-        print("stage2_netem.py requires root privileges (run with sudo).", file=sys.stderr)
-        return 2
-    for req in ("ip", "tc", "iperf3"):
-        if not shutil.which(req):
-            print(f"Missing required tool: {req}", file=sys.stderr)
-            return 2
+    if args.preflight_only:
+        print("Stage 2 preflight OK: Linux CAP_NET_ADMIN, ip netns, sch_htb, sch_fq_codel, sch_netem, and iperf3 available.")
+        return 0
+
     if not args.blip_bin.exists():
         print(f"blip binary not found: {args.blip_bin}", file=sys.stderr)
         return 2
+
+    client_supports_blip_serve = blip_supports_serve(args.blip_bin)
+    serve_bin = args.serve_bin or (args.blip_bin if client_supports_blip_serve else DEFAULT_BLIP_BIN)
+    use_native_serve = client_supports_blip_serve and blip_supports_serve(serve_bin)
 
     selected = PROFILES
     if args.profiles.strip():
@@ -448,7 +592,7 @@ def main() -> int:
             {
                 "id": 1,
                 "name": "Kernel Netem Lab",
-                "server": "http://10.201.2.2:8080/",
+                "server": f"http://10.201.2.2:{LIBRESPEED_PORT}/",
                 "dlURL": "garbage.php",
                 "ulURL": "empty.php",
                 "pingURL": "empty.php",
@@ -463,7 +607,23 @@ def main() -> int:
         print("Setting up 3-namespace Linux kernel topology (blip_cli <-> blip_rtr <-> blip_srv)...")
         setup_topology()
 
-        # Start zero-throttling HTTP backend, iperf3 server, and optional irtt server in blip_srv
+        # Start native `blip --serve` (10+ Gbps capable) when supported, plus Python LibreSpeed
+        # backend (for librespeed-cli & legacy baseline binaries), iperf3, and optional irtt.
+        if use_native_serve:
+            bg_procs.append(
+                subprocess.Popen(
+                    [
+                        "ip", "netns", "exec", NS_SRV, str(serve_bin),
+                        "--serve", "--cli", "--no-auth",
+                        "--bind", f"10.201.2.2:{BLIP_SERVE_PORT}",
+                        "--max-request-mb", "1000",
+                        "--max-connections", "64",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            )
+            print(f"  Started native blip --serve in {NS_SRV} on 10.201.2.2:{BLIP_SERVE_PORT}")
         bg_procs.append(
             subprocess.Popen(
                 ["ip", "netns", "exec", NS_SRV, sys.executable, "-c", HTTP_SERVER_CODE],
@@ -488,16 +648,26 @@ def main() -> int:
             )
         time.sleep(0.8)
 
+        blip_server_url = (
+            f"http://10.201.2.2:{BLIP_SERVE_PORT}" if use_native_serve else f"http://10.201.2.2:{LIBRESPEED_PORT}/"
+        )
+
         for p in selected:
+            if p.requires_native_server and not use_native_serve:
+                print(
+                    f"\n=== [{p.name}] SKIPPED (requires blip --serve client support; legacy baseline binary lacks /__blip) ==="
+                )
+                continue
+
             print(f"\n=== [{p.name}] {p.description} ===")
             apply_qdiscs(p)
             time.sleep(0.3)
 
-            iperf_dl = run_iperf3_ground_truth(p.duration_s, reverse=True)
-            iperf_ul = run_iperf3_ground_truth(p.duration_s, reverse=False)
+            iperf_dl = run_iperf3_ground_truth(p.duration_s, reverse=True, streams=p.iperf_streams)
+            iperf_ul = run_iperf3_ground_truth(p.duration_s, reverse=False, streams=p.iperf_streams)
             irtt_res = run_irtt_ground_truth()
-            ls_res = run_librespeed_in_netns(ls_json)
-            blip_data = run_blip_in_netns(args.blip_bin, p.duration_s, p.bufferbloat_mode)
+            ls_res = None if p.requires_native_server else run_librespeed_in_netns(ls_json)
+            blip_data = run_blip_in_netns(args.blip_bin, blip_server_url, p.duration_s, p.bufferbloat_mode)
 
             b_dl = float(blip_data.get("download_mbps", 0.0))
             b_ul = float(blip_data.get("upload_mbps", 0.0))
@@ -511,20 +681,26 @@ def main() -> int:
             ul_delta = pct_err(b_ul, iperf_ul)
             ping_err = round(b_ping - p.rtt_ms, 2)
 
+            dl_pass = dl_delta is not None and abs(dl_delta) <= p.throughput_tol_vs_iperf_pct
+            ul_pass = ul_delta is not None and abs(ul_delta) <= p.throughput_tol_vs_iperf_pct
+            if p.max_inflation_vs_iperf_pct is not None:
+                dl_pass = dl_pass and dl_delta is not None and dl_delta <= p.max_inflation_vs_iperf_pct
+                ul_pass = ul_pass and ul_delta is not None and ul_delta <= p.max_inflation_vs_iperf_pct
+
             checks: list[dict[str, Any]] = [
                 {
                     "metric": "down_vs_iperf3",
                     "expected": f"{iperf_dl} Mbps (±{p.throughput_tol_vs_iperf_pct:.0f}%)",
                     "measured": b_dl,
                     "delta_pct": dl_delta,
-                    "pass": dl_delta is not None and abs(dl_delta) <= p.throughput_tol_vs_iperf_pct,
+                    "pass": dl_pass,
                 },
                 {
                     "metric": "up_vs_iperf3",
                     "expected": f"{iperf_ul} Mbps (±{p.throughput_tol_vs_iperf_pct:.0f}%)",
                     "measured": b_ul,
                     "delta_pct": ul_delta,
-                    "pass": ul_delta is not None and abs(ul_delta) <= p.throughput_tol_vs_iperf_pct,
+                    "pass": ul_pass,
                 },
                 {
                     "metric": "ping_vs_netem_rtt",
@@ -558,9 +734,12 @@ def main() -> int:
 
             passed = all(c["pass"] for c in checks)
             status = "PASS" if passed else "FAIL"
+            timings = blip_data.get("timings") or {}
             print(
-                f"  [{status}] iperf3={iperf_dl}/{iperf_ul} Mbps | "
-                f"blip={b_dl} ({dl_delta:+.1f}%) / {b_ul} ({ul_delta:+.1f}%) Mbps | "
+                f"  [{status}] iperf3(-P {p.iperf_streams})={iperf_dl}/{iperf_ul} Mbps | "
+                f"blip={b_dl} ({dl_delta:+.1f}%) / {b_ul} ({ul_delta:+.1f}%) Mbps "
+                f"[streams={blip_data.get('down_streams')}/{blip_data.get('up_streams')}, "
+                f"MB={blip_data.get('down_mb')}/{blip_data.get('up_mb')}] | "
                 f"ping={b_ping}ms (exp {p.rtt_ms}ms) | bloat=+{b_down_bloat:.0f}/+{b_up_bloat:.0f}ms ({blip_data.get('blip_score')}) | "
                 f"loss={b_loss:.1f}% ({blip_data.get('loss_source')})"
             )
@@ -578,6 +757,8 @@ def main() -> int:
                     "rtt_ms": p.rtt_ms,
                     "loss_pct": p.loss_pct,
                     "qdisc": p.qdisc,
+                    "iperf_streams": p.iperf_streams,
+                    "server_backend": "blip --serve" if use_native_serve else "librespeed-python",
                 },
                 "ground_truth": {
                     "iperf3_down_mbps": iperf_dl,
@@ -590,6 +771,12 @@ def main() -> int:
                     "methodology_version": blip_data.get("methodology_version"),
                     "down_mbps": b_dl,
                     "up_mbps": b_ul,
+                    "down_mb": blip_data.get("down_mb"),
+                    "up_mb": blip_data.get("up_mb"),
+                    "down_streams": blip_data.get("down_streams"),
+                    "up_streams": blip_data.get("up_streams"),
+                    "down_elapsed_s": timings.get("down_elapsed_s"),
+                    "up_elapsed_s": timings.get("up_elapsed_s"),
                     "ping_ms": b_ping,
                     "jitter_ms": blip_data.get("jitter_ms"),
                     "packet_loss_pct": b_loss,

@@ -493,6 +493,27 @@ Open the tabbed Help & Guide modal (Keys, Metrics, Tips & CLI).
 .B Q
 Quit
 .BR blip .
+.PP
+In
+.B blip \-\-serve
+TUI monitor mode:
+.B Up/Down
+.RB ( k/j "), " PgUp/PgDn ", " Home/End " (" g/G )
+scroll the bounded 2,000-row request log (with automatic
+.B PAUSED
+scroll-lock when scrolled down and
+.B Home
+to resume live auto-follow),
+.B V
+toggles between smart burst-grouped and raw per-request views,
+.B P
+masks IPs and pairing codes,
+.B M
+toggles speed units,
+.B C
+cycles themes, and
+.B Q / Esc
+stops the server.
 .SH CONFIGURATION
 Optional defaults are read from
 .I ~/.blip/config.json
