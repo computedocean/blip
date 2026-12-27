@@ -1230,6 +1230,16 @@ pub fn run_cli_test(
                     "diagnosis": g.diagnosis,
                 })
             });
+            let json_timings = serde_json::json!({
+                "ping_http_ms": res.timings.ping_http_ms,
+                "icmp_ms": res.timings.icmp_ms,
+                "down_ms": res.timings.down_ms,
+                "up_ms": res.timings.up_ms,
+                "down_elapsed_s": res.timings.down_elapsed_s,
+                "up_elapsed_s": res.timings.up_elapsed_s,
+                "down_steady_secs": res.timings.down_steady_secs,
+                "up_steady_secs": res.timings.up_steady_secs,
+            });
             let mut payload = serde_json::json!({
                 "ok": true,
                 "version": VERSION,
@@ -1275,12 +1285,7 @@ pub fn run_cli_test(
                 "auto_stretched_cap_mb": res.auto_stretched_cap_mb,
                 "down_streams": res.down_streams,
                 "up_streams": res.up_streams,
-                "timings": {
-                    "ping_http_ms": res.timings.ping_http_ms,
-                    "icmp_ms": res.timings.icmp_ms,
-                    "down_ms": res.timings.down_ms,
-                    "up_ms": res.timings.up_ms,
-                },
+                "timings": json_timings,
                 "expected_edge": expected_edge,
                 "edge_matched": edge_matched,
                 "profile": json_profile,

@@ -5,8 +5,8 @@
 | Stage | Name | What It Tests | Script |
 | :---: | :--- | :--- | :--- |
 | **Stage 1** | **Synthetic Test** | Local HTTP/1.1 keep-alive simulator enforcing exact aggregate bandwidth (`SharedTokenBucket`), sub-millisecond `precise_sleep` RTT/jitter, and steady/spiky bufferbloat. Cross-OS (macOS/Linux/Windows), zero ISP noise — runs on every PR. | `blip-bench/stage1_synthetic.py` |
-| **Stage 2** | **Kernel Emulation** | Real 3-namespace Linux virtual network (`blip_cli ↔ blip_rtr ↔ blip_srv`) with TSO/GSO/GRO disabled, real kernel `htb` shaping, `fq_codel` SQM vs. bloated `bfifo` queues, and real `netem` delay + `2%` packet drops. Validates `blip` directly against `iperf3`, `irtt`, and `librespeed-cli` on the exact same virtual wire in Linux CI. | `blip-bench/stage2_netem.py` |
-| **Stage 3** | **Real-World Comparison** | Shuffled multi-round runs on live networks comparing `blip` side-by-side against up to 10 independent speed-test CLIs (`speedtest`, `speedtest-go`, `cfspeedtest`, `cloudflare-speed-cli`, `speedtest-tui`, `speed-cloudflare-cli`, `ndt7-client`, `librespeed-cli`, `networkQuality`, `fast`), with regression gating and public ledger publishing. | `blip-bench/stage3_field.py` |
+| **Stage 2** | **Kernel Emulation** | Real 3-namespace Linux virtual network (`blip_cli ↔ blip_rtr ↔ blip_srv`) running native `blip --serve` (`10+ Gbps` capable), real kernel `htb` shaping, `fq_codel` SQM vs. bloated `bfifo` queues, and real `netem` delay + `4%` packet drops up to `2.5 Gbps`. Includes upfront `CAP_NET_ADMIN` / `sch_netem` / `sch_fq_codel` preflight checks and validates `blip` directly against `iperf3` (`-P 4` / `-P 16`), `irtt`, and `librespeed-cli` on the exact same virtual wire in Linux CI. | `blip-bench/stage2_netem.py` |
+| **Stage 3** | **Real-World Comparison** | Shuffled multi-round runs on live networks comparing `blip` side-by-side against up to 10 independent speed-test CLIs (`speedtest`, `speedtest-go`, `cfspeedtest`, `cloudflare-speed-cli`, `speedtest-tui`, `speed-cloudflare-cli`, `ndt7-client`, `librespeed-cli`, `networkQuality`, `fast`), with regression gating, per-phase timing + byte-volume capture (`down_mb`/`up_mb`/`down_elapsed_s`/`up_elapsed_s`), `same_runner_baseline` A/B metadata, and public ledger publishing. | `blip-bench/stage3_field.py` |
 
 > **Public Ledger Policy:** Only **GitHub Actions CI (`ubuntu-latest`)** results comparing **shipped versions** (e.g., `v0.10.2` vs `v0.11.0`) are published to `benchmarks/public/releases.json`, `docs/benchmarks/index.html`, and `picogeeks.com/tools/blip/benchmarks`. Local home/Wi-Fi runs stay private in gitignored `benchmarks/results.jsonl`.
 
@@ -57,6 +57,7 @@ python3 blip-bench/stage3_field.py --rounds 3 --shuffle \
 | :--- | :--- | :--- |
 | `kernel-50m-20ms-fqcodel` | `50/25 Mbps` `htb` + `fq_codel`, `20 ms` `netem` | Clean SQM router throughput vs. `iperf3` & low bufferbloat |
 | `kernel-100m-40ms-fqcodel` | `100/100 Mbps` `htb` + `fq_codel`, `40 ms` `netem` | Higher-BDP multi-stream TCP saturation vs. `iperf3` |
+| `kernel-2500m-20ms-fqcodel` | `2.5/2.5 Gbps` `htb` (`2m` burst, `16 MB` TCP buffers) + `fq_codel`, `20 ms` `netem` (`limit 20000`) | Multi-gigabit `12–16` stream scaling, `10 GB` auto-stretch & zero-inflation proof vs. `iperf3 -P 16` via native `blip --serve` |
 | `kernel-50m-20ms-bloated-fifo` | `50/25 Mbps` `htb` + `1500 KB bfifo`, `20 ms` `netem` | Real Linux TCP CUBIC queue filling & bufferbloat detection |
 | `kernel-50m-20ms-loss4pct` | `50/25 Mbps` `htb` + `fq_codel`, `20 ms` + `4%` `netem` loss (`100` ICMP probes) | Real kernel packet drop detection vs. `irtt` |
 

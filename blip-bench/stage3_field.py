@@ -221,7 +221,21 @@ def parse_blip(stdout: str, blip_args: list[str] | None = None) -> dict[str, Any
                 streams = tok.split("=", 1)[1]
                 break
     if streams is None:
-        streams = "auto (2–8)"
+        streams = "auto (2–16)"
+    timings = data.get("timings") or {}
+    saturation = data.get("saturation") or {}
+    down_elapsed_s = timings.get("down_elapsed_s")
+    if down_elapsed_s is None and timings.get("down_ms") is not None:
+        down_elapsed_s = round(float(timings["down_ms"]) / 1000.0, 2)
+    up_elapsed_s = timings.get("up_elapsed_s")
+    if up_elapsed_s is None and timings.get("up_ms") is not None:
+        up_elapsed_s = round(float(timings["up_ms"]) / 1000.0, 2)
+    down_steady_secs = timings.get("down_steady_secs")
+    if down_steady_secs is None:
+        down_steady_secs = saturation.get("down_steady_secs")
+    up_steady_secs = timings.get("up_steady_secs")
+    if up_steady_secs is None:
+        up_steady_secs = saturation.get("up_steady_secs")
     return {
         "down_mbps": float(data.get("download_mbps", 0.0)),
         "up_mbps": float(data.get("upload_mbps", 0.0)),
@@ -236,7 +250,11 @@ def parse_blip(stdout: str, blip_args: list[str] | None = None) -> dict[str, Any
         "p95_bloat_ms": data.get("p95_bloat_ms"),
         "blip_score": data.get("blip_score"),
         "gateway": data.get("gateway"),
-        "timings": data.get("timings"),
+        "timings": timings or None,
+        "down_elapsed_s": down_elapsed_s,
+        "up_elapsed_s": up_elapsed_s,
+        "down_steady_secs": down_steady_secs,
+        "up_steady_secs": up_steady_secs,
         "streams": streams,
         "version": data.get("version"),
         "methodology_version": data.get("methodology_version"),
@@ -278,11 +296,15 @@ def parse_speedtest(stdout: str) -> dict[str, Any]:
     server_str = f"{name} ({loc})" if (name and loc) else (name or loc)
     dl_lat = (dl_obj.get("latency") or {}).get("iqm")
     ul_lat = (ul_obj.get("latency") or {}).get("iqm")
+    dl_elapsed_ms = dl_obj.get("elapsed")
+    ul_elapsed_ms = ul_obj.get("elapsed")
     return {
         "down_mbps": round(dl_bps / 1_000_000.0, 2),
         "up_mbps": round(ul_bps / 1_000_000.0, 2),
         "down_mb": round(float(dl_bytes) / 1_000_000.0, 1) if dl_bytes is not None else None,
         "up_mb": round(float(ul_bytes) / 1_000_000.0, 1) if ul_bytes is not None else None,
+        "down_elapsed_s": round(float(dl_elapsed_ms) / 1000.0, 2) if dl_elapsed_ms is not None else None,
+        "up_elapsed_s": round(float(ul_elapsed_ms) / 1000.0, 2) if ul_elapsed_ms is not None else None,
         "ping_ms": ping.get("latency"),
         "jitter_ms": ping.get("jitter"),
         "packet_loss_pct": last_obj.get("packetLoss"),
@@ -799,6 +821,10 @@ def build_summary_table(
         ul_spread = spread_pct_or_none([r.get("up_mbps") for r in runs])
         dl_mb = median_or_none([r.get("down_mb") for r in runs])
         ul_mb = median_or_none([r.get("up_mb") for r in runs])
+        dl_elapsed_s = median_or_none([r.get("down_elapsed_s") for r in runs])
+        ul_elapsed_s = median_or_none([r.get("up_elapsed_s") for r in runs])
+        dl_steady_secs = median_or_none([r.get("down_steady_secs") for r in runs])
+        ul_steady_secs = median_or_none([r.get("up_steady_secs") for r in runs])
         ping = median_or_none([r.get("ping_ms") for r in runs])
         jitter = median_or_none([r.get("jitter_ms") for r in runs])
         loss = median_or_none([r.get("packet_loss_pct") for r in runs])
@@ -822,6 +848,10 @@ def build_summary_table(
                 "up_spread_pct": ul_spread,
                 "down_mb": dl_mb,
                 "up_mb": ul_mb,
+                "down_elapsed_s": dl_elapsed_s,
+                "up_elapsed_s": ul_elapsed_s,
+                "down_steady_secs": dl_steady_secs,
+                "up_steady_secs": ul_steady_secs,
                 "ping_ms": ping,
                 "jitter_ms": jitter,
                 "packet_loss_pct": loss,
@@ -1063,6 +1093,7 @@ def sanitize_public_entry(
     stage1_report: dict[str, Any] | None,
     stage2_report: dict[str, Any] | None = None,
     ci_run_url: str | None = None,
+    same_runner_baseline: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Strip personal ISP/location/IP/VPN identifiers so the ledger is safe to publish."""
     conn = record.get("connection") or {}
@@ -1096,6 +1127,12 @@ def sanitize_public_entry(
                 "up_mbps": row.get("up_mbps"),
                 "up_delta": row.get("up_delta"),
                 "up_spread_pct": row.get("up_spread_pct"),
+                "down_mb": row.get("down_mb"),
+                "up_mb": row.get("up_mb"),
+                "down_elapsed_s": row.get("down_elapsed_s"),
+                "up_elapsed_s": row.get("up_elapsed_s"),
+                "down_steady_secs": row.get("down_steady_secs"),
+                "up_steady_secs": row.get("up_steady_secs"),
                 "ping_ms": row.get("ping_ms"),
                 "jitter_ms": row.get("jitter_ms"),
                 "packet_loss_pct": row.get("packet_loss_pct"),
@@ -1167,6 +1204,7 @@ def sanitize_public_entry(
         "noise": record.get("noise"),
         "remarks": remarks,
         "ci_run_url": ci_run_url,
+        "same_runner_baseline": same_runner_baseline,
         "regression_gate": record.get("regression_gate"),
         "stage1": stage1_summary,
         "stage2": stage2_summary,
@@ -1616,7 +1654,7 @@ def generate_public_dashboard(public_json_path: Path, html_path: Path = DEFAULT_
   </div>
   <div class="card table-wrap">
     <table>
-      <thead><tr><th>Tool &amp; Network</th><th>Streams</th><th>Down (Mbps)</th><th>vs Ref ↓</th><th>Up (Mbps)</th><th>vs Ref ↑</th><th>Ping / Jit</th><th>Loaded ↓/↑</th><th>Score</th><th>CPU / RAM</th></tr></thead>
+      <thead><tr><th>Tool &amp; Network</th><th>Streams</th><th>Down (Mbps)</th><th>vs Ref ↓</th><th>Up (Mbps)</th><th>vs Ref ↑</th><th>Data / Phase (↓ · ↑)</th><th>Ping / Jit</th><th>Loaded ↓/↑</th><th>Score</th><th>CPU / RAM</th></tr></thead>
       <tbody id="stage3Body"></tbody>
     </table>
   </div>
@@ -1639,7 +1677,7 @@ def generate_public_dashboard(public_json_path: Path, html_path: Path = DEFAULT_
       <tbody>
         <tr style="background:rgba(56,189,248,.07)">
           <td><b>{latest_blip_label}</b></td>
-          <td>Multi-stream HTTPS (up to 16 streams); Cloudflare Anycast + LibreSpeed / Hetzner / custom</td>
+          <td>Multi-stream HTTPS (up to 16 streams); Cloudflare Anycast, Ed25519-signed verified mirrors, LibreSpeed, custom HTTP &amp; built-in <code>blip --serve</code> (OS CAs + <code>--ca-cert</code>)</td>
           <td>10% trimmed mean (down); Server-ACK OLS on <code>HTTP 200</code> (up)</td>
           <td>16 paced warm probes (<code>Server-Timing</code> subtracted); 6-worker fixed-cadence loaded pool (<code>A+</code>–<code>F</code> + gateway diag)</td>
           <td>RFC 5389 UDP STUN (200/400 pkts, 0.5%/0.25%) + loaded UDP loss; Win32 <code>IcmpSendEcho</code> / Unix ICMP → HTTP</td>
@@ -1758,7 +1796,7 @@ function render() {{
     document.getElementById('remarkWrap').innerHTML = '<div class="remark-box">Public benchmark records are populated exclusively from GitHub Actions CI release runs comparing shipped versions.</div>';
     document.getElementById('stage1Body').innerHTML = '<tr><td colspan="7" style="color:var(--muted)">Awaiting CI Stage 1 run.</td></tr>';
     document.getElementById('stage2Body').innerHTML = '<tr><td colspan="7" style="color:var(--muted)">Awaiting CI Stage 2 run.</td></tr>';
-    document.getElementById('stage3Body').innerHTML = '<tr><td colspan="10" style="color:var(--muted)">Awaiting CI Stage 3 run.</td></tr>';
+    document.getElementById('stage3Body').innerHTML = '<tr><td colspan="11" style="color:var(--muted)">Awaiting CI Stage 3 run.</td></tr>';
     document.getElementById('ledgerBody').innerHTML = '<tr><td colspan="8" style="color:var(--muted)">No CI release entries published yet.</td></tr>';
     return;
   }}
@@ -1789,8 +1827,12 @@ function render() {{
     <div class="card"><div class="kpi-lbl">Footprint &amp; Gate</div><div class="kpi-val" style="color:var(--accent)">${{fmt(blip.peak_rss_mb, 1, ' MB')}}</div><div class="kpi-sub">CPU ${{fmt(blip.cpu_pct, 1, '%')}} · ${{pill(gatePass ? 'NO REGRESSION' : 'REGRESSION', gatePass ? 'good' : 'bad')}}</div></div>
   `;
 
-  document.getElementById('remarkWrap').innerHTML = r.remarks
-    ? `<div class="remark-box"><b>Release Notes (v${{r.blip_version}}):</b> ${{r.remarks}}</div>`
+  const srb = r.same_runner_baseline;
+  const srbLine = srb && srb.baseline_version
+    ? `<div style="margin-top:6px;font-size:12px;color:var(--muted)"><b>Same-runner A/B vs v${{srb.baseline_version}}:</b> ↓ ${{fmtNum(srb.baseline_down_mbps, 0)}} → <b>${{fmtNum(srb.candidate_down_mbps, 0)}} Mbps</b> (${{srb.down_delta_pct >= 0 ? '+' : ''}}${{fmt(srb.down_delta_pct, 1, '%')}}) · ↑ ${{fmtNum(srb.baseline_up_mbps, 0)}} → <b>${{fmtNum(srb.candidate_up_mbps, 0)}} Mbps</b> (${{srb.up_delta_pct >= 0 ? '+' : ''}}${{fmt(srb.up_delta_pct, 1, '%')}})</div>`
+    : '';
+  document.getElementById('remarkWrap').innerHTML = (r.remarks || srbLine)
+    ? `<div class="remark-box">${{r.remarks ? `<b>Release Notes (v${{r.blip_version}}):</b> ${{r.remarks}}` : ''}}${{srbLine}}</div>`
     : '';
 
   document.getElementById('stage1Body').innerHTML = s1 && s1.profiles && s1.profiles.length
@@ -1824,6 +1866,12 @@ function render() {{
     }}).join('')
     : '<tr><td colspan="7" style="color:var(--muted)">No Stage 2 Linux kernel emulation data attached to this release entry.</td></tr>';
 
+  function fmtPhase(mb, sec) {{
+    if (mb == null && sec == null) return '--';
+    const mbTxt = mb == null ? '--' : (mb >= 1000 ? `${{(mb / 1000).toFixed(2)}} GB` : `${{Number(mb).toFixed(0)}} MB`);
+    return sec == null ? mbTxt : `${{mbTxt}} / ${{Number(sec).toFixed(1)}}s`;
+  }}
+
   document.getElementById('stage3Body').innerHTML = s3.length
     ? s3.map(x => `
       <tr style="${{x.tool === 'blip' ? 'background:rgba(56,189,248,.06)' : ''}}">
@@ -1833,12 +1881,13 @@ function render() {{
         <td>${{pill(x.down_delta || '--', deltaCls(x.down_delta, x.tool === 'blip' && verifiedClean))}}</td>
         <td>${{fmtNum(x.up_mbps, 1)}}</td>
         <td>${{pill(x.up_delta || '--', deltaCls(x.up_delta, x.tool === 'blip' && verifiedClean))}}</td>
+        <td style="font-size:12px;white-space:nowrap">${{fmtPhase(x.down_mb, x.down_elapsed_s)}}<div style="color:var(--muted)">${{fmtPhase(x.up_mb, x.up_elapsed_s)}}</div></td>
         <td>${{fmt(x.ping_ms, 1)}} / ${{fmt(x.jitter_ms, 1)}}</td>
         <td>${{fmt(x.down_latency_ms, 1)}} / ${{fmt(x.up_latency_ms, 1)}}</td>
         <td><b>${{x.blip_score || '--'}}</b></td>
         <td>${{fmt(x.cpu_pct, 1, '%')}} / ${{fmt(x.peak_rss_mb, 1, ' MB')}}</td>
       </tr>`).join('')
-    : '<tr><td colspan="10" style="color:var(--muted)">No Stage 3 comparison runs attached to this release entry.</td></tr>';
+    : '<tr><td colspan="11" style="color:var(--muted)">No Stage 3 comparison runs attached to this release entry.</td></tr>';
 
   document.getElementById('ledgerBody').innerHTML = RELEASES.slice().reverse().map((row, revI) => {{
     const idx = RELEASES.length - 1 - revI;

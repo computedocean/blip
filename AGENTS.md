@@ -28,7 +28,7 @@
   - `src/tui.rs` — `BlipTuiApp` (`ratatui` + `crossterm` dashboard, live-RTT `[G]` Server Picker + inline custom server editor, modals, and event loop)
   - `src/tests.rs` — Unit & offline mock-HTTP tests (`#[cfg(test)]`)
   - `registry/` — Curated verified server seed list (`sources.json`) and registry/signing documentation (`README.md`), published daily to GitHub Pages by `scripts/check_server_registry.py` + `.github/workflows/server-registry.yml`
-  - `blip-bench/` — Self-contained 3-Stage Benchmark Suite (`stage1_synthetic.py`, `stage2_netem.py`, `stage3_field.py`, `publish_ci_ledger.py`, `README.md`)
+  - `blip-bench/` — Self-contained 3-Stage Benchmark Suite (`stage1_synthetic.py`, `stage2_netem.py` with `blip --serve` + `2.5 Gbps` `iperf3 -P 16` & `netem` preflight, `stage3_field.py`, `publish_ci_ledger.py` with per-phase timings & `same_runner_baseline`, `README.md`)
   - `scripts/verify_release.py` — Offline + optional `--live` end-to-end verifier for version/doc parity, all 10 update channels, changelog, and server switching (runs in CI on macOS, Linux, and Windows)
   - `scripts/bump_version.py` — Single-command release version bumper across `Cargo.toml`, `pyproject.toml`, `npm/blip/package.json`, and `README.md`
 - **Non-Blocking UI & Thread Safety:**

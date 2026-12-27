@@ -173,6 +173,10 @@ pub struct PhaseTimings {
     pub icmp_ms: u64,
     pub down_ms: u64,
     pub up_ms: u64,
+    pub down_elapsed_s: f64,
+    pub up_elapsed_s: f64,
+    pub down_steady_secs: f64,
+    pub up_steady_secs: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -1009,6 +1013,7 @@ impl SpeedTestRunner {
             up_loss_pct,
             gw_up_ms,
             up_ms,
+            up_active_secs,
             up_steady_secs,
             up_ramp_ratio,
             up_stretched_cap_mb,
@@ -1029,6 +1034,7 @@ impl SpeedTestRunner {
                 None,
                 None,
                 0,
+                0.0,
                 0.0,
                 None,
                 None,
@@ -1119,6 +1125,7 @@ impl SpeedTestRunner {
                 up_loss_pct,
                 gw_up_ms,
                 up_ms,
+                up_phase.active_secs,
                 up_phase.steady_secs,
                 up_phase.ramp_ratio,
                 up_phase.auto_stretched_cap_mb,
@@ -1232,6 +1239,14 @@ impl SpeedTestRunner {
                 icmp_ms,
                 down_ms,
                 up_ms,
+                down_elapsed_s: (down_phase.active_secs * 100.0).round() / 100.0,
+                up_elapsed_s: (up_active_secs * 100.0).round() / 100.0,
+                down_steady_secs: (down_phase.steady_secs * 100.0).round() / 100.0,
+                up_steady_secs: if download_only {
+                    0.0
+                } else {
+                    (up_steady_secs * 100.0).round() / 100.0
+                },
             },
         })
     }
@@ -1569,6 +1584,7 @@ impl SpeedTestRunner {
             mbps: down_mbps,
             actual_mb: actual_down_mb,
             streams: used_streams,
+            active_secs,
             steady_secs,
             ramp_ratio,
             auto_stretched_cap_mb,
@@ -1994,6 +2010,7 @@ impl SpeedTestRunner {
             mbps: up_mbps,
             actual_mb: actual_up_mb,
             streams: used_streams,
+            active_secs,
             steady_secs,
             ramp_ratio,
             auto_stretched_cap_mb,
@@ -2005,6 +2022,7 @@ struct PhaseTransferResult {
     mbps: f64,
     actual_mb: f64,
     streams: usize,
+    active_secs: f64,
     steady_secs: f64,
     ramp_ratio: Option<f64>,
     auto_stretched_cap_mb: Option<u64>,
