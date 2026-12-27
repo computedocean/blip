@@ -101,7 +101,33 @@ fn test_cli_subprocess_modes() {
     assert!(md_text.contains("# `blip` Speed Test Export"));
     assert!(md_text.contains("`******`"));
 
+    let blip_home = dir.path().join("blip_home");
+    std::fs::create_dir_all(&blip_home).unwrap();
+
+    // Uncached offline --list-servers returns only built-in Cloudflare Anycast
     let out = std::process::Command::new(bin)
+        .env("BLIP_HOME", &blip_home)
+        .args(["--list-servers", "--offline", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let uncached: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(uncached["count"].as_u64().unwrap(), 1);
+    assert_eq!(uncached["servers"][0]["id"], "cloudflare");
+
+    // Seed signed verified registry into isolated BLIP_HOME and query --country DE
+    std::fs::write(
+        blip_home.join("verified_servers.json"),
+        include_bytes!("../docs/registry/servers.json"),
+    )
+    .unwrap();
+    std::fs::write(
+        blip_home.join("verified_servers.json.sig"),
+        include_bytes!("../docs/registry/servers.json.sig"),
+    )
+    .unwrap();
+    let out = std::process::Command::new(bin)
+        .env("BLIP_HOME", &blip_home)
         .args(["--list-servers", "--offline", "--country", "DE", "--json"])
         .output()
         .unwrap();

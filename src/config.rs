@@ -5,6 +5,7 @@ use serde_json::Value;
 use crate::constants::terminal_supports_unicode;
 use crate::theme::{normalize_theme_name, THEME_ORDER};
 
+pub const BLIP_HOME_ENV: &str = "BLIP_HOME";
 pub const CONFIG_ENV: &str = "BLIP_CONFIG";
 pub const THEME_ENV: &str = "BLIP_THEME";
 pub const SERVER_TOKEN_ENV: &str = "BLIP_SERVER_TOKEN";
@@ -99,6 +100,13 @@ pub struct CliOverrides {
 }
 
 pub fn blip_dir() -> PathBuf {
+    if let Some(raw) = std::env::var_os(BLIP_HOME_ENV) {
+        let s = raw.to_string_lossy();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return expand_tilde(trimmed);
+        }
+    }
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".blip")

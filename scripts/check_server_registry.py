@@ -13,6 +13,7 @@ import datetime as dt
 import ipaddress
 import json
 import pathlib
+import shutil
 import socket
 import ssl
 import subprocess
@@ -220,9 +221,22 @@ def load_prior_strikes(prior_file: pathlib.Path | None, prior_url: str | None) -
     return strikes
 
 
+def find_openssl() -> str:
+    found = shutil.which("openssl")
+    if found:
+        return found
+    for candidate in (
+        r"C:\Program Files\Git\usr\bin\openssl.exe",
+        r"C:\Program Files\OpenSSL-Win64\bin\openssl.exe",
+    ):
+        if pathlib.Path(candidate).is_file():
+            return candidate
+    return "openssl"
+
+
 def pubkey_hex_from_private_pem(key_pem: pathlib.Path) -> str:
     der = subprocess.check_output(
-        ["openssl", "pkey", "-in", str(key_pem), "-pubout", "-outform", "DER"],
+        [find_openssl(), "pkey", "-in", str(key_pem), "-pubout", "-outform", "DER"],
         stderr=subprocess.PIPE,
     )
     if len(der) != 44 or der[:12] != ED25519_SPKI_PREFIX:
@@ -245,7 +259,7 @@ def sign_file_ed25519(payload_path: pathlib.Path, key_pem: pathlib.Path, sig_pat
         raw_sig = pathlib.Path(tmp) / "sig.bin"
         subprocess.check_call(
             [
-                "openssl",
+                find_openssl(),
                 "pkeyutl",
                 "-sign",
                 "-rawin",
@@ -262,7 +276,7 @@ def sign_file_ed25519(payload_path: pathlib.Path, key_pem: pathlib.Path, sig_pat
         if len(sig_bytes) != 64:
             raise ValueError(f"unexpected Ed25519 signature length: {len(sig_bytes)}")
         sig_b64 = base64.b64encode(sig_bytes).decode("ascii") + "\n"
-        sig_path.write_text(sig_b64, encoding="utf-8")
+        sig_path.write_bytes(sig_b64.encode("ascii"))
     verify_file_ed25519(payload_path, sig_path, pub_hex)
     return pub_hex
 
@@ -278,7 +292,7 @@ def verify_file_ed25519(payload_path: pathlib.Path, sig_path: pathlib.Path, pubk
         raw_sig.write_bytes(sig_bytes)
         subprocess.check_call(
             [
-                "openssl",
+                find_openssl(),
                 "pkeyutl",
                 "-verify",
                 "-rawin",
@@ -380,7 +394,7 @@ def main() -> int:
         out_doc["public_key_hex"] = pub_hex
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(out_doc, indent=2) + "\n", encoding="utf-8")
+    args.output.write_bytes((json.dumps(out_doc, indent=2) + "\n").encode("utf-8"))
 
     sig_path = args.sig_output or args.output.with_suffix(args.output.suffix + ".sig")
     if args.sign_key:

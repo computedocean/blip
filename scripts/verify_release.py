@@ -114,6 +114,7 @@ def run_blip(
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["HOME"] = str(home_dir)
+    env["BLIP_HOME"] = str(home_dir / ".blip")
     env["XDG_CONFIG_HOME"] = str(home_dir / ".config")
     # Clean any ambient fake env vars unless explicitly set for this check.
     for key in (
