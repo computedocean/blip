@@ -6,6 +6,7 @@ mod doctor;
 mod engine;
 mod export;
 mod history;
+mod serve;
 mod servers;
 mod theme;
 mod tls;
@@ -26,6 +27,7 @@ use crate::doctor::run_doctor;
 use crate::engine::{parse_plan_speeds, SpeedTestRunner};
 use crate::export::ExportFormat;
 use crate::history::HistoryStore;
+use crate::serve::{generate_pairing_code, resolve_serve_bind, run_serve, ServeConfig};
 use crate::servers::{
     default_servers_cache_path, load_server_catalog_with_custom, parse_pinned_servers,
     pick_fastest_server_with_options, resolve_server_with_options, FastestOptions,
@@ -216,6 +218,11 @@ fn main() {
     let effective_server_token = args
         .server_token
         .as_deref()
+        .or(if args.serve {
+            None
+        } else {
+            args.serve_token.as_deref()
+        })
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
@@ -225,6 +232,57 @@ fn main() {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         });
+
+    if args.serve {
+        let bind = match resolve_serve_bind(args.bind.as_deref(), args.lan, args.port) {
+            Ok(b) => b,
+            Err(e) => {
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "event": "error", "ok": false, "error": e })
+                    );
+                } else {
+                    eprintln!("blip: --serve: {e}");
+                }
+                std::process::exit(1);
+            }
+        };
+        let (serve_token, token_case_insensitive, auto_generated_token) = if args.no_auth {
+            (None, false, false)
+        } else if let Some(explicit_tok) = args
+            .serve_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                std::env::var(SERVER_TOKEN_ENV)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+        {
+            (Some(explicit_tok), false, false)
+        } else {
+            (Some(generate_pairing_code()), true, true)
+        };
+        let cfg = ServeConfig {
+            bind,
+            token: serve_token,
+            token_case_insensitive,
+            auto_generated_token,
+            max_connections: args.max_connections as usize,
+            max_request_mb: args.max_request_mb,
+            privacy: settings.privacy,
+            no_color: settings.no_color,
+            theme: settings.theme.clone(),
+            as_json,
+            ..Default::default()
+        };
+        let headless = args.cli || as_json;
+        std::process::exit(run_serve(cfg, headless));
+    }
 
     if args.server_add {
         let url_src = args.server_url.as_deref().or(args.server.as_deref());

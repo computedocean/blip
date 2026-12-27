@@ -219,7 +219,9 @@ Bearer /
 .B X\-Blip\-Token
 authentication token for protected custom or
 .B blip \-\-serve
-endpoints (overrides
+endpoints (alias:
+.BR \-\-token ,
+overrides
 .BR BLIP_SERVER_TOKEN ).
 .TP
 .B \-\-fastest
@@ -307,6 +309,75 @@ Path to a custom PEM CA certificate bundle added alongside the OS system trust s
 .B BLIP_CA_CERT
 and
 .BR SSL_CERT_FILE ).
+.TP
+.B \-\-serve
+Start the built-in plain HTTP/1.1 keep-alive speed-test server
+.RB ( /__blip ", " /__ping ", " /__down ", " /__up ).
+Launches an interactive TUI monitor when attached to a terminal, or headless
+structured logging with
+.B \-\-cli
+and/or
+.BR \-\-json .
+.TP
+.BI \-\-bind " ADDR[:PORT]"
+Bind address for
+.B \-\-serve
+(default:
+.BR 127.0.0.1:5210 ;
+bare IPs such as
+.B 0.0.0.0
+or a Tailscale IP
+.B 100.x.y.z
+automatically attach
+.B \-\-port
+or
+.BR 5210 ).
+.TP
+.BI \-\-port " PORT"
+Override the listen port for
+.B \-\-serve
+(1\-65535, default:
+.BR 5210 ).
+.TP
+.B \-\-lan
+Shorthand for
+.B \-\-bind 0.0.0.0:<port>
+for LAN and Tailscale/VPN access (conflicts with
+.BR \-\-bind ).
+.TP
+.BI \-\-token " SECRET"
+Constant-time verified
+.B Authorization: Bearer
+or
+.B X\-Blip\-Token
+authentication token for
+.B \-\-serve
+(overrides the default auto-generated 4-character case-insensitive pairing code and
+.BR BLIP_SERVER_TOKEN )
+or for client mode with
+.BR \-\-server .
+.TP
+.B \-\-no\-auth
+Disable token authentication on
+.B \-\-serve
+for automated scripts or isolated CI environments (conflicts with
+.BR \-\-token ).
+.TP
+.BI \-\-max\-connections " N"
+Maximum concurrent client connections for
+.B \-\-serve
+(1\-256, default:
+.BR 32 ).
+.TP
+.BI \-\-max\-request\-mb " MB"
+Maximum payload size per
+.B GET /__down
+or
+.B POST /__up
+request in
+.B \-\-serve
+(10\-2000, default:
+.BR 500 ).
 .TP
 .B \-\-install\-desktop
 Install a Linux

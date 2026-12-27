@@ -17,7 +17,8 @@ use crate::constants::{
     VPN_PREFIXES,
 };
 use crate::servers::{
-    apply_server_token, validate_remote_server_ssrf, ProviderKind, ServerSpec, TrustTier,
+    apply_server_token, classify_server_scope, is_cgnat_ipv4, is_tailscale_specific_host,
+    validate_remote_server_ssrf, ProviderKind, ServerScope, ServerSpec, TrustTier,
 };
 
 const MAX_META_RESPONSE_BYTES: usize = 64 * 1024;
@@ -109,6 +110,11 @@ pub struct RunnerState {
     pub location: String,
     pub user_country: String,
     pub ip: String,
+    pub public_isp: String,
+    pub public_asn: String,
+    pub public_location: String,
+    pub public_ip: String,
+    pub active_local_scope: bool,
     pub colo_code: String,
     pub colo_display: String,
     pub cf_colo_code: String,
@@ -142,6 +148,11 @@ impl Default for RunnerState {
             location: "Detecting location...".to_string(),
             user_country: String::new(),
             ip: "...".to_string(),
+            public_isp: String::new(),
+            public_asn: String::new(),
+            public_location: String::new(),
+            public_ip: String::new(),
+            active_local_scope: false,
             colo_code: "--".to_string(),
             colo_display: "Detecting...".to_string(),
             cf_colo_code: "--".to_string(),
@@ -300,7 +311,57 @@ impl SpeedTestRunner {
         }
     }
 
-    pub fn fetch_network_meta(&self) {
+    /// Apply local/LAN/VPN scope metadata when targeting a non-public server (loopback, LAN,
+    /// or Tailscale/CGNAT VPN). Returns `true` when external `/meta` lookup should be skipped.
+    /// For public servers, restores any cached public metadata and returns `false`.
+    pub fn apply_local_scope_meta(&self, server: &ServerSpec) -> bool {
+        let scope = classify_server_scope(server);
+        let mut st = self.state.lock().unwrap();
+        if scope == ServerScope::Public {
+            st.active_local_scope = false;
+            if !st.public_isp.is_empty() {
+                st.isp = st.public_isp.clone();
+                st.asn = st.public_asn.clone();
+                st.location = st.public_location.clone();
+                st.ip = st.public_ip.clone();
+            } else {
+                st.isp = "Detecting ISP...".to_string();
+                st.asn.clear();
+                st.location = "Detecting location...".to_string();
+                st.ip = "...".to_string();
+            }
+            return false;
+        }
+
+        let suffix = if server.provider == ProviderKind::Blip {
+            "blip --serve"
+        } else {
+            "custom"
+        };
+        let (isp_label, loc_label, ip_label) = match scope {
+            ServerScope::Loopback => ("Loopback", "Localhost", "N/A (local)"),
+            ServerScope::PrivateLan => ("Private LAN", "Local Network", "N/A (LAN)"),
+            ServerScope::VpnOverlay => {
+                let lbl = if is_tailscale_specific_host(&server.host)
+                    || st.vpn_name.to_ascii_lowercase().contains("tailscale")
+                {
+                    "Tailscale / VPN"
+                } else {
+                    "VPN Tunnel"
+                };
+                (lbl, "VPN Peer", "N/A (VPN)")
+            }
+            ServerScope::Public => unreachable!(),
+        };
+        st.active_local_scope = true;
+        st.isp = format!("{isp_label} ({suffix})");
+        st.asn.clear();
+        st.location = loc_label.to_string();
+        st.ip = ip_label.to_string();
+        true
+    }
+
+    pub fn fetch_network_meta_for_server(&self, server: &ServerSpec) {
         let (summary, iface_type, vpn_name, lan_ip) = detect_local_interface();
         {
             let mut st = self.state.lock().unwrap();
@@ -309,7 +370,13 @@ impl SpeedTestRunner {
             st.vpn_name = vpn_name;
             st.lan_ip = lan_ip;
         }
+        if self.apply_local_scope_meta(server) {
+            return;
+        }
+        self.fetch_public_network_meta();
+    }
 
+    fn fetch_public_network_meta(&self) {
         let agent = Self::build_agent(8);
         if let Ok(resp) =
             Self::apply_browser_headers(agent.get("https://speed.cloudflare.com/meta")).call()
@@ -361,18 +428,29 @@ impl SpeedTestRunner {
                             .unwrap_or("Unknown")
                             .to_string();
 
-                        let mut st = self.state.lock().unwrap();
-                        st.isp = strip_terminal_escapes(&isp, false).trim().to_string();
-                        st.asn = strip_terminal_escapes(&asn_str, false).trim().to_string();
-                        st.location = strip_terminal_escapes(&location, false).trim().to_string();
-                        if !country_cc.is_empty() {
-                            st.user_country = country_cc;
-                        }
-                        st.ip = strip_terminal_escapes(&ip, false).trim().to_string();
+                        let clean_isp = strip_terminal_escapes(&isp, false).trim().to_string();
+                        let clean_asn = strip_terminal_escapes(&asn_str, false).trim().to_string();
+                        let clean_loc = strip_terminal_escapes(&location, false).trim().to_string();
+                        let clean_ip = strip_terminal_escapes(&ip, false).trim().to_string();
                         let colo_code =
                             strip_terminal_escapes(&colo_code, false).trim().to_string();
                         let colo_disp =
                             strip_terminal_escapes(&colo_disp, false).trim().to_string();
+
+                        let mut st = self.state.lock().unwrap();
+                        st.public_isp = clean_isp.clone();
+                        st.public_asn = clean_asn.clone();
+                        st.public_location = clean_loc.clone();
+                        st.public_ip = clean_ip.clone();
+                        if !country_cc.is_empty() {
+                            st.user_country = country_cc;
+                        }
+                        if !st.active_local_scope {
+                            st.isp = clean_isp;
+                            st.asn = clean_asn;
+                            st.location = clean_loc;
+                            st.ip = clean_ip;
+                        }
                         st.cf_colo_code = colo_code.clone();
                         st.cf_colo_display = colo_disp.clone();
                         if st.edge_server.starts_with("speed.cloudflare.com") {
@@ -430,14 +508,25 @@ impl SpeedTestRunner {
                             .map(|s| s.trim().to_ascii_uppercase())
                             .filter(|s| s.len() == 2 && s.chars().all(|c| c.is_ascii_alphabetic()))
                             .unwrap_or_default();
+                        let clean_isp = strip_terminal_escapes(&isp, false).trim().to_string();
+                        let clean_asn = strip_terminal_escapes(&asn_str, false).trim().to_string();
+                        let clean_loc = strip_terminal_escapes(&location, false).trim().to_string();
+                        let clean_ip = strip_terminal_escapes(&ip, false).trim().to_string();
+
                         let mut st = self.state.lock().unwrap();
-                        st.isp = strip_terminal_escapes(&isp, false).trim().to_string();
-                        st.asn = strip_terminal_escapes(&asn_str, false).trim().to_string();
-                        st.location = strip_terminal_escapes(&location, false).trim().to_string();
+                        st.public_isp = clean_isp.clone();
+                        st.public_asn = clean_asn.clone();
+                        st.public_location = clean_loc.clone();
+                        st.public_ip = clean_ip.clone();
                         if !country_cc.is_empty() {
                             st.user_country = country_cc;
                         }
-                        st.ip = strip_terminal_escapes(&ip, false).trim().to_string();
+                        if !st.active_local_scope {
+                            st.isp = clean_isp;
+                            st.asn = clean_asn;
+                            st.location = clean_loc;
+                            st.ip = clean_ip;
+                        }
                         st.cf_colo_code = colo_code.clone();
                         st.cf_colo_display = colo_disp.clone();
                         if st.edge_server.starts_with("speed.cloudflare.com") {
@@ -452,7 +541,7 @@ impl SpeedTestRunner {
         }
 
         let mut st = self.state.lock().unwrap();
-        if st.isp == "Detecting ISP..." {
+        if !st.active_local_scope && st.isp == "Detecting ISP..." {
             st.isp = "Unavailable".to_string();
             st.location = "Unknown".to_string();
         }
@@ -597,6 +686,10 @@ impl SpeedTestRunner {
                         && matches!(*e, ureq::Error::Status(405 | 416 | 501, _)) =>
                 {
                     call_req(true).map_err(|e| match *e {
+                        ureq::Error::Status(401, _) => TestError::Permission(
+                            "HTTP 401 Unauthorized (pass --token <CODE> or set BLIP_SERVER_TOKEN)"
+                                .to_string(),
+                        ),
                         ureq::Error::Status(403, _) => {
                             TestError::Permission("HTTP 403".to_string())
                         }
@@ -605,6 +698,12 @@ impl SpeedTestRunner {
                     })?
                 }
                 Err(e) => match *e {
+                    ureq::Error::Status(401, _) => {
+                        return Err(TestError::Permission(
+                            "HTTP 401 Unauthorized (pass --token <CODE> or set BLIP_SERVER_TOKEN)"
+                                .to_string(),
+                        ));
+                    }
                     ureq::Error::Status(403, _) => {
                         return Err(TestError::Permission("HTTP 403".to_string()));
                     }
@@ -1173,10 +1272,11 @@ impl SpeedTestRunner {
 
                 while !stop.load(Ordering::Relaxed) && !runner.is_cancelled() {
                     let cur = total.load(Ordering::Relaxed);
-                    if cur >= eff_max.load(Ordering::Relaxed) {
+                    let cur_cap = eff_max.load(Ordering::Relaxed);
+                    if cur >= cur_cap {
                         break;
                     }
-                    let cf_bytes = chunk_cfg.load(Ordering::Relaxed);
+                    let cf_bytes = chunk_cfg.load(Ordering::Relaxed).min(cur_cap.max(1_000_000));
                     let req = match srv.provider {
                         ProviderKind::Cloudflare => SpeedTestRunner::apply_browser_headers(
                             ag.get(&format!("{}?bytes={cf_bytes}", srv.down_url)),
@@ -1231,6 +1331,16 @@ impl SpeedTestRunner {
                                 }
                             }
                         }
+                        Err(ureq::Error::Status(401, _)) => {
+                            let mut slot = err_slot.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(TestError::Permission(
+                                    "HTTP 401 Unauthorized (pass --token <CODE> or set BLIP_SERVER_TOKEN)"
+                                        .to_string(),
+                                ));
+                            }
+                            break;
+                        }
                         Err(ureq::Error::Status(403, _)) => {
                             let mut slot = err_slot.lock().unwrap();
                             if slot.is_none() {
@@ -1273,7 +1383,7 @@ impl SpeedTestRunner {
             {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(5));
         }
 
         let phase_t0 = Instant::now();
@@ -1301,7 +1411,41 @@ impl SpeedTestRunner {
                 }
                 return Err(TestError::Cancelled);
             }
-            std::thread::sleep(Duration::from_millis(100));
+            // Sleep in 20 ms sub-steps (5 x 20 ms = 100 ms sample slice) so ultra-fast 10G+
+            // / loopback links auto-stretch the transfer cap BEFORE workers hit the 1 GB preset
+            // cap in <150 ms.
+            let slice_deadline = Instant::now() + Duration::from_millis(100);
+            while Instant::now() < slice_deadline {
+                if self.is_cancelled() {
+                    stop_flag.store(true, Ordering::Relaxed);
+                    for h in handles {
+                        let _ = h.join();
+                    }
+                    return Err(TestError::Cancelled);
+                }
+                let rem = slice_deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(rem.min(Duration::from_millis(20)));
+                let cur_sub = total_bytes.load(Ordering::Relaxed);
+                if !opts.explicit_max_bytes && cur_sub >= 10_000_000 {
+                    let el = phase_t0.elapsed().as_secs_f64().max(0.01);
+                    let est_mbps = (cur_sub as f64 * 8.0) / (el * 1_000_000.0);
+                    if est_mbps >= 1000.0 {
+                        let needed_mb = ((est_mbps * duration.as_secs_f64() * 1.5) / 8.0)
+                            .ceil()
+                            .clamp(1000.0, 10_000.0) as u64;
+                        effective_max_bytes.fetch_max(needed_mb * 1_000_000, Ordering::Relaxed);
+                        if est_mbps >= 1500.0 {
+                            down_chunk_bytes.store(250_000_000, Ordering::Relaxed);
+                        }
+                    }
+                }
+                if phase_t0.elapsed() >= duration
+                    || cur_sub >= effective_max_bytes.load(Ordering::Relaxed)
+                    || active_workers.load(Ordering::Relaxed) == 0
+                {
+                    break;
+                }
+            }
             let now = Instant::now();
             let elapsed = now.duration_since(phase_t0);
             let elapsed_secs = elapsed.as_secs_f64();
@@ -2570,6 +2714,145 @@ pub fn detect_local_interface() -> (String, String, String, String) {
     };
 
     (iface_summary, iface_type, vpn_name, lan_ip)
+}
+
+/// Detect local RFC 1918 LAN IPv4 and optional Tailscale/VPN CGNAT (`100.64.0.0/10`) IPv4
+/// for ready-to-copy client connection hints when `blip --serve` binds to `0.0.0.0`.
+pub fn detect_serve_advertised_ips() -> (Option<String>, Option<String>) {
+    let mut lan_ip: Option<String> = None;
+    let mut tailscale_ip: Option<String> = None;
+
+    for probe in ["1.1.1.1:80", "10.255.255.255:80"] {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(probe).is_ok() {
+                if let Ok(addr) = sock.local_addr() {
+                    if let IpAddr::V4(v4) = addr.ip() {
+                        if v4.is_private() {
+                            lan_ip = Some(v4.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let iface_addrs: Vec<(String, std::net::Ipv4Addr)> = if cfg!(target_os = "linux") {
+        Command::new("ip")
+            .args(["-4", "-o", "addr", "show"])
+            .output()
+            .ok()
+            .map(|out| parse_linux_ip_addr_entries(&String::from_utf8_lossy(&out.stdout)))
+            .unwrap_or_default()
+    } else if cfg!(target_os = "macos") {
+        Command::new("ifconfig")
+            .output()
+            .ok()
+            .map(|out| parse_macos_ifconfig_ipv4_entries(&String::from_utf8_lossy(&out.stdout)))
+            .unwrap_or_default()
+    } else if cfg!(target_os = "windows") {
+        Command::new("netsh")
+            .args(["interface", "ipv4", "show", "addresses"])
+            .output()
+            .ok()
+            .map(|out| parse_windows_netsh_ipv4_entries(&String::from_utf8_lossy(&out.stdout)))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    for (iface, ip) in iface_addrs {
+        let is_vpn = is_vpn_iface(&iface) || is_windows_vpn_name(&iface);
+        if is_vpn && is_cgnat_ipv4(ip) && tailscale_ip.is_none() {
+            tailscale_ip = Some(ip.to_string());
+        } else if !is_vpn && ip.is_private() && lan_ip.is_none() {
+            lan_ip = Some(ip.to_string());
+        }
+    }
+
+    (lan_ip, tailscale_ip)
+}
+
+pub(crate) fn parse_linux_ip_addr_entries(output: &str) -> Vec<(String, std::net::Ipv4Addr)> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 4 || parts[2] != "inet" {
+            continue;
+        }
+        let iface = parts[1].split('@').next().unwrap_or(parts[1]);
+        let ip_str = parts[3].split('/').next().unwrap_or(parts[3]);
+        if let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() {
+            out.push((iface.to_string(), ip));
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_macos_ifconfig_ipv4_entries(output: &str) -> Vec<(String, std::net::Ipv4Addr)> {
+    let mut out = Vec::new();
+    let mut cur_if = String::new();
+    for line in output.lines() {
+        if !line.is_empty() && !line.starts_with(char::is_whitespace) {
+            if let Some((name, _)) = line.split_once(':') {
+                cur_if = name.to_string();
+            }
+        } else if !cur_if.is_empty() {
+            if let Some(ip_str) = extract_ifconfig_inet_ipv4(line) {
+                if let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() {
+                    out.push((cur_if.clone(), ip));
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_windows_netsh_ipv4_entries(output: &str) -> Vec<(String, std::net::Ipv4Addr)> {
+    let mut out = Vec::new();
+    let mut cur_iface: Option<String> = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !line.starts_with(char::is_whitespace) {
+            cur_iface = trimmed
+                .find('"')
+                .and_then(|start| {
+                    let rest = &trimmed[start + 1..];
+                    rest.find('"').map(|end| rest[..end].to_string())
+                })
+                .filter(|name| !name.is_empty());
+            continue;
+        }
+        let Some(ref iface) = cur_iface else {
+            continue;
+        };
+        let Some((key, val)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let low_key = key.to_lowercase();
+        let is_ip_field = low_key.contains("ip")
+            && !low_key.contains("subnet")
+            && !low_key.contains("prefix")
+            && !low_key.contains("mask")
+            && !low_key.contains("gateway")
+            && !low_key.contains("dns")
+            && !low_key.contains("wins");
+        if !is_ip_field {
+            continue;
+        }
+        let val_trimmed = val.trim();
+        if val_trimmed.contains('/') {
+            continue;
+        }
+        let ip_str = val_trimmed.split_whitespace().next().unwrap_or("");
+        if let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() {
+            out.push((iface.clone(), ip));
+        }
+    }
+    out
 }
 
 /// True when `raw` is a valid IPv4 address that is not loopback (`127.0.0.0/8`),

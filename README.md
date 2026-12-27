@@ -410,7 +410,7 @@ blip --history --db /path/to.db     # Use a custom SQLite database
 | `--up-url URL` | — | Explicit upload endpoint URL for custom or static HTTP servers |
 | `--ping-url URL` | — | Explicit latency probe URL for custom servers |
 | `--download-only` | `false` | Skip the upload phase (automatic for static HTTP URLs without `--up-url`, emitting `upload_mbps: null` in JSON) |
-| `--server-token TOKEN` | — | Bearer / `X-Blip-Token` auth token for protected custom or `blip --serve` endpoints (overrides `BLIP_SERVER_TOKEN`) |
+| `--server-token TOKEN` | — | Bearer / `X-Blip-Token` auth token for protected custom or `blip --serve` endpoints (alias: `--token`, or `BLIP_SERVER_TOKEN`) |
 | `--fastest` | `false` | Probe verified candidate servers in parallel and pick the lowest-RTT healthy node (conflicts with `--server`) |
 | `--include-community` | `false` | Include community LibreSpeed nodes in `--fastest` auto-selection |
 | `--include-custom` | `false` | Include user-defined custom servers in `--fastest` auto-selection |
@@ -423,6 +423,14 @@ blip --history --db /path/to.db     # Use a custom SQLite database
 | `--server-remove ID` | — | Remove a custom server from `~/.blip/config.json` by ID or name |
 | `--server-pin ID` / `--server-unpin ID` | — | Pin or unpin a favorite server ID to the top of `[G]` and `--list-servers` (stored in SQLite preferences) |
 | `--ca-cert PATH` | — | Path to a custom PEM CA certificate bundle (overrides `BLIP_CA_CERT` / `SSL_CERT_FILE`; OS system CAs are trusted by default) |
+| `--serve` | `false` | Run built-in HTTP/1.1 speed-test server (live TUI monitor by default; add `--cli` or `--json` for headless) |
+| `--bind ADDR[:PORT]` | `127.0.0.1:5210` | Bind address for `--serve` (bare IP uses `--port`/`5210`; e.g., `--bind 100.84.12.5` for Tailscale-only) |
+| `--port PORT` | `5210` | Override the `--serve` listen port (`1`–`65535`) |
+| `--lan` | `false` | Shorthand for `--bind 0.0.0.0:<port>` (prints ready-to-copy LAN & Tailscale client commands) |
+| `--token SECRET` | auto 4-char code | Auth token for `--serve` (overrides auto-generated case-insensitive 4-char pairing code & `BLIP_SERVER_TOKEN`) or custom `--server` |
+| `--no-auth` | `false` | Disable token authentication for `--serve` (for scripts, Docker, or isolated CI) |
+| `--max-connections N` | `32` | Maximum concurrent client connections for `--serve` (`1`–`256`) |
+| `--max-request-mb MB` | `500` | Maximum payload size per `GET /__down` or `POST /__up` request in `--serve` (`10`–`2000`) |
 | `--expect-edge IATA` | — | Warn on `stderr` and set `"edge_matched"` in JSON if Cloudflare edge IATA differs (e.g., `BOM`) |
 | `--install-desktop` | `false` | Install a Linux `.desktop` launcher (`~/.local/share/applications/blip.desktop`) and exit |
 | `--uninstall-desktop` | `false` | Remove the Linux `.desktop` launcher and exit |
@@ -449,9 +457,25 @@ blip --server nuremberg
 blip --server https://speed.example.org/              # Auto-probed (/ __blip -> /empty.php -> static HTTP)
 blip --server https://mirror.example.org/100MB.bin    # Static HTTP file (clean download-only unless --up-url set)
 blip --server https://files.example.org/pkg.whl --server-kind http --download-only
-blip --server-add --name "Home NAS" --url http://192.168.1.50:8080 --server-kind blip --capacity 10G
+blip --server-add --name "Home NAS" --url http://192.168.1.50:5210 --server-kind blip --capacity 10G
 blip --server-pin hetzner-nbg1
 ```
+
+### Self-hosted LAN / Tailscale / VPS Mode (`blip --serve`)
+
+Run the same `blip` binary on both ends for `iperf3`-style private LAN, Wi-Fi, Tailscale/WireGuard VPN, or VPS throughput & bufferbloat testing (plain HTTP/1.1 keep-alive, zero external dependencies). By default `--serve` binds safely to `127.0.0.1:5210` and prints a random 4-character alphanumeric pairing code (case-insensitive, skipping `0/O/1/I`); pass `--lan` to listen on `0.0.0.0:5210` with ready-to-copy LAN and Tailscale commands, `--bind <ip>` (e.g. your Tailscale `100.x.y.z` IP), `--port <PORT>` to change the port, `--token <SECRET>` for a fixed case-sensitive secret, or `--no-auth` for automated scripts/CI:
+
+```bash
+# On your NAS, homelab box, or laptop
+blip --serve --lan                                # live TUI monitor on 0.0.0.0:5210 + auto 4-char code
+blip --serve --bind 100.84.12.5                   # Tailscale-only (encrypted WireGuard overlay)
+blip --serve --cli --lan --token mysecret --json  # headless NDJSON mode for systemd / Docker / SSH
+
+# From any client machine (auto-detects /__blip; full TUI, bufferbloat & Server-ACK upload)
+blip --server http://192.168.1.50:5210 --token K7M4
+```
+
+When targeting a local, LAN, or Tailscale/VPN `blip --serve` endpoint, the client skips external Cloudflare `/meta` lookups (works 100% offline/air-gapped), labels the profile accurately (`Loopback`, `Private LAN`, or `Tailscale / VPN`), and scopes the TUI history/trends cleanly to that server so multi-gigabit LAN/loopback tests never skew your regular internet history.
 
 In the TUI, press `G` to open the **Server Picker**: view live background RTTs, published `Link` capacity tiers (`Anycast`, `10G`, `25G`, `--`), and trust badges (`verified`, `custom`, `community`), press `/` to filter, `o`/`O` to sort (starting with RTT asc, then Country, Name, Default), `F` to auto-pick the fastest verified node near you, `*` or `P` to pin favorites, `V` to toggle Trusted-Only vs All, and `A` / `E` / `D` to add, edit (with `Ctrl+T` live probe), or delete custom servers saved atomically to `~/.blip/config.json`.
 

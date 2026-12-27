@@ -306,7 +306,7 @@ pub struct CliArgs {
     #[arg(
         long = "server-token",
         value_name = "TOKEN",
-        help = "Bearer/auth token for protected custom or blip --serve endpoints (or BLIP_SERVER_TOKEN)"
+        help = "Auth token for protected custom or blip --serve endpoints (alias: --token, or BLIP_SERVER_TOKEN)"
     )]
     pub server_token: Option<String>,
 
@@ -460,6 +460,66 @@ pub struct CliArgs {
         help = "Run extended bufferbloat soak (12s+/phase, 100ms loaded probes, full mean/p95/max stats)"
     )]
     pub bufferbloat: bool,
+
+    #[arg(
+        long = "serve",
+        help = "Run built-in HTTP/1.1 speed-test server (TUI monitor by default; add --cli or --json for headless)"
+    )]
+    pub serve: bool,
+
+    #[arg(
+        long = "bind",
+        value_name = "ADDR[:PORT]",
+        help = "Bind address for --serve (default: 127.0.0.1:5210; bare IP uses --port/5210)"
+    )]
+    pub bind: Option<String>,
+
+    #[arg(
+        long = "port",
+        value_parser = clap::value_parser!(u16).range(1..=65535),
+        value_name = "PORT",
+        help = "Override listen port for --serve (default: 5210)"
+    )]
+    pub port: Option<u16>,
+
+    #[arg(
+        long = "lan",
+        conflicts_with = "bind",
+        help = "Bind --serve to 0.0.0.0:<port> for LAN and Tailscale/VPN access"
+    )]
+    pub lan: bool,
+
+    #[arg(
+        long = "token",
+        value_name = "SECRET",
+        help = "Auth token for --serve (overrides auto 4-char code & BLIP_SERVER_TOKEN) or custom --server"
+    )]
+    pub serve_token: Option<String>,
+
+    #[arg(
+        long = "no-auth",
+        conflicts_with = "serve_token",
+        help = "Disable token authentication for --serve (for scripts or isolated CI)"
+    )]
+    pub no_auth: bool,
+
+    #[arg(
+        long = "max-connections",
+        value_parser = clap::value_parser!(u16).range(1..=256),
+        default_value_t = 32,
+        value_name = "N",
+        help = "Maximum concurrent client connections for --serve (1-256, default: 32)"
+    )]
+    pub max_connections: u16,
+
+    #[arg(
+        long = "max-request-mb",
+        value_parser = clap::value_parser!(u64).range(10..=2000),
+        default_value_t = 500,
+        value_name = "MB",
+        help = "Maximum payload per GET /__down or POST /__up request in --serve (10-2000, default: 500)"
+    )]
+    pub max_request_mb: u64,
 }
 
 pub const MAN_PAGE_TEMPLATE: &str = include_str!("../man/blip.1");
@@ -874,7 +934,7 @@ pub fn run_cli_test(
         ));
     }
 
-    runner.fetch_network_meta();
+    runner.fetch_network_meta_for_server(server);
     if !server.is_cloudflare() {
         let mut st = runner.state.lock().unwrap();
         st.edge_server = server.edge_label();
