@@ -308,6 +308,50 @@ Path to a custom PEM CA certificate bundle added alongside the OS system trust s
 and
 .BR SSL_CERT_FILE ).
 .TP
+.B \-\-serve
+Start the built-in plain HTTP/1.1 keep-alive speed-test server
+.RB ( /__blip ", " /__ping ", " /__down ", " /__up ).
+Launches an interactive TUI monitor when attached to a terminal, or headless
+structured logging with
+.B \-\-cli
+and/or
+.BR \-\-json .
+.TP
+.BI \-\-bind " ADDR:PORT"
+Bind address for
+.B \-\-serve
+(default:
+.BR 127.0.0.1:8080 ;
+pass
+.B 0.0.0.0:8080
+to listen on LAN/VPS interfaces).
+.TP
+.BI \-\-token " SECRET"
+Require constant-time verified
+.B Authorization: Bearer
+or
+.B X\-Blip\-Token
+authentication on
+.B \-\-serve
+(overrides
+.BR BLIP_SERVER_TOKEN ).
+.TP
+.BI \-\-max\-connections " N"
+Maximum concurrent client connections for
+.B \-\-serve
+(1\-256, default:
+.BR 32 ).
+.TP
+.BI \-\-max\-request\-mb " MB"
+Maximum payload size per
+.B GET /__down
+or
+.B POST /__up
+request in
+.B \-\-serve
+(10\-2000, default:
+.BR 500 ).
+.TP
 .B \-\-install\-desktop
 Install a Linux
 .I .desktop

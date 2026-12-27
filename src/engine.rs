@@ -597,6 +597,10 @@ impl SpeedTestRunner {
                         && matches!(*e, ureq::Error::Status(405 | 416 | 501, _)) =>
                 {
                     call_req(true).map_err(|e| match *e {
+                        ureq::Error::Status(401, _) => TestError::Permission(
+                            "HTTP 401 Unauthorized (pass --server-token or set BLIP_SERVER_TOKEN)"
+                                .to_string(),
+                        ),
                         ureq::Error::Status(403, _) => {
                             TestError::Permission("HTTP 403".to_string())
                         }
@@ -605,6 +609,12 @@ impl SpeedTestRunner {
                     })?
                 }
                 Err(e) => match *e {
+                    ureq::Error::Status(401, _) => {
+                        return Err(TestError::Permission(
+                            "HTTP 401 Unauthorized (pass --server-token or set BLIP_SERVER_TOKEN)"
+                                .to_string(),
+                        ));
+                    }
                     ureq::Error::Status(403, _) => {
                         return Err(TestError::Permission("HTTP 403".to_string()));
                     }
@@ -1173,10 +1183,11 @@ impl SpeedTestRunner {
 
                 while !stop.load(Ordering::Relaxed) && !runner.is_cancelled() {
                     let cur = total.load(Ordering::Relaxed);
-                    if cur >= eff_max.load(Ordering::Relaxed) {
+                    let cur_cap = eff_max.load(Ordering::Relaxed);
+                    if cur >= cur_cap {
                         break;
                     }
-                    let cf_bytes = chunk_cfg.load(Ordering::Relaxed);
+                    let cf_bytes = chunk_cfg.load(Ordering::Relaxed).min(cur_cap.max(1_000_000));
                     let req = match srv.provider {
                         ProviderKind::Cloudflare => SpeedTestRunner::apply_browser_headers(
                             ag.get(&format!("{}?bytes={cf_bytes}", srv.down_url)),
@@ -1230,6 +1241,16 @@ impl SpeedTestRunner {
                                     }
                                 }
                             }
+                        }
+                        Err(ureq::Error::Status(401, _)) => {
+                            let mut slot = err_slot.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(TestError::Permission(
+                                    "HTTP 401 Unauthorized (pass --server-token or set BLIP_SERVER_TOKEN)"
+                                        .to_string(),
+                                ));
+                            }
+                            break;
                         }
                         Err(ureq::Error::Status(403, _)) => {
                             let mut slot = err_slot.lock().unwrap();

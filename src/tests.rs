@@ -4642,3 +4642,254 @@ fn test_geo_aware_fastest_candidate_shortlist() {
     assert_eq!(au_shortlist.len(), 2);
     assert!(au_shortlist.iter().all(|s| s.country == "AU"));
 }
+
+#[test]
+fn test_blip_serve_end_to_end_client_and_autodetect() {
+    use crate::engine::{SpeedTestRunner, TestOptions};
+    use crate::serve::{BlipServer, ServeConfig};
+    use crate::servers::{
+        resolve_server_with_options, ProviderKind, ServerKindHint, ServerResolveOptions,
+    };
+
+    let cfg = ServeConfig {
+        bind: "127.0.0.1:0".to_string(),
+        token: None,
+        max_connections: 32,
+        max_request_mb: 500,
+        ..ServeConfig::default()
+    };
+    let mut server = BlipServer::start(cfg).expect("blip --serve must bind loopback");
+    assert!(!server.is_exposed());
+    let base_url = format!("http://{}", server.addr());
+
+    // Auto-detection must identify ProviderKind::Blip via /__blip
+    let resolved = resolve_server_with_options(
+        Some(&base_url),
+        None,
+        &[],
+        &ServerResolveOptions {
+            kind: ServerKindHint::Auto,
+            allow_network_probe: true,
+            ..ServerResolveOptions::default()
+        },
+    )
+    .expect("auto-resolve against blip --serve must succeed");
+    assert_eq!(resolved.provider, ProviderKind::Blip);
+    assert_eq!(resolved.ping_url, format!("{base_url}/__ping"));
+    assert_eq!(resolved.down_url, format!("{base_url}/__down"));
+    assert_eq!(resolved.up_url, format!("{base_url}/__up"));
+
+    // Run full end-to-end speed test (idle ping + multi-stream down + Server-ACK OLS up + loaded probes)
+    let runner = SpeedTestRunner::new();
+    let opts = TestOptions {
+        duration_secs: 2,
+        streams: Some(2),
+        max_down_bytes: 500_000_000,
+        max_up_bytes: 200_000_000,
+        explicit_max_bytes: true,
+        ..TestOptions::default()
+    };
+    let res = runner
+        .run_test_with_options(&resolved, opts)
+        .expect("end-to-end blip client <-> blip --serve test must pass");
+    assert!(res.ping_ms >= 0.0 && res.ping_ms < 500.0);
+    assert!(res.down_mbps > 0.0, "expected positive down_mbps");
+    assert!(res.up_mbps > 0.0, "expected positive up_mbps");
+    assert!(!res.download_only);
+    assert!(res.down_latency_ms.is_some() || res.actual_down_mb >= 100.0);
+    assert!(res.up_latency_ms.is_some() || res.actual_up_mb >= 50.0);
+
+    let stats = server.stats();
+    assert!(stats.bytes_sent.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    assert!(
+        stats
+            .bytes_received
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
+    );
+    assert!(
+        stats
+            .total_requests
+            .load(std::sync::atomic::Ordering::Relaxed)
+            >= 16
+    );
+
+    server.stop();
+}
+
+#[test]
+fn test_blip_serve_token_auth_limits_and_connection_cap() {
+    use crate::engine::{SpeedTestRunner, TestError, TestOptions};
+    use crate::serve::{constant_time_eq, BlipServer, ServeConfig};
+    use crate::servers::{
+        resolve_server_with_options, ProviderKind, ServerKindHint, ServerResolveOptions,
+    };
+    use std::net::TcpStream;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    assert!(constant_time_eq(b"secret", b"secret"));
+    assert!(!constant_time_eq(b"secret", b"secreT"));
+    assert!(!constant_time_eq(b"secret", b"secret2"));
+    assert!(!constant_time_eq(b"", b"a"));
+
+    let cfg = ServeConfig {
+        bind: "127.0.0.1:0".to_string(),
+        token: Some("lab-token-42".to_string()),
+        max_connections: 2,
+        max_request_mb: 10,
+        ..ServeConfig::default()
+    };
+    let mut server = BlipServer::start(cfg).unwrap();
+    let addr = server.addr();
+    let base_url = format!("http://{addr}");
+    let agent = crate::tls::agent_builder()
+        .timeout(Duration::from_secs(3))
+        .build();
+
+    // 1. Missing or wrong token returns 401 Unauthorized
+    let no_tok = agent.get(&format!("{base_url}/__blip")).call().unwrap_err();
+    assert!(matches!(no_tok, ureq::Error::Status(401, _)));
+    let wrong_tok = agent
+        .get(&format!("{base_url}/__ping"))
+        .set("Authorization", "Bearer wrong")
+        .call()
+        .unwrap_err();
+    assert!(matches!(wrong_tok, ureq::Error::Status(401, _)));
+    assert!(server.stats().rejected_auth.load(Ordering::Relaxed) >= 2);
+
+    // 2. Unauthenticated auto-detect still recognizes Blip realm and returns actionable 401 error
+    let unauth_srv = resolve_server_with_options(
+        Some(&base_url),
+        None,
+        &[],
+        &ServerResolveOptions {
+            kind: ServerKindHint::Auto,
+            allow_network_probe: true,
+            ..ServerResolveOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(unauth_srv.provider, ProviderKind::Blip);
+    let unauth_err = SpeedTestRunner::new()
+        .run_test_with_options(&unauth_srv, TestOptions::default())
+        .unwrap_err();
+    assert!(
+        matches!(unauth_err, TestError::Permission(ref m) if m.contains("401")),
+        "expected Permission(401), got {unauth_err:?}"
+    );
+
+    // 3. Valid Bearer and X-Blip-Token auth succeed on /__blip and /__ping
+    let ok_bearer = agent
+        .get(&format!("{base_url}/__blip"))
+        .set("Authorization", "Bearer lab-token-42")
+        .call()
+        .unwrap();
+    assert_eq!(ok_bearer.status(), 200);
+    let ok_hdr = agent
+        .get(&format!("{base_url}/__ping"))
+        .set("X-Blip-Token", "lab-token-42")
+        .call()
+        .unwrap();
+    assert_eq!(ok_hdr.status(), 200);
+
+    // 4. Oversized download (> max_request_mb = 10 MB) returns 413 Payload Too Large
+    let over_dl = agent
+        .get(&format!("{base_url}/__down?bytes=20000000"))
+        .set("X-Blip-Token", "lab-token-42")
+        .call()
+        .unwrap_err();
+    assert!(matches!(over_dl, ureq::Error::Status(413, _)));
+
+    // 5. Connection cap (max_connections = 2): hold 2 idle TCP sockets, 3rd gets 503
+    let hold1 = TcpStream::connect(addr).unwrap();
+    let hold2 = TcpStream::connect(addr).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while server.stats().active_connections.load(Ordering::Relaxed) < 2
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let busy = agent
+        .get(&format!("{base_url}/__ping"))
+        .set("X-Blip-Token", "lab-token-42")
+        .call()
+        .unwrap_err();
+    assert!(
+        matches!(busy, ureq::Error::Status(503, _)),
+        "expected 503 when max_connections reached, got {busy:?}"
+    );
+    assert!(server.stats().rejected_limit.load(Ordering::Relaxed) >= 1);
+    drop(hold1);
+    drop(hold2);
+    server.stop();
+
+    // 6. Authenticated end-to-end client run against a token-protected server with normal pool size
+    let mut auth_server = BlipServer::start(ServeConfig {
+        bind: "127.0.0.1:0".to_string(),
+        token: Some("lab-token-42".to_string()),
+        max_connections: 32,
+        max_request_mb: 100,
+        ..ServeConfig::default()
+    })
+    .unwrap();
+    let auth_url = format!("http://{}", auth_server.addr());
+    let authed_srv = resolve_server_with_options(
+        Some(&auth_url),
+        None,
+        &[],
+        &ServerResolveOptions {
+            kind: ServerKindHint::Auto,
+            token: Some("lab-token-42".to_string()),
+            allow_network_probe: true,
+            ..ServerResolveOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(authed_srv.provider, ProviderKind::Blip);
+    let res = SpeedTestRunner::new()
+        .run_test_with_options(
+            &authed_srv,
+            TestOptions {
+                duration_secs: 2,
+                streams: Some(1),
+                max_down_bytes: 10_000_000,
+                max_up_bytes: 4_000_000,
+                explicit_max_bytes: true,
+                ..TestOptions::default()
+            },
+        )
+        .expect("authenticated client test must pass");
+    assert!(res.down_mbps > 0.0 && res.up_mbps > 0.0);
+
+    auth_server.stop();
+}
+
+#[test]
+fn test_cli_serve_flags_parse() {
+    use crate::cli::CliArgs;
+    use clap::Parser;
+
+    let args = CliArgs::try_parse_from([
+        "blip",
+        "--serve",
+        "--bind",
+        "0.0.0.0:9090",
+        "--token",
+        "mysecret",
+        "--max-connections",
+        "64",
+        "--max-request-mb",
+        "1000",
+        "--cli",
+        "--json",
+    ])
+    .unwrap();
+    assert!(args.serve);
+    assert_eq!(args.bind, "0.0.0.0:9090");
+    assert_eq!(args.serve_token.as_deref(), Some("mysecret"));
+    assert_eq!(args.max_connections, 64);
+    assert_eq!(args.max_request_mb, 1000);
+    assert!(args.cli);
+    assert!(args.json);
+}

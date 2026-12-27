@@ -6,6 +6,7 @@ mod doctor;
 mod engine;
 mod export;
 mod history;
+mod serve;
 mod servers;
 mod theme;
 mod tls;
@@ -26,6 +27,7 @@ use crate::doctor::run_doctor;
 use crate::engine::{parse_plan_speeds, SpeedTestRunner};
 use crate::export::ExportFormat;
 use crate::history::HistoryStore;
+use crate::serve::{run_serve, ServeConfig};
 use crate::servers::{
     default_servers_cache_path, load_server_catalog_with_custom, parse_pinned_servers,
     pick_fastest_server_with_options, resolve_server_with_options, FastestOptions,
@@ -225,6 +227,33 @@ fn main() {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         });
+
+    if args.serve {
+        let serve_token = args
+            .serve_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                std::env::var(SERVER_TOKEN_ENV)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        let cfg = ServeConfig {
+            bind: args.bind.clone(),
+            token: serve_token,
+            max_connections: args.max_connections as usize,
+            max_request_mb: args.max_request_mb,
+            privacy: settings.privacy,
+            no_color: settings.no_color,
+            theme: settings.theme.clone(),
+            as_json,
+        };
+        let headless = args.cli || as_json;
+        std::process::exit(run_serve(cfg, headless));
+    }
 
     if args.server_add {
         let url_src = args.server_url.as_deref().or(args.server.as_deref());

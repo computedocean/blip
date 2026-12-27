@@ -1077,8 +1077,8 @@ pub fn detect_url_provider(url: &str, token: Option<&str>, timeout: Duration) ->
 
     // 1. Check native blip --serve capability handshake (GET /__blip)
     let blip_url = format!("{base}/__blip");
-    if let Ok(resp) = apply_server_token(agent.get(&blip_url), token).call() {
-        if resp.status() == 200 {
+    match apply_server_token(agent.get(&blip_url), token).call() {
+        Ok(resp) if resp.status() == 200 => {
             if let Some(body) = read_bounded_string(resp.into_reader(), 4096) {
                 let lower = body.to_ascii_lowercase();
                 if lower.contains("\"blip\"") || lower.contains("service") && lower.contains("blip")
@@ -1087,6 +1087,14 @@ pub fn detect_url_provider(url: &str, token: Option<&str>, timeout: Duration) ->
                 }
             }
         }
+        Err(ureq::Error::Status(401, resp))
+            if resp
+                .header("www-authenticate")
+                .is_some_and(|v| v.contains("realm=\"blip\"")) =>
+        {
+            return ProviderKind::Blip;
+        }
+        _ => {}
     }
 
     // 2. Check LibreSpeed empty.php probe (must be 200/204 with empty or tiny non-HTML body)

@@ -423,6 +423,11 @@ blip --history --db /path/to.db     # Use a custom SQLite database
 | `--server-remove ID` | — | Remove a custom server from `~/.blip/config.json` by ID or name |
 | `--server-pin ID` / `--server-unpin ID` | — | Pin or unpin a favorite server ID to the top of `[G]` and `--list-servers` (stored in SQLite preferences) |
 | `--ca-cert PATH` | — | Path to a custom PEM CA certificate bundle (overrides `BLIP_CA_CERT` / `SSL_CERT_FILE`; OS system CAs are trusted by default) |
+| `--serve` | `false` | Run built-in HTTP/1.1 speed-test server (live TUI monitor by default; add `--cli` or `--json` for headless) |
+| `--bind ADDR:PORT` | `127.0.0.1:8080` | Bind address for `--serve` (use `0.0.0.0:8080` for LAN / VPN / VPS access) |
+| `--token SECRET` | — | Require `Authorization: Bearer` / `X-Blip-Token` auth on `--serve` (overrides `BLIP_SERVER_TOKEN`) |
+| `--max-connections N` | `32` | Maximum concurrent client connections for `--serve` (`1`–`256`) |
+| `--max-request-mb MB` | `500` | Maximum payload size per `GET /__down` or `POST /__up` request in `--serve` (`10`–`2000`) |
 | `--expect-edge IATA` | — | Warn on `stderr` and set `"edge_matched"` in JSON if Cloudflare edge IATA differs (e.g., `BOM`) |
 | `--install-desktop` | `false` | Install a Linux `.desktop` launcher (`~/.local/share/applications/blip.desktop`) and exit |
 | `--uninstall-desktop` | `false` | Remove the Linux `.desktop` launcher and exit |
@@ -451,6 +456,19 @@ blip --server https://mirror.example.org/100MB.bin    # Static HTTP file (clean 
 blip --server https://files.example.org/pkg.whl --server-kind http --download-only
 blip --server-add --name "Home NAS" --url http://192.168.1.50:8080 --server-kind blip --capacity 10G
 blip --server-pin hetzner-nbg1
+```
+
+### Self-hosted LAN / Homelab / VPS Mode (`blip --serve`)
+
+Run the same `blip` binary on both ends for `iperf3`-style private LAN, Wi-Fi, VPN, or VPS throughput & bufferbloat testing (plain HTTP/1.1 keep-alive, zero external dependencies):
+
+```bash
+# On your NAS, homelab box, or VPS (binds 127.0.0.1:8080 by default for safety)
+blip --serve --bind 0.0.0.0:8080 --token mysecret      # live TUI server monitor
+blip --serve --cli --bind 0.0.0.0:8080 --json          # headless NDJSON mode for systemd / Docker / SSH
+
+# From any client machine (auto-detects /__blip; full TUI, bufferbloat & Server-ACK upload)
+blip --server http://192.168.1.50:8080 --server-token mysecret
 ```
 
 In the TUI, press `G` to open the **Server Picker**: view live background RTTs, published `Link` capacity tiers (`Anycast`, `10G`, `25G`, `--`), and trust badges (`verified`, `custom`, `community`), press `/` to filter, `o`/`O` to sort (starting with RTT asc, then Country, Name, Default), `F` to auto-pick the fastest verified node near you, `*` or `P` to pin favorites, `V` to toggle Trusted-Only vs All, and `A` / `E` / `D` to add, edit (with `Ctrl+T` live probe), or delete custom servers saved atomically to `~/.blip/config.json`.

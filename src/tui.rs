@@ -5768,6 +5768,7 @@ impl BlipTuiApp {
                     row("blip --fastest", "Geo-aware lowest-RTT verified server (opt-in --include-community)"),
                     row("blip --list-servers", "List servers (--trusted-only, --ping, --server-add/--pin)"),
                     row("blip --download-only", "Skip upload phase (auto on static HTTP without --up-url)"),
+                    row("blip --serve", "Run built-in LAN/VPS server (--bind, --token, --cli, --json)"),
                     row("blip --history", "Print history table (--json, --privacy, --db <path>)"),
                     row("blip --ca-cert", "Trust custom PEM CA bundle (OS CAs trusted by default)"),
                     row("blip --doctor", "Check TLS, DNS, endpoints, SQLite, config & cache"),

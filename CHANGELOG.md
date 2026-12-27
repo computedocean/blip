@@ -19,6 +19,10 @@ All notable changes to `blip` — including pre-releases — are documented in t
   - Verified remote and cached `verified_servers.json` payloads in `blip` using bundled `ring::signature::ED25519` (zero new transitive crates) and removed the hardcoded Hetzner server array from the binary (keeping only `Cloudflare Anycast` as offline fallback).
   - Enforced DNS-level Anti-SSRF protection and HTTPS-only standard port validation across remote `verified` and `community` servers (blocking loopback, RFC 1918, CGNAT, link-local/cloud metadata, and IPv6 ULA while keeping user-defined `custom` servers unrestricted for LAN/homelab testing).
   - Added curated `Link` capacity tiers (`Anycast`, `10G`, `25G`, `--`, plus optional `--capacity` / `config.json` `capacity` for custom servers) across `[G]` Server Picker and `--list-servers` (`--json`), and upgraded `--fastest` / `[F]` to shortlist same-country and same-continent verified nodes using detected geolocation.
+- **Built-in `blip --serve` Client-Server Mode ([#57](https://github.com/picogeeks/blip/issues/57)):**
+  - Added pure-Rust HTTP/1.1 keep-alive server (`src/serve.rs`, zero new crates) exposing `GET /__blip`, `GET /__ping`, `GET /__down?bytes=N` (streaming from a shared `1 MB` incompressible `xorshift64` buffer), and `POST /__up` (full body drain for exact Server-ACK OLS uploads).
+  - Defaults safely to `127.0.0.1:8080` (`--bind 0.0.0.0:8080` opt-in with non-loopback exposure warning), supports constant-time `--token` / `BLIP_SERVER_TOKEN` auth (`Authorization: Bearer` / `X-Blip-Token`), enforces `--max-connections` (default `32`, `503` on cap), `--max-request-mb` (default `500`, `413` on oversize), and `15s` idle I/O timeouts.
+  - Added both an interactive `ratatui` server monitor (`blip --serve` with live serving/receiving throughput sparklines, privacy toggle, and request log) and headless `--serve --cli [--json]` NDJSON mode for SSH, systemd, Docker, and CI.
 
 ## [v0.11.1] - 2026-12-26
 

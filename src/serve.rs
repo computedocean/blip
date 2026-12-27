@@ -1,0 +1,1655 @@
+use std::collections::VecDeque;
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use chrono::Local;
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph};
+use ratatui::{Frame, Terminal};
+use serde::Serialize;
+
+use crate::cli::CliPrinter;
+use crate::constants::{
+    build_logo_lines, format_speed_parts, render_sparkline_live, to_ascii, use_unicode, SpeedUnit,
+    MASK_ASCII, MASK_VISUAL, VERSION,
+};
+use crate::theme::{next_theme, TuiColors};
+
+pub const DEFAULT_SERVE_BIND: &str = "127.0.0.1:8080";
+pub const DEFAULT_MAX_CONNECTIONS: usize = 32;
+pub const DEFAULT_MAX_REQUEST_MB: u64 = 500;
+const IDLE_IO_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HEADER_LINES: usize = 64;
+const DEFAULT_DOWN_BYTES: u64 = 25_000_000;
+const PAYLOAD_BUF_LEN: usize = 1024 * 1024; // 1 MB shared incompressible payload buffer
+const UPLOAD_DRAIN_BUF_LEN: usize = 256 * 1024;
+const MAX_RECENT_EVENTS: usize = 64;
+
+static INCOMPRESSIBLE_PAYLOAD: OnceLock<Vec<u8>> = OnceLock::new();
+
+fn payload_buffer() -> &'static [u8] {
+    INCOMPRESSIBLE_PAYLOAD.get_or_init(|| {
+        let mut buf = vec![0u8; PAYLOAD_BUF_LEN];
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut i = 0usize;
+        while i + 8 <= buf.len() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            buf[i..i + 8].copy_from_slice(&state.to_le_bytes());
+            i += 8;
+        }
+        buf
+    })
+}
+
+/// Constant-time byte slice equality (no early exit on mismatch).
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff: u8 = if a.len() == b.len() { 0 } else { 1 };
+    for i in 0..max_len {
+        let ba = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= ba ^ bb;
+    }
+    diff == 0
+}
+
+#[derive(Debug, Clone)]
+pub struct ServeConfig {
+    pub bind: String,
+    pub token: Option<String>,
+    pub max_connections: usize,
+    pub max_request_mb: u64,
+    pub privacy: bool,
+    pub no_color: bool,
+    pub theme: String,
+    pub as_json: bool,
+}
+
+impl Default for ServeConfig {
+    fn default() -> Self {
+        Self {
+            bind: DEFAULT_SERVE_BIND.to_string(),
+            token: None,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_request_mb: DEFAULT_MAX_REQUEST_MB,
+            privacy: false,
+            no_color: false,
+            theme: "default".to_string(),
+            as_json: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServeEvent {
+    pub ts: String,
+    pub client: String,
+    pub method: String,
+    pub path: String,
+    pub bytes: u64,
+    pub status: u16,
+    pub duration_ms: f64,
+}
+
+pub struct ServeStats {
+    pub started_at: Instant,
+    pub active_connections: AtomicUsize,
+    pub peak_connections: AtomicUsize,
+    pub total_connections: AtomicU64,
+    pub total_requests: AtomicU64,
+    pub rejected_auth: AtomicU64,
+    pub rejected_limit: AtomicU64,
+    pub bytes_sent: AtomicU64,
+    pub bytes_received: AtomicU64,
+    pub recent_events: Mutex<VecDeque<ServeEvent>>,
+    event_tx: Mutex<Option<mpsc::Sender<ServeEvent>>>,
+}
+
+impl ServeStats {
+    fn new(event_tx: Option<mpsc::Sender<ServeEvent>>) -> Self {
+        Self {
+            started_at: Instant::now(),
+            active_connections: AtomicUsize::new(0),
+            peak_connections: AtomicUsize::new(0),
+            total_connections: AtomicU64::new(0),
+            total_requests: AtomicU64::new(0),
+            rejected_auth: AtomicU64::new(0),
+            rejected_limit: AtomicU64::new(0),
+            bytes_sent: AtomicU64::new(0),
+            bytes_received: AtomicU64::new(0),
+            recent_events: Mutex::new(VecDeque::with_capacity(MAX_RECENT_EVENTS)),
+            event_tx: Mutex::new(event_tx),
+        }
+    }
+
+    fn record_event(&self, ev: ServeEvent) {
+        if let Ok(mut q) = self.recent_events.lock() {
+            if q.len() >= MAX_RECENT_EVENTS {
+                q.pop_back();
+            }
+            q.push_front(ev.clone());
+        }
+        if let Ok(guard) = self.event_tx.lock() {
+            if let Some(ref tx) = *guard {
+                let _ = tx.send(ev);
+            }
+        }
+    }
+}
+
+struct ActiveConnGuard {
+    stats: Arc<ServeStats>,
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.stats
+            .active_connections
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub struct BlipServer {
+    addr: SocketAddr,
+    exposed: bool,
+    stats: Arc<ServeStats>,
+    stop_flag: Arc<AtomicBool>,
+    event_rx: Option<mpsc::Receiver<ServeEvent>>,
+    accept_handle: Option<thread::JoinHandle<()>>,
+}
+
+impl BlipServer {
+    pub fn start(cfg: ServeConfig) -> Result<Self, String> {
+        let listener = TcpListener::bind(&cfg.bind)
+            .map_err(|e| format!("could not bind '{}': {e}", cfg.bind))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("failed to configure listener: {e}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("failed to read local bind address: {e}"))?;
+        let exposed = !addr.ip().is_loopback();
+
+        // Warm shared 1 MB incompressible payload before first client arrives.
+        let _ = payload_buffer();
+
+        let (tx, rx) = mpsc::channel();
+        let stats = Arc::new(ServeStats::new(Some(tx)));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop_flag.clone();
+        let stats_bg = stats.clone();
+        let cfg_bg = cfg.clone();
+
+        let accept_handle = thread::spawn(move || {
+            accept_loop(listener, cfg_bg, stats_bg, stop_bg);
+        });
+
+        Ok(Self {
+            addr,
+            exposed,
+            stats,
+            stop_flag,
+            event_rx: Some(rx),
+            accept_handle: Some(accept_handle),
+        })
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn is_exposed(&self) -> bool {
+        self.exposed
+    }
+
+    pub fn stats(&self) -> Arc<ServeStats> {
+        self.stats.clone()
+    }
+
+    pub fn stop_flag(&self) -> Arc<AtomicBool> {
+        self.stop_flag.clone()
+    }
+
+    pub fn take_event_rx(&mut self) -> Option<mpsc::Receiver<ServeEvent>> {
+        self.event_rx.take()
+    }
+
+    pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        // Nudge listener in case OS wake takes a tick, then join accept loop cleanly.
+        if let Some(h) = self.accept_handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for BlipServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn accept_loop(
+    listener: TcpListener,
+    cfg: ServeConfig,
+    stats: Arc<ServeStats>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    let max_conns = cfg.max_connections.clamp(1, 256);
+    while !stop_flag.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((mut stream, peer)) => {
+                // Atomically reserve a connection slot (bounded concurrency).
+                let mut acquired = false;
+                loop {
+                    let cur = stats.active_connections.load(Ordering::Relaxed);
+                    if cur >= max_conns {
+                        break;
+                    }
+                    if stats
+                        .active_connections
+                        .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        acquired = true;
+                        let new_cur = cur + 1;
+                        let mut peak = stats.peak_connections.load(Ordering::Relaxed);
+                        while new_cur > peak {
+                            match stats.peak_connections.compare_exchange(
+                                peak,
+                                new_cur,
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            ) {
+                                Ok(_) => break,
+                                Err(p) => peak = p,
+                            }
+                        }
+                        break;
+                    }
+                }
+
+                if !acquired {
+                    stats.rejected_limit.fetch_add(1, Ordering::Relaxed);
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let body = b"{\"error\":\"server busy\"}\n";
+                    let hdr = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(body);
+                    let _ = stream.flush();
+                    stats.record_event(ServeEvent {
+                        ts: Local::now().format("%H:%M:%S").to_string(),
+                        client: peer.ip().to_string(),
+                        method: "CONN".to_string(),
+                        path: "/".to_string(),
+                        bytes: 0,
+                        status: 503,
+                        duration_ms: 0.0,
+                    });
+                    continue;
+                }
+
+                stats.total_connections.fetch_add(1, Ordering::Relaxed);
+                let cfg_c = cfg.clone();
+                let stats_c = stats.clone();
+                let stop_c = stop_flag.clone();
+                thread::spawn(move || {
+                    let _guard = ActiveConnGuard {
+                        stats: stats_c.clone(),
+                    };
+                    handle_connection(stream, peer, &cfg_c, &stats_c, &stop_c);
+                });
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+struct ParsedRequest {
+    method: String,
+    target: String,
+    version_is_10: bool,
+    content_length: Option<u64>,
+    is_chunked: bool,
+    keep_alive: bool,
+    auth_header: Option<String>,
+    blip_token_header: Option<String>,
+}
+
+enum ReadReqResult {
+    Request(ParsedRequest),
+    Closed,
+    BadRequest,
+}
+
+fn read_http_request(reader: &mut BufReader<TcpStream>) -> ReadReqResult {
+    let mut req_line = String::new();
+    match reader.read_line(&mut req_line) {
+        Ok(0) => return ReadReqResult::Closed,
+        Ok(_) => {}
+        Err(_) => return ReadReqResult::Closed,
+    }
+    let trimmed = req_line.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return ReadReqResult::BadRequest;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let Some(method) = parts.next() else {
+        return ReadReqResult::BadRequest;
+    };
+    let Some(target) = parts.next() else {
+        return ReadReqResult::BadRequest;
+    };
+    let version = parts.next().unwrap_or("HTTP/1.1");
+    let version_is_10 = version.eq_ignore_ascii_case("HTTP/1.0");
+
+    let mut total_bytes = req_line.len();
+    let mut header_count = 0usize;
+    let mut content_length: Option<u64> = None;
+    let mut is_chunked = false;
+    let mut conn_hdr: Option<String> = None;
+    let mut auth_header: Option<String> = None;
+    let mut blip_token_header: Option<String> = None;
+
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => return ReadReqResult::Closed,
+            Ok(n) => {
+                total_bytes += n;
+                if total_bytes > MAX_HEADER_BYTES {
+                    return ReadReqResult::BadRequest;
+                }
+            }
+            Err(_) => return ReadReqResult::Closed,
+        }
+        let h = line.trim_end_matches(['\r', '\n']);
+        if h.is_empty() {
+            break;
+        }
+        header_count += 1;
+        if header_count > MAX_HEADER_LINES {
+            return ReadReqResult::BadRequest;
+        }
+        if let Some((name, val)) = h.split_once(':') {
+            let k = name.trim();
+            let v = val.trim();
+            if k.eq_ignore_ascii_case("content-length") {
+                if let Ok(len) = v.parse::<u64>() {
+                    content_length = Some(len);
+                } else {
+                    return ReadReqResult::BadRequest;
+                }
+            } else if k.eq_ignore_ascii_case("transfer-encoding") {
+                if v.to_ascii_lowercase().contains("chunked") {
+                    is_chunked = true;
+                }
+            } else if k.eq_ignore_ascii_case("connection") {
+                conn_hdr = Some(v.to_ascii_lowercase());
+            } else if k.eq_ignore_ascii_case("authorization") {
+                auth_header = Some(v.to_string());
+            } else if k.eq_ignore_ascii_case("x-blip-token") {
+                blip_token_header = Some(v.to_string());
+            }
+        }
+    }
+
+    let keep_alive = match conn_hdr.as_deref() {
+        Some(c) if c.contains("close") => false,
+        Some(c) if c.contains("keep-alive") => true,
+        _ => !version_is_10,
+    };
+
+    ReadReqResult::Request(ParsedRequest {
+        method: method.to_ascii_uppercase(),
+        target: target.to_string(),
+        version_is_10,
+        content_length,
+        is_chunked,
+        keep_alive,
+        auth_header,
+        blip_token_header,
+    })
+}
+
+fn check_request_auth(req: &ParsedRequest, expected_token: Option<&str>) -> bool {
+    let Some(expected) = expected_token.map(str::trim).filter(|t| !t.is_empty()) else {
+        return true;
+    };
+    let expected_bytes = expected.as_bytes();
+    if let Some(ref x_tok) = req.blip_token_header {
+        if constant_time_eq(x_tok.trim().as_bytes(), expected_bytes) {
+            return true;
+        }
+    }
+    if let Some(ref auth) = req.auth_header {
+        let trimmed = auth.trim();
+        if let Some(bearer) = trimmed
+            .strip_prefix("Bearer ")
+            .or_else(|| trimmed.strip_prefix("bearer "))
+        {
+            if constant_time_eq(bearer.trim().as_bytes(), expected_bytes) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn parse_bytes_query(query: Option<&str>) -> Option<u64> {
+    let q = query?;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k.eq_ignore_ascii_case("bytes") {
+                return v.trim().parse::<u64>().ok();
+            }
+        }
+    }
+    None
+}
+
+fn write_simple_response(
+    writer: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: Option<&str>,
+    body: &[u8],
+    keep_alive: bool,
+    extra_header: Option<&str>,
+) -> io::Result<()> {
+    let conn = if keep_alive { "keep-alive" } else { "close" };
+    let mut hdr = format!(
+        "HTTP/1.1 {status} {reason}\r\nServer: blip/{VERSION}\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: {conn}\r\n",
+        body.len()
+    );
+    if let Some(ct) = content_type {
+        hdr.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    if let Some(eh) = extra_header {
+        hdr.push_str(eh);
+        if !eh.ends_with("\r\n") {
+            hdr.push_str("\r\n");
+        }
+    }
+    hdr.push_str("\r\n");
+    writer.write_all(hdr.as_bytes())?;
+    if !body.is_empty() {
+        writer.write_all(body)?;
+    }
+    writer.flush()
+}
+
+fn drain_chunked_body(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: u64,
+    stats: &ServeStats,
+    stop_flag: &AtomicBool,
+    scratch: &mut [u8],
+) -> Result<u64, u16> {
+    let mut total: u64 = 0;
+    loop {
+        if stop_flag.load(Ordering::Relaxed) {
+            return Err(503);
+        }
+        let mut size_line = String::new();
+        match reader.read_line(&mut size_line) {
+            Ok(0) | Err(_) => return Err(400),
+            Ok(_) => {}
+        }
+        let hex_part = size_line
+            .trim_end_matches(['\r', '\n'])
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let Ok(chunk_len) = u64::from_str_radix(hex_part, 16) else {
+            return Err(400);
+        };
+        if chunk_len == 0 {
+            // Drain trailing CRLF / optional trailers until empty line
+            loop {
+                let mut tr = String::new();
+                match reader.read_line(&mut tr) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if tr.trim_end_matches(['\r', '\n']).is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+            return Ok(total);
+        }
+        if total.saturating_add(chunk_len) > max_bytes {
+            return Err(413);
+        }
+        let mut rem = chunk_len;
+        while rem > 0 {
+            let want = (rem as usize).min(scratch.len());
+            match reader.read(&mut scratch[..want]) {
+                Ok(0) | Err(_) => return Err(400),
+                Ok(n) => {
+                    rem -= n as u64;
+                    total += n as u64;
+                    stats.bytes_received.fetch_add(n as u64, Ordering::Relaxed);
+                }
+            }
+        }
+        // Consume CRLF terminating this chunk
+        let mut crlf = [0u8; 2];
+        if reader.read_exact(&mut crlf).is_err() {
+            return Err(400);
+        }
+    }
+}
+
+fn handle_connection(
+    stream: TcpStream,
+    peer: SocketAddr,
+    cfg: &ServeConfig,
+    stats: &Arc<ServeStats>,
+    stop_flag: &Arc<AtomicBool>,
+) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(IDLE_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IDLE_IO_TIMEOUT));
+
+    let Ok(mut writer) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, stream);
+    let max_request_bytes = cfg.max_request_mb.clamp(10, 2000) * 1_000_000;
+    let client_ip = peer.ip().to_string();
+    let mut drain_buf: Option<Vec<u8>> = None;
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        let req = match read_http_request(&mut reader) {
+            ReadReqResult::Request(r) => r,
+            ReadReqResult::Closed => break,
+            ReadReqResult::BadRequest => {
+                let _ = write_simple_response(
+                    &mut writer,
+                    400,
+                    "Bad Request",
+                    Some("application/json"),
+                    b"{\"error\":\"bad request\"}\n",
+                    false,
+                    None,
+                );
+                break;
+            }
+        };
+
+        let t0 = Instant::now();
+        stats.total_requests.fetch_add(1, Ordering::Relaxed);
+
+        let (path, query) = match req.target.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (req.target.as_str(), None),
+        };
+
+        if !check_request_auth(&req, cfg.token.as_deref()) {
+            stats.rejected_auth.fetch_add(1, Ordering::Relaxed);
+            let _ = write_simple_response(
+                &mut writer,
+                401,
+                "Unauthorized",
+                Some("application/json"),
+                b"{\"error\":\"unauthorized\"}\n",
+                false,
+                Some("WWW-Authenticate: Bearer realm=\"blip\""),
+            );
+            stats.record_event(ServeEvent {
+                ts: Local::now().format("%H:%M:%S").to_string(),
+                client: client_ip.clone(),
+                method: req.method,
+                path: path.to_string(),
+                bytes: 0,
+                status: 401,
+                duration_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
+            });
+            break;
+        }
+
+        let keep_alive = req.keep_alive && !req.version_is_10;
+
+        match path {
+            "/__blip" => {
+                if req.method != "GET" && req.method != "HEAD" {
+                    let _ = write_simple_response(
+                        &mut writer,
+                        405,
+                        "Method Not Allowed",
+                        Some("application/json"),
+                        b"{\"error\":\"method not allowed\"}\n",
+                        false,
+                        Some("Allow: GET, HEAD"),
+                    );
+                    break;
+                }
+                let body = serde_json::json!({
+                    "service": "blip",
+                    "version": VERSION,
+                    "protocol": "http/1.1",
+                    "max_request_mb": cfg.max_request_mb,
+                    "auth_required": cfg.token.as_deref().is_some_and(|t| !t.trim().is_empty()),
+                    "endpoints": {
+                        "ping": "/__ping",
+                        "down": "/__down",
+                        "up": "/__up",
+                    },
+                })
+                .to_string()
+                    + "\n";
+                let write_res = if req.method == "HEAD" {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nServer: blip/{VERSION}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n",
+                        body.len(),
+                        if keep_alive { "keep-alive" } else { "close" }
+                    );
+                    writer
+                        .write_all(hdr.as_bytes())
+                        .and_then(|_| writer.flush())
+                } else {
+                    write_simple_response(
+                        &mut writer,
+                        200,
+                        "OK",
+                        Some("application/json"),
+                        body.as_bytes(),
+                        keep_alive,
+                        None,
+                    )
+                };
+                stats.record_event(ServeEvent {
+                    ts: Local::now().format("%H:%M:%S").to_string(),
+                    client: client_ip.clone(),
+                    method: req.method,
+                    path: "/__blip".to_string(),
+                    bytes: body.len() as u64,
+                    status: 200,
+                    duration_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
+                });
+                if write_res.is_err() || !keep_alive {
+                    break;
+                }
+            }
+            "/__ping" => {
+                if req.method != "GET" && req.method != "HEAD" {
+                    let _ = write_simple_response(
+                        &mut writer,
+                        405,
+                        "Method Not Allowed",
+                        Some("application/json"),
+                        b"{\"error\":\"method not allowed\"}\n",
+                        false,
+                        Some("Allow: GET, HEAD"),
+                    );
+                    break;
+                }
+                if write_simple_response(&mut writer, 200, "OK", None, b"", keep_alive, None)
+                    .is_err()
+                    || !keep_alive
+                {
+                    break;
+                }
+            }
+            "/__down" => {
+                if req.method != "GET" && req.method != "HEAD" {
+                    let _ = write_simple_response(
+                        &mut writer,
+                        405,
+                        "Method Not Allowed",
+                        Some("application/json"),
+                        b"{\"error\":\"method not allowed\"}\n",
+                        false,
+                        Some("Allow: GET, HEAD"),
+                    );
+                    break;
+                }
+                let requested = parse_bytes_query(query).unwrap_or(DEFAULT_DOWN_BYTES);
+                if requested > max_request_bytes {
+                    let body = format!(
+                        "{{\"error\":\"requested bytes exceed --max-request-mb ({} MB)\"}}\n",
+                        cfg.max_request_mb
+                    );
+                    let _ = write_simple_response(
+                        &mut writer,
+                        413,
+                        "Payload Too Large",
+                        Some("application/json"),
+                        body.as_bytes(),
+                        false,
+                        None,
+                    );
+                    stats.record_event(ServeEvent {
+                        ts: Local::now().format("%H:%M:%S").to_string(),
+                        client: client_ip.clone(),
+                        method: req.method,
+                        path: "/__down".to_string(),
+                        bytes: requested,
+                        status: 413,
+                        duration_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
+                    });
+                    break;
+                }
+
+                let conn_str = if keep_alive { "keep-alive" } else { "close" };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nServer: blip/{VERSION}\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nContent-Length: {requested}\r\nConnection: {conn_str}\r\n\r\n"
+                );
+                if writer.write_all(hdr.as_bytes()).is_err() {
+                    break;
+                }
+                let mut sent: u64 = 0;
+                let mut io_ok = true;
+                if req.method == "GET" && requested > 0 {
+                    let buf = payload_buffer();
+                    let mut remaining = requested;
+                    while remaining > 0 {
+                        if stop_flag.load(Ordering::Relaxed) {
+                            io_ok = false;
+                            break;
+                        }
+                        let step = (remaining as usize).min(buf.len());
+                        match writer.write(&buf[..step]) {
+                            Ok(0) | Err(_) => {
+                                io_ok = false;
+                                break;
+                            }
+                            Ok(n) => {
+                                remaining -= n as u64;
+                                sent += n as u64;
+                                stats.bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+                if io_ok && writer.flush().is_err() {
+                    io_ok = false;
+                }
+                if sent > 0 {
+                    stats.record_event(ServeEvent {
+                        ts: Local::now().format("%H:%M:%S").to_string(),
+                        client: client_ip.clone(),
+                        method: req.method,
+                        path: "/__down".to_string(),
+                        bytes: sent,
+                        status: 200,
+                        duration_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
+                    });
+                }
+                if !io_ok || !keep_alive {
+                    break;
+                }
+            }
+            "/__up" => {
+                if req.method != "POST" {
+                    let _ = write_simple_response(
+                        &mut writer,
+                        405,
+                        "Method Not Allowed",
+                        Some("application/json"),
+                        b"{\"error\":\"method not allowed\"}\n",
+                        false,
+                        Some("Allow: POST"),
+                    );
+                    break;
+                }
+                let scratch = drain_buf.get_or_insert_with(|| vec![0u8; UPLOAD_DRAIN_BUF_LEN]);
+                let drain_result: Result<u64, u16> = if req.is_chunked {
+                    drain_chunked_body(&mut reader, max_request_bytes, stats, stop_flag, scratch)
+                } else {
+                    let len = req.content_length.unwrap_or(0);
+                    if len > max_request_bytes {
+                        Err(413)
+                    } else {
+                        let mut rem = len;
+                        let mut got = 0u64;
+                        let mut err_code = None;
+                        while rem > 0 {
+                            if stop_flag.load(Ordering::Relaxed) {
+                                err_code = Some(503);
+                                break;
+                            }
+                            let want = (rem as usize).min(scratch.len());
+                            match reader.read(&mut scratch[..want]) {
+                                Ok(0) | Err(_) => {
+                                    err_code = Some(400);
+                                    break;
+                                }
+                                Ok(n) => {
+                                    rem -= n as u64;
+                                    got += n as u64;
+                                    stats.bytes_received.fetch_add(n as u64, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        match err_code {
+                            Some(c) => Err(c),
+                            None => Ok(got),
+                        }
+                    }
+                };
+
+                match drain_result {
+                    Ok(received) => {
+                        let ok = write_simple_response(
+                            &mut writer,
+                            200,
+                            "OK",
+                            None,
+                            b"",
+                            keep_alive,
+                            None,
+                        )
+                        .is_ok();
+                        if received > 0 {
+                            stats.record_event(ServeEvent {
+                                ts: Local::now().format("%H:%M:%S").to_string(),
+                                client: client_ip.clone(),
+                                method: req.method,
+                                path: "/__up".to_string(),
+                                bytes: received,
+                                status: 200,
+                                duration_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round()
+                                    / 10.0,
+                            });
+                        }
+                        if !ok || !keep_alive {
+                            break;
+                        }
+                    }
+                    Err(413) => {
+                        let body = format!(
+                            "{{\"error\":\"upload exceeds --max-request-mb ({} MB)\"}}\n",
+                            cfg.max_request_mb
+                        );
+                        let _ = write_simple_response(
+                            &mut writer,
+                            413,
+                            "Payload Too Large",
+                            Some("application/json"),
+                            body.as_bytes(),
+                            false,
+                            None,
+                        );
+                        stats.record_event(ServeEvent {
+                            ts: Local::now().format("%H:%M:%S").to_string(),
+                            client: client_ip.clone(),
+                            method: req.method,
+                            path: "/__up".to_string(),
+                            bytes: req.content_length.unwrap_or(0),
+                            status: 413,
+                            duration_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round()
+                                / 10.0,
+                        });
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            _ => {
+                let _ = write_simple_response(
+                    &mut writer,
+                    404,
+                    "Not Found",
+                    Some("application/json"),
+                    b"{\"error\":\"not found\"}\n",
+                    keep_alive,
+                    None,
+                );
+                if !keep_alive {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const KB: f64 = 1_000.0;
+    const MB: f64 = 1_000_000.0;
+    const GB: f64 = 1_000_000_000.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_uptime(d: Duration) -> String {
+    let secs = d.as_secs();
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h:02}h {m:02}m {s:02}s")
+    } else if m > 0 {
+        format!("{m:02}m {s:02}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+pub fn run_serve(cfg: ServeConfig, headless_cli: bool) -> i32 {
+    if headless_cli || cfg.as_json || !io::stdout().is_terminal() {
+        run_serve_cli(cfg)
+    } else {
+        run_serve_tui(cfg)
+    }
+}
+
+pub fn run_serve_cli(cfg: ServeConfig) -> i32 {
+    let mut server = match BlipServer::start(cfg.clone()) {
+        Ok(s) => s,
+        Err(e) => {
+            if cfg.as_json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "event": "error", "ok": false, "error": e })
+                );
+            } else {
+                eprintln!("blip: --serve: {e}");
+            }
+            return 1;
+        }
+    };
+
+    let stop = server.stop_flag();
+    let _ = ctrlc::set_handler(move || {
+        stop.store(true, Ordering::Relaxed);
+    });
+
+    let has_auth = cfg.token.as_deref().is_some_and(|t| !t.trim().is_empty());
+    let addr = server.addr();
+    let exposed = server.is_exposed();
+    let stats = server.stats();
+    let rx = server.take_event_rx();
+
+    let is_tty = io::stdout().is_terminal();
+    let use_color = is_tty && !cfg.no_color && std::env::var("NO_COLOR").is_err() && !cfg.as_json;
+    let out = CliPrinter::new(use_color, is_tty, &cfg.theme);
+
+    if cfg.as_json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "event": "listening",
+                "version": VERSION,
+                "bind": addr.to_string(),
+                "auth": has_auth,
+                "exposed": exposed,
+                "max_connections": cfg.max_connections,
+                "max_request_mb": cfg.max_request_mb,
+            })
+        );
+        let _ = io::stdout().flush();
+    } else {
+        println!(
+            "{}",
+            out.style(
+                &format!("blip v{VERSION} server listening on http://{addr}"),
+                &["accent", "bold"]
+            )
+        );
+        let auth_str = if has_auth {
+            "Token required (Authorization: Bearer / X-Blip-Token)"
+        } else {
+            "Open (no --token set)"
+        };
+        println!(
+            "  {} {}",
+            out.style("Auth     :", &["muted"]),
+            out.style(auth_str, if has_auth { &["down"] } else { &["warn"] })
+        );
+        println!(
+            "  {} max {} connections · max {} MB/request · endpoints: /__blip /__ping /__down /__up",
+            out.style("Limits   :", &["muted"]),
+            cfg.max_connections,
+            cfg.max_request_mb
+        );
+        if exposed && !has_auth {
+            println!(
+                "  {}",
+                out.style(
+                    "WARNING: Listening on non-loopback address without --token (pass --token or BLIP_SERVER_TOKEN to restrict access)",
+                    &["warn", "bold"]
+                )
+            );
+        }
+        println!(
+            "  {} {}",
+            out.style("Client   :", &["muted"]),
+            out.style(
+                &format!(
+                    "blip --server http://{addr}{}",
+                    if has_auth {
+                        " --server-token <TOKEN>"
+                    } else {
+                        ""
+                    }
+                ),
+                &["white"]
+            )
+        );
+        println!("{}", out.style("Press Ctrl-C to stop.", &["muted"]));
+        let _ = io::stdout().flush();
+    }
+
+    let stop_check = server.stop_flag();
+    while !stop_check.load(Ordering::Relaxed) {
+        if let Some(ref ch) = rx {
+            match ch.recv_timeout(Duration::from_millis(150)) {
+                Ok(mut ev) => {
+                    if cfg.privacy {
+                        ev.client = MASK_ASCII.to_string();
+                    }
+                    if cfg.as_json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "event": "request",
+                                "ts": ev.ts,
+                                "client": ev.client,
+                                "method": ev.method,
+                                "path": ev.path,
+                                "bytes": ev.bytes,
+                                "status": ev.status,
+                                "duration_ms": ev.duration_ms,
+                            })
+                        );
+                    } else {
+                        let st_col = if ev.status < 400 { "down" } else { "warn" };
+                        println!(
+                            "{} {:<15} {:<4} {:<8} {:>9}  {:>7.1} ms  {}",
+                            out.style(&format!("[{}]", ev.ts), &["muted"]),
+                            out.style(&ev.client, &["white"]),
+                            out.style(&ev.method, &["accent"]),
+                            out.style(&ev.path, &["white"]),
+                            out.style(&format_bytes_human(ev.bytes), &["muted"]),
+                            ev.duration_ms,
+                            out.style(&ev.status.to_string(), &[st_col, "bold"]),
+                        );
+                    }
+                    let _ = io::stdout().flush();
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            thread::sleep(Duration::from_millis(150));
+        }
+    }
+
+    server.stop();
+    let uptime = stats.started_at.elapsed();
+    let total_reqs = stats.total_requests.load(Ordering::Relaxed);
+    let sent = stats.bytes_sent.load(Ordering::Relaxed);
+    let recv = stats.bytes_received.load(Ordering::Relaxed);
+
+    if cfg.as_json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "event": "shutdown",
+                "uptime_secs": uptime.as_secs(),
+                "total_requests": total_reqs,
+                "bytes_sent": sent,
+                "bytes_received": recv,
+            })
+        );
+    } else {
+        println!(
+            "{}",
+            out.style(
+                &format!(
+                    "Stopped blip server (uptime {}, {} requests, served {}, received {}).",
+                    format_uptime(uptime),
+                    total_reqs,
+                    format_bytes_human(sent),
+                    format_bytes_human(recv),
+                ),
+                &["muted"]
+            )
+        );
+    }
+    0
+}
+
+struct ServeTuiState {
+    theme: String,
+    privacy: bool,
+    no_color: bool,
+    unit: SpeedUnit,
+    last_sample_at: Instant,
+    last_sent: u64,
+    last_recv: u64,
+    cur_down_mbps: f64,
+    cur_up_mbps: f64,
+    peak_down_mbps: f64,
+    peak_up_mbps: f64,
+    down_samples: Vec<f64>,
+    up_samples: Vec<f64>,
+}
+
+fn run_serve_tui(cfg: ServeConfig) -> i32 {
+    let mut server = match BlipServer::start(cfg.clone()) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("blip: --serve: {e}");
+            return 1;
+        }
+    };
+    let stop = server.stop_flag();
+    let _ = ctrlc::set_handler(move || {
+        stop.store(true, Ordering::Relaxed);
+    });
+
+    if let Err(e) = enable_raw_mode() {
+        eprintln!("blip: TUI error: {e}");
+        server.stop();
+        return 1;
+    }
+    let mut stdout = io::stdout();
+    if let Err(e) = execute!(stdout, EnterAlternateScreen) {
+        let _ = disable_raw_mode();
+        eprintln!("blip: TUI error: {e}");
+        server.stop();
+        return 1;
+    }
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = match Terminal::new(backend) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = disable_raw_mode();
+            let _ = execute!(io::stdout(), LeaveAlternateScreen);
+            eprintln!("blip: TUI error: {e}");
+            server.stop();
+            return 1;
+        }
+    };
+
+    let mut ui = ServeTuiState {
+        theme: cfg.theme.clone(),
+        privacy: cfg.privacy,
+        no_color: cfg.no_color,
+        unit: SpeedUnit::Auto,
+        last_sample_at: Instant::now(),
+        last_sent: 0,
+        last_recv: 0,
+        cur_down_mbps: 0.0,
+        cur_up_mbps: 0.0,
+        peak_down_mbps: 0.0,
+        peak_up_mbps: 0.0,
+        down_samples: Vec::new(),
+        up_samples: Vec::new(),
+    };
+
+    let stats = server.stats();
+    let stop_check = server.stop_flag();
+    let addr = server.addr();
+    let exposed = server.is_exposed();
+    let has_auth = cfg.token.as_deref().is_some_and(|t| !t.trim().is_empty());
+
+    let res = (|| -> io::Result<()> {
+        while !stop_check.load(Ordering::Relaxed) {
+            let now = Instant::now();
+            let dt = now.duration_since(ui.last_sample_at).as_secs_f64();
+            if dt >= 0.25 {
+                let s_now = stats.bytes_sent.load(Ordering::Relaxed);
+                let r_now = stats.bytes_received.load(Ordering::Relaxed);
+                let ds = s_now.saturating_sub(ui.last_sent);
+                let dr = r_now.saturating_sub(ui.last_recv);
+                ui.cur_down_mbps = (ds as f64 * 8.0) / (dt * 1_000_000.0);
+                ui.cur_up_mbps = (dr as f64 * 8.0) / (dt * 1_000_000.0);
+                if ui.cur_down_mbps > ui.peak_down_mbps {
+                    ui.peak_down_mbps = ui.cur_down_mbps;
+                }
+                if ui.cur_up_mbps > ui.peak_up_mbps {
+                    ui.peak_up_mbps = ui.cur_up_mbps;
+                }
+                ui.down_samples.push(ui.cur_down_mbps);
+                if ui.down_samples.len() > 64 {
+                    ui.down_samples.remove(0);
+                }
+                ui.up_samples.push(ui.cur_up_mbps);
+                if ui.up_samples.len() > 64 {
+                    ui.up_samples.remove(0);
+                }
+                ui.last_sent = s_now;
+                ui.last_recv = r_now;
+                ui.last_sample_at = now;
+            }
+
+            terminal.draw(|f| {
+                render_serve_tui(f, &ui, &cfg, &stats, addr, exposed, has_auth);
+            })?;
+
+            if event::poll(Duration::from_millis(80))? {
+                if let Event::Key(key) = event::read()? {
+                    if key.kind == KeyEventKind::Press {
+                        match key.code {
+                            KeyCode::Char('q' | 'Q') | KeyCode::Esc => {
+                                stop_check.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            KeyCode::Char('c' | 'C') => {
+                                ui.theme = next_theme(&ui.theme).to_string();
+                            }
+                            KeyCode::Char('p' | 'P') => {
+                                ui.privacy = !ui.privacy;
+                            }
+                            KeyCode::Char('m' | 'M') => {
+                                ui.unit = ui.unit.toggle();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    let _ = disable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = terminal.show_cursor();
+    server.stop();
+
+    if let Err(e) = res {
+        eprintln!("blip: TUI error: {e}");
+        return 1;
+    }
+    0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_serve_tui(
+    f: &mut Frame,
+    ui: &ServeTuiState,
+    cfg: &ServeConfig,
+    stats: &ServeStats,
+    addr: SocketAddr,
+    exposed: bool,
+    has_auth: bool,
+) {
+    let area = f.area();
+    let colors = TuiColors::from_theme(&ui.theme, ui.no_color);
+    let border_type = if use_unicode() {
+        BorderType::Rounded
+    } else {
+        BorderType::Plain
+    };
+
+    if area.width < 60 || area.height < 18 {
+        f.render_widget(
+            Paragraph::new(format!(
+                "blip --serve listening on http://{addr} (enlarge terminal or use --cli)"
+            )),
+            area,
+        );
+        return;
+    }
+
+    let root = Layout::default()
+        .direction(Direction::Vertical)
+        .margin(1)
+        .constraints([
+            Constraint::Length(7),
+            Constraint::Length(6),
+            Constraint::Min(6),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+    // 1. Header: Logo left + Server Profile right
+    let hdr_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(26), Constraint::Min(30)])
+        .split(root[0]);
+
+    let logo = build_logo_lines("●");
+    let mut logo_lines: Vec<Line<'static>> = logo
+        .into_iter()
+        .map(|l| {
+            Line::from(Span::styled(
+                to_ascii(&l),
+                Style::default()
+                    .fg(colors.white)
+                    .add_modifier(Modifier::BOLD),
+            ))
+        })
+        .collect();
+    logo_lines.push(Line::from(vec![
+        Span::styled("by picogeeks ", Style::default().fg(colors.muted)),
+        Span::styled(
+            "SERVE",
+            Style::default()
+                .fg(colors.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    f.render_widget(Paragraph::new(logo_lines), hdr_cols[0]);
+
+    let active = stats.active_connections.load(Ordering::Relaxed);
+    let peak = stats.peak_connections.load(Ordering::Relaxed);
+    let total_reqs = stats.total_requests.load(Ordering::Relaxed);
+    let auth_rej = stats.rejected_auth.load(Ordering::Relaxed);
+    let uptime = format_uptime(stats.started_at.elapsed());
+
+    let auth_badge = if has_auth {
+        Span::styled(
+            "Protected (token)",
+            Style::default()
+                .fg(colors.down)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if exposed {
+        Span::styled(
+            "OPEN on non-loopback (consider --token)",
+            Style::default()
+                .fg(colors.warn)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled("Open (loopback only)", Style::default().fg(colors.muted))
+    };
+
+    let bind_disp = if ui.privacy {
+        format!("http://{}:{}", MASK_VISUAL, addr.port())
+    } else {
+        format!("http://{addr}")
+    };
+    let profile_lines = vec![
+        Line::from(vec![
+            Span::styled("Listen   ", Style::default().fg(colors.muted)),
+            Span::styled(
+                bind_disp,
+                Style::default()
+                    .fg(colors.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("   Uptime: {uptime}"),
+                Style::default().fg(colors.muted),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Auth     ", Style::default().fg(colors.muted)),
+            auth_badge,
+        ]),
+        Line::from(vec![
+            Span::styled("Streams  ", Style::default().fg(colors.muted)),
+            Span::styled(
+                format!(
+                    "{active} active / {peak} peak / {} max",
+                    cfg.max_connections
+                ),
+                Style::default().fg(colors.white),
+            ),
+            Span::styled(
+                format!("   Cap: {} MB/req", cfg.max_request_mb),
+                Style::default().fg(colors.muted),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Requests ", Style::default().fg(colors.muted)),
+            Span::styled(total_reqs.to_string(), Style::default().fg(colors.white)),
+            Span::styled(
+                format!("   401 rejected: {auth_rej}"),
+                Style::default().fg(if auth_rej > 0 {
+                    colors.warn
+                } else {
+                    colors.muted
+                }),
+            ),
+        ]),
+    ];
+    let profile_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .padding(Padding::horizontal(1))
+        .border_style(Style::default().fg(if exposed && !has_auth {
+            colors.warn
+        } else {
+            colors.accent
+        }))
+        .title(Span::styled(
+            format!(" BLIP SERVER v{VERSION} "),
+            Style::default()
+                .fg(colors.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    f.render_widget(
+        Paragraph::new(profile_lines).block(profile_block),
+        hdr_cols[1],
+    );
+
+    // 2. Live throughput cards (Serving ↓ client download / Receiving ↑ client upload)
+    let cards = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(root[1]);
+
+    let render_card = |f: &mut Frame,
+                       rect: Rect,
+                       title: &str,
+                       cur_mbps: f64,
+                       peak_mbps: f64,
+                       total_bytes: u64,
+                       samples: &[f64],
+                       col: ratatui::style::Color| {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(border_type)
+            .padding(Padding::horizontal(1))
+            .border_style(Style::default().fg(col))
+            .title(Span::styled(
+                to_ascii(title),
+                Style::default().fg(col).add_modifier(Modifier::BOLD),
+            ));
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
+        if inner.height < 3 {
+            return;
+        }
+        let (num, unit_str) = format_speed_parts(cur_mbps, ui.unit, false);
+        let (p_num, p_unit) = format_speed_parts(peak_mbps, ui.unit, false);
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    format!("{num} {unit_str}"),
+                    Style::default().fg(col).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        "   Peak {p_num} {p_unit}   Total {}",
+                        format_bytes_human(total_bytes)
+                    ),
+                    Style::default().fg(colors.muted),
+                ),
+            ])),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
+        let spark_w = (inner.width as usize).max(8);
+        let tail = if samples.len() > spark_w {
+            &samples[samples.len() - spark_w..]
+        } else {
+            samples
+        };
+        let spark = render_sparkline_live(tail, Some(peak_mbps.max(10.0)), 0.0);
+        f.render_widget(
+            Paragraph::new(Span::styled(spark, Style::default().fg(col))),
+            Rect::new(inner.x, inner.y + 2.min(inner.height - 1), inner.width, 1),
+        );
+    };
+
+    render_card(
+        f,
+        cards[0],
+        " ↓ SERVING (CLIENT DOWNLOAD) ",
+        ui.cur_down_mbps,
+        ui.peak_down_mbps,
+        stats.bytes_sent.load(Ordering::Relaxed),
+        &ui.down_samples,
+        colors.down,
+    );
+    render_card(
+        f,
+        cards[1],
+        " ↑ RECEIVING (CLIENT UPLOAD) ",
+        ui.cur_up_mbps,
+        ui.peak_up_mbps,
+        stats.bytes_received.load(Ordering::Relaxed),
+        &ui.up_samples,
+        colors.up,
+    );
+
+    // 3. Recent Requests Log Table
+    let log_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .padding(Padding::horizontal(1))
+        .border_style(Style::default().fg(colors.muted))
+        .title(Span::styled(
+            " RECENT REQUESTS ",
+            Style::default()
+                .fg(colors.white)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let log_inner = log_block.inner(root[2]);
+    f.render_widget(log_block, root[2]);
+
+    if log_inner.height >= 2 {
+        let hdr = format!(
+            "{:<10}  {:<18}  {:<5}  {:<10}  {:>10}  {:>9}  {}",
+            "Time", "Client", "Verb", "Endpoint", "Size", "Duration", "Status"
+        );
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                hdr,
+                Style::default()
+                    .fg(colors.muted)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Rect::new(log_inner.x, log_inner.y, log_inner.width, 1),
+        );
+
+        let events: Vec<ServeEvent> = stats
+            .recent_events
+            .lock()
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default();
+        let vis_h = log_inner.height.saturating_sub(1) as usize;
+        if events.is_empty() {
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    format!(
+                        "Waiting for clients... run `blip --server http://{addr}` from another terminal or host"
+                    ),
+                    Style::default().fg(colors.muted),
+                )),
+                Rect::new(log_inner.x, log_inner.y + 1, log_inner.width, 1),
+            );
+        } else {
+            for (idx, ev) in events.iter().take(vis_h).enumerate() {
+                let client_disp = if ui.privacy {
+                    MASK_VISUAL.to_string()
+                } else {
+                    ev.client.chars().take(18).collect()
+                };
+                let st_col = if ev.status < 400 {
+                    colors.down
+                } else {
+                    colors.warn
+                };
+                let line = Line::from(vec![
+                    Span::styled(
+                        format!("{:<10}  ", ev.ts),
+                        Style::default().fg(colors.muted),
+                    ),
+                    Span::styled(
+                        format!("{client_disp:<18}  "),
+                        Style::default().fg(colors.white),
+                    ),
+                    Span::styled(
+                        format!("{:<5}  ", ev.method),
+                        Style::default().fg(colors.accent),
+                    ),
+                    Span::styled(
+                        format!("{:<10}  ", ev.path.chars().take(10).collect::<String>()),
+                        Style::default().fg(colors.white),
+                    ),
+                    Span::styled(
+                        format!("{:>10}  ", format_bytes_human(ev.bytes)),
+                        Style::default().fg(colors.muted),
+                    ),
+                    Span::styled(
+                        format!("{:>6.1} ms  ", ev.duration_ms),
+                        Style::default().fg(colors.muted),
+                    ),
+                    Span::styled(
+                        ev.status.to_string(),
+                        Style::default().fg(st_col).add_modifier(Modifier::BOLD),
+                    ),
+                ]);
+                f.render_widget(
+                    Paragraph::new(line),
+                    Rect::new(
+                        log_inner.x,
+                        log_inner.y + 1 + idx as u16,
+                        log_inner.width,
+                        1,
+                    ),
+                );
+            }
+        }
+    }
+
+    // 4. Footer
+    let priv_lbl = if ui.privacy {
+        "P Privacy (ON)"
+    } else {
+        "P Privacy"
+    };
+    let footer = format!("{priv_lbl}   M Units   C Theme   Q / Esc Stop Server");
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            footer,
+            Style::default().fg(colors.muted),
+        )))
+        .centered(),
+        root[3],
+    );
+}

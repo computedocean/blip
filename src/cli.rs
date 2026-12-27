@@ -460,6 +460,45 @@ pub struct CliArgs {
         help = "Run extended bufferbloat soak (12s+/phase, 100ms loaded probes, full mean/p95/max stats)"
     )]
     pub bufferbloat: bool,
+
+    #[arg(
+        long = "serve",
+        help = "Run built-in HTTP/1.1 speed-test server (TUI monitor by default; add --cli or --json for headless)"
+    )]
+    pub serve: bool,
+
+    #[arg(
+        long = "bind",
+        value_name = "ADDR:PORT",
+        default_value = "127.0.0.1:8080",
+        help = "Bind address for --serve (default: 127.0.0.1:8080; use 0.0.0.0:8080 for LAN/VPS)"
+    )]
+    pub bind: String,
+
+    #[arg(
+        long = "token",
+        value_name = "SECRET",
+        help = "Require Bearer / X-Blip-Token auth on --serve (overrides BLIP_SERVER_TOKEN)"
+    )]
+    pub serve_token: Option<String>,
+
+    #[arg(
+        long = "max-connections",
+        value_parser = clap::value_parser!(u16).range(1..=256),
+        default_value_t = 32,
+        value_name = "N",
+        help = "Maximum concurrent client connections for --serve (1-256, default: 32)"
+    )]
+    pub max_connections: u16,
+
+    #[arg(
+        long = "max-request-mb",
+        value_parser = clap::value_parser!(u64).range(10..=2000),
+        default_value_t = 500,
+        value_name = "MB",
+        help = "Maximum payload per GET /__down or POST /__up request in --serve (10-2000, default: 500)"
+    )]
+    pub max_request_mb: u64,
 }
 
 pub const MAN_PAGE_TEMPLATE: &str = include_str!("../man/blip.1");
