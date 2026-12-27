@@ -415,9 +415,10 @@ blip --history --db /path/to.db     # Use a custom SQLite database
 | `--include-community` | `false` | Include community LibreSpeed nodes in `--fastest` auto-selection |
 | `--include-custom` | `false` | Include user-defined custom servers in `--fastest` auto-selection |
 | `--country COUNTRY` | — | Select a test server by country code or name (e.g., `BE`, `DE`, `Germany`) |
-| `--list-servers` | `false` | List available test servers (supports `--trusted-only`, `--all`, `--ping`, `--country`, `--json`) and exit |
+| `--list-servers` | `false` | List available test servers (supports `--trusted-only`, `--all`, `--ping`, `--sort`, `--country`, `--json`) and exit |
 | `--trusted-only` / `--all` | `--all` | Show only `verified` + `custom` servers or all servers (including `community`) in `--list-servers` |
 | `--ping` | `false` | Probe live RTT latency for listed servers in `--list-servers` |
+| `--sort FIELD` | `default` | Sort order for `--list-servers` (`default`, `rtt`, `country`, `name`; `rtt` implies `--ping`) |
 | `--server-add` | `false` | Atomically add or update a custom server in `~/.blip/config.json` (use with `--name`, `--url`, optional `--id`, `--country`, `--server-kind`, `--up-url`, `--ping-url`, `--server-token`) |
 | `--server-remove ID` | — | Remove a custom server from `~/.blip/config.json` by ID or name |
 | `--server-pin ID` / `--server-unpin ID` | — | Pin or unpin a favorite server ID to the top of `[G]` and `--list-servers` (stored in SQLite preferences) |
@@ -452,7 +453,7 @@ blip --server-add --name "Home NAS" --url http://192.168.1.50:8080 --server-kind
 blip --server-pin hetzner-nbg1
 ```
 
-In the TUI, press `G` to open the **Server Picker**: view live background RTTs and trust badges (`verified`, `custom`, `community`), press `/` to filter, `F` to auto-pick the fastest verified node, `*` or `P` to pin favorites, `V` to toggle Trusted-Only vs All, and `A` / `E` / `D` to add, edit (with `Ctrl+T` live probe), or delete custom servers saved atomically to `~/.blip/config.json`.
+In the TUI, press `G` to open the **Server Picker**: view live background RTTs and trust badges (`verified`, `custom`, `community`), press `/` to filter, `o`/`O` to sort (starting with RTT asc, then Country, Name, Default), `F` to auto-pick the fastest verified node, `*` or `P` to pin favorites, `V` to toggle Trusted-Only vs All, and `A` / `E` / `D` to add, edit (with `Ctrl+T` live probe), or delete custom servers saved atomically to `~/.blip/config.json`.
 
 **Cron & Anycast consistency:** Because Cloudflare Anycast routes via BGP, pin a non-Anycast server (`--server nuremberg`) or pass `--expect-edge BOM` to warn on `stderr` and set `"edge_matched": false` in `--json` if the edge shifts. Filter history with `blip --history --server nuremberg` (or `BOM`).
 

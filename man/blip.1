@@ -274,6 +274,11 @@ LibreSpeed nodes) in
 Probe live RTT latency for listed servers in
 .BR \-\-list\-servers .
 .TP
+.BI \-\-sort " FIELD"
+Sort order for
+.BR \-\-list\-servers :
+.BR default ", " rtt " (ascending, implies " \-\-ping "), " country ", or " name .
+.TP
 .B \-\-server\-add
 Atomically add or update a custom server in
 .I ~/.blip/config.json
@@ -391,6 +396,8 @@ Open the Server Picker modal with live background RTT probes, trust badges
 .RB ( verified / custom / community ),
 .B /
 filter mode,
+.B o / O
+sorting (starts with RTT asc, then Country, Name, Default),
 .B F
 fastest auto-pick,
 .B * / P

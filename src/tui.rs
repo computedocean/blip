@@ -62,6 +62,35 @@ enum ModalKind {
 
 type FastestProbeResult = (ServerSpec, Vec<(String, f64)>);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ServerSort {
+    #[default]
+    Default,
+    Rtt,
+    Country,
+    Name,
+}
+
+impl ServerSort {
+    fn next(self) -> Self {
+        match self {
+            ServerSort::Default => ServerSort::Rtt,
+            ServerSort::Rtt => ServerSort::Country,
+            ServerSort::Country => ServerSort::Name,
+            ServerSort::Name => ServerSort::Default,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            ServerSort::Default => "Default",
+            ServerSort::Rtt => "RTT",
+            ServerSort::Country => "Country",
+            ServerSort::Name => "Name",
+        }
+    }
+}
+
 const SERVER_FORM_KINDS: [&str; 4] = ["auto", "http", "librespeed", "blip"];
 
 #[derive(Default)]
@@ -324,6 +353,8 @@ pub struct BlipTuiApp {
     server_filter: String,
     server_filtering: bool,
     server_trusted_only: bool,
+    server_sort: ServerSort,
+    server_sort_desc: bool,
     server_selected_idx: usize,
     server_scroll: usize,
     server_rtts: HashMap<String, Option<f64>>,
@@ -833,6 +864,8 @@ impl BlipTuiApp {
             server_filter: String::new(),
             server_filtering: false,
             server_trusted_only: false,
+            server_sort: ServerSort::Default,
+            server_sort_desc: false,
             server_selected_idx: 0,
             server_scroll: 0,
             server_rtts: HashMap::new(),
@@ -896,7 +929,7 @@ impl BlipTuiApp {
     }
 
     fn filtered_servers_owned(&self) -> Vec<ServerSpec> {
-        filter_and_sort_servers(
+        let mut list: Vec<ServerSpec> = filter_and_sort_servers(
             &self.servers_catalog,
             &self.server_filter,
             &self.pinned_servers,
@@ -904,7 +937,60 @@ impl BlipTuiApp {
         )
         .into_iter()
         .cloned()
-        .collect()
+        .collect();
+        match self.server_sort {
+            ServerSort::Default => {}
+            ServerSort::Rtt => {
+                let desc = self.server_sort_desc;
+                list.sort_by(|a, b| {
+                    let key = |s: &ServerSpec| -> (u8, f64) {
+                        match self.server_rtts.get(&s.id) {
+                            Some(Some(ms)) => (0, if desc { -*ms } else { *ms }),
+                            None => (1, 0.0),
+                            Some(None) => (2, 0.0),
+                        }
+                    };
+                    let ka = key(a);
+                    let kb = key(b);
+                    ka.0.cmp(&kb.0)
+                        .then_with(|| ka.1.partial_cmp(&kb.1).unwrap_or(std::cmp::Ordering::Equal))
+                });
+            }
+            ServerSort::Country => {
+                let desc = self.server_sort_desc;
+                list.sort_by(|a, b| {
+                    let ord = a
+                        .country
+                        .to_ascii_lowercase()
+                        .cmp(&b.country.to_ascii_lowercase())
+                        .then_with(|| {
+                            a.name
+                                .to_ascii_lowercase()
+                                .cmp(&b.name.to_ascii_lowercase())
+                        });
+                    if desc {
+                        ord.reverse()
+                    } else {
+                        ord
+                    }
+                });
+            }
+            ServerSort::Name => {
+                let desc = self.server_sort_desc;
+                list.sort_by(|a, b| {
+                    let ord = a
+                        .name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase());
+                    if desc {
+                        ord.reverse()
+                    } else {
+                        ord
+                    }
+                });
+            }
+        }
+        list
     }
 
     fn stop_server_rtt_probes(&mut self) {
@@ -2091,6 +2177,36 @@ impl BlipTuiApp {
                     if filtered_len > 0 {
                         self.server_selected_idx = filtered_len - 1;
                     }
+                }
+                KeyCode::Char('o') => {
+                    self.server_sort = self.server_sort.next();
+                    self.server_sort_desc = false;
+                    self.server_selected_idx = 0;
+                    self.server_scroll = 0;
+                    let msg = match self.server_sort {
+                        ServerSort::Default => "Sort: Default (pinned & trust)".to_string(),
+                        s => format!("Sort: {} (asc)", s.label()),
+                    };
+                    self.set_server_modal_msg(msg, false);
+                    if self.server_sort == ServerSort::Rtt {
+                        self.start_server_rtt_probes(false);
+                    }
+                }
+                KeyCode::Char('O') => {
+                    if self.server_sort == ServerSort::Default {
+                        self.server_sort = ServerSort::Rtt;
+                        self.server_sort_desc = true;
+                        self.start_server_rtt_probes(false);
+                    } else {
+                        self.server_sort_desc = !self.server_sort_desc;
+                    }
+                    self.server_selected_idx = 0;
+                    self.server_scroll = 0;
+                    let dir = if self.server_sort_desc { "desc" } else { "asc" };
+                    self.set_server_modal_msg(
+                        format!("Sort: {} ({dir})", self.server_sort.label()),
+                        false,
+                    );
                 }
                 KeyCode::Char('p' | 'P' | '*') => {
                     if let Some(srv) = filtered.get(self.server_selected_idx) {
@@ -6489,6 +6605,12 @@ impl BlipTuiApp {
         } else {
             self.server_filter.clone()
         };
+        let sort_tag = if self.server_sort != ServerSort::Default {
+            let arrow = if self.server_sort_desc { "↓" } else { "↑" };
+            format!(" · sort: {} {arrow}", self.server_sort.label())
+        } else {
+            String::new()
+        };
         let filter_line = Line::from(vec![
             Span::styled(" Filter: ", Style::default().fg(colors.muted)),
             Span::styled(
@@ -6502,7 +6624,10 @@ impl BlipTuiApp {
                 },
             ),
             Span::styled(
-                to_ascii(&format!("   ({} shown{activity})", filtered.len())),
+                to_ascii(&format!(
+                    "   ({} shown{sort_tag}{activity})",
+                    filtered.len()
+                )),
                 Style::default().fg(colors.muted),
             ),
         ]);
@@ -6511,17 +6636,44 @@ impl BlipTuiApp {
             Rect::new(inner.x, inner.y, inner.width, 1),
         );
 
-        let col_hdr = format!(
-            "  * {:<6}  {:<9}  {:<8}  {:>8}  {}",
-            "CC", "Trust", "Provider", "RTT", "Server"
-        );
+        let hdr_muted = Style::default()
+            .fg(colors.muted)
+            .add_modifier(Modifier::BOLD);
+        let hdr_active = Style::default()
+            .fg(colors.accent)
+            .add_modifier(Modifier::BOLD);
+        let sort_arrow = if self.server_sort_desc { "↓" } else { "↑" };
+        let cc_hdr = if self.server_sort == ServerSort::Country {
+            (
+                to_ascii(&format!("{:<6}  ", format!("CC {sort_arrow}"))),
+                hdr_active,
+            )
+        } else {
+            (format!("{:<6}  ", "CC"), hdr_muted)
+        };
+        let rtt_hdr = if self.server_sort == ServerSort::Rtt {
+            (
+                to_ascii(&format!("{:>8}  ", format!("RTT {sort_arrow}"))),
+                hdr_active,
+            )
+        } else {
+            (format!("{:>8}  ", "RTT"), hdr_muted)
+        };
+        let name_hdr = if self.server_sort == ServerSort::Name {
+            (to_ascii(&format!("Server {sort_arrow}")), hdr_active)
+        } else {
+            ("Server".to_string(), hdr_muted)
+        };
+        let col_hdr_line = Line::from(vec![
+            Span::styled("  * ", hdr_muted),
+            Span::styled(cc_hdr.0, cc_hdr.1),
+            Span::styled(format!("{:<9}  ", "Trust"), hdr_muted),
+            Span::styled(format!("{:<8}  ", "Provider"), hdr_muted),
+            Span::styled(rtt_hdr.0, rtt_hdr.1),
+            Span::styled(name_hdr.0, name_hdr.1),
+        ]);
         f.render_widget(
-            Paragraph::new(Span::styled(
-                col_hdr,
-                Style::default()
-                    .fg(colors.muted)
-                    .add_modifier(Modifier::BOLD),
-            )),
+            Paragraph::new(col_hdr_line),
             Rect::new(inner.x, inner.y + 1, inner.width, 1),
         );
 
@@ -6756,7 +6908,7 @@ impl BlipTuiApp {
             } else {
                 "V Trusted"
             };
-            let row1 = format!("Enter Select   / Filter   F Fastest   * Pin   {view_lbl}");
+            let row1 = format!("Enter Select   / Filter   o Sort   F Fastest   * Pin   {view_lbl}");
             let edit_st = if sel_is_custom { muted_st } else { dim_st };
             let row2 = Line::from(vec![
                 Span::styled("A Add   ", muted_st),

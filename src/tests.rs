@@ -4307,12 +4307,15 @@ fn test_cli_v0120_server_management_flags_parse() {
         "--list-servers",
         "--trusted-only",
         "--ping",
+        "--sort",
+        "rtt",
         "--json",
     ])
     .unwrap();
     assert!(list_args.list_servers);
     assert!(list_args.trusted_only);
     assert!(list_args.ping_servers);
+    assert_eq!(list_args.server_sort, crate::cli::ServerSortArg::Rtt);
 
     let dl_args = CliArgs::try_parse_from([
         "blip",

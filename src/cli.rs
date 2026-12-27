@@ -46,6 +46,15 @@ pub enum ServerKindArg {
     Blip,
 }
 
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ServerSortArg {
+    #[default]
+    Default,
+    Rtt,
+    Country,
+    Name,
+}
+
 impl From<ServerKindArg> for ServerKindHint {
     fn from(val: ServerKindArg) -> Self {
         match val {
@@ -352,6 +361,15 @@ pub struct CliArgs {
         help = "Probe live RTT latency for listed servers in --list-servers"
     )]
     pub ping_servers: bool,
+
+    #[arg(
+        long = "sort",
+        value_enum,
+        default_value_t = ServerSortArg::Default,
+        value_name = "FIELD",
+        help = "Sort order for --list-servers (default, rtt, country, name; rtt implies --ping)"
+    )]
+    pub server_sort: ServerSortArg,
 
     #[arg(
         long = "server-add",
@@ -2356,6 +2374,7 @@ pub fn run_cli_list_servers(
     pinned_ids: &[String],
     trusted_only: bool,
     probe_rtt: bool,
+    sort: ServerSortArg,
     as_json: bool,
     no_color: bool,
     theme: &str,
@@ -2372,6 +2391,44 @@ pub fn run_cli_list_servers(
     } else {
         std::collections::HashMap::new()
     };
+
+    match sort {
+        ServerSortArg::Default => {}
+        ServerSortArg::Rtt => {
+            filtered.sort_by(|a, b| {
+                let key = |s: &ServerSpec| -> (u8, f64) {
+                    match rtts.get(&s.id) {
+                        Some(Some(ms)) => (0, *ms),
+                        None => (1, 0.0),
+                        Some(None) => (2, 0.0),
+                    }
+                };
+                let ka = key(a);
+                let kb = key(b);
+                ka.0.cmp(&kb.0)
+                    .then_with(|| ka.1.partial_cmp(&kb.1).unwrap_or(std::cmp::Ordering::Equal))
+            });
+        }
+        ServerSortArg::Country => {
+            filtered.sort_by(|a, b| {
+                a.country
+                    .to_ascii_lowercase()
+                    .cmp(&b.country.to_ascii_lowercase())
+                    .then_with(|| {
+                        a.name
+                            .to_ascii_lowercase()
+                            .cmp(&b.name.to_ascii_lowercase())
+                    })
+            });
+        }
+        ServerSortArg::Name => {
+            filtered.sort_by(|a, b| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            });
+        }
+    }
 
     if as_json {
         let items: Vec<serde_json::Value> = filtered

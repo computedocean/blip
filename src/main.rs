@@ -18,7 +18,7 @@ use crate::cli::{
     render_man_page, resolve_cli_format, run_cli_changelog, run_cli_check_update, run_cli_explain,
     run_cli_export, run_cli_history, run_cli_history_export_stdout, run_cli_list_servers,
     run_cli_server_add, run_cli_server_pin, run_cli_server_remove, run_cli_test,
-    run_install_desktop, run_uninstall_desktop, CliArgs, OutputFormat,
+    run_install_desktop, run_uninstall_desktop, CliArgs, OutputFormat, ServerSortArg,
 };
 use crate::config::{load_config, resolve_settings, CliOverrides, SERVER_TOKEN_ENV, THEME_ENV};
 use crate::constants::{set_unicode, size_preset_for_mb};
@@ -298,12 +298,15 @@ fn main() {
             &config.servers,
         );
         let pinned_ids = load_pinned_ids();
+        let probe_rtt =
+            (args.ping_servers || args.server_sort == ServerSortArg::Rtt) && !args.offline;
         let code = run_cli_list_servers(
             &catalog,
             settings.country.as_deref(),
             &pinned_ids,
             args.trusted_only,
-            args.ping_servers && !args.offline,
+            probe_rtt,
+            args.server_sort,
             as_json,
             settings.no_color,
             &settings.theme,
