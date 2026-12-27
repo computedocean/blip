@@ -46,10 +46,7 @@ pub struct CliArgs {
     #[arg(long = "man", help = "Print the roff manual page to stdout and exit")]
     pub man: bool,
 
-    #[arg(
-        long = "changelog",
-        help = "Print the release changelog and exit"
-    )]
+    #[arg(long = "changelog", help = "Print the release changelog and exit")]
     pub changelog: bool,
 
     #[arg(
@@ -259,6 +256,13 @@ pub struct CliArgs {
     pub list_servers: bool,
 
     #[arg(
+        long = "ca-cert",
+        value_name = "PATH",
+        help = "Path to a custom PEM CA certificate bundle (overrides BLIP_CA_CERT / SSL_CERT_FILE)"
+    )]
+    pub ca_cert: Option<PathBuf>,
+
+    #[arg(
         long = "expect-edge",
         value_name = "IATA",
         help = "Warn on stderr and set edge_matched in JSON if edge node IATA differs (e.g., BOM)"
@@ -461,7 +465,8 @@ pub fn format_csv_result(
     up_mb: f64,
     profile: &ProfileFields,
 ) -> String {
-    let header = "tested_at,ping_ms,download_mbps,upload_mbps,down_mb,up_mb,isp,location,ip,iface,vpn,edge";
+    let header =
+        "tested_at,ping_ms,download_mbps,upload_mbps,down_mb,up_mb,isp,location,ip,iface,vpn,edge";
     let row = [
         csv_escape(tested_at),
         format!("{:.1}", ping_ms),
@@ -1047,7 +1052,10 @@ pub fn run_cli_test(
     let uni = crate::constants::use_unicode();
     let latency_summary = match (res.ping_min_ms, res.ping_max_ms, res.jitter_ms) {
         (Some(min), Some(max), Some(jit)) => {
-            format!("{:.1} ms (min {min:.1} / max {max:.1} / jit {jit:.1})", res.ping_ms)
+            format!(
+                "{:.1} ms (min {min:.1} / max {max:.1} / jit {jit:.1})",
+                res.ping_ms
+            )
         }
         _ => format!("{:.1} ms", res.ping_ms),
     };
@@ -1128,7 +1136,12 @@ pub fn run_cli_test(
         } else {
             String::new()
         };
-        (score_col, score_txt, bs.summary.to_string(), to_ascii(&spike_suffix))
+        (
+            score_col,
+            score_txt,
+            bs.summary.to_string(),
+            to_ascii(&spike_suffix),
+        )
     });
 
     let app_items = [
@@ -1142,10 +1155,7 @@ pub fn run_cli_test(
         .map(|a| format!("{} {}", a.rating.dot(uni), a.label))
         .collect::<Vec<_>>()
         .join("   ");
-    let diag_plain = res
-        .gateway
-        .as_ref()
-        .map(|gw| to_ascii(&gw.diagnosis));
+    let diag_plain = res.gateway.as_ref().map(|gw| to_ascii(&gw.diagnosis));
     let note_plain = res.upload_server.as_ref().map(|up_srv| {
         if privacy {
             "Upload used a cross-host fallback endpoint".to_string()
@@ -1162,9 +1172,8 @@ pub fn run_cli_test(
     // Dynamically size box_w (66..=78) so score, diagnosis, and loaded jitter fit cleanly.
     let mut content_max = 62usize;
     if let Some((_, ref s_txt, ref s_sum, ref s_spk)) = score_parts {
-        content_max = content_max.max(
-            1 + s_txt.chars().count() + 2 + s_sum.chars().count() + s_spk.chars().count() + 1,
-        );
+        content_max = content_max
+            .max(1 + s_txt.chars().count() + 2 + s_sum.chars().count() + s_spk.chars().count() + 1);
     }
     content_max = content_max.max(1 + app_plain.chars().count() + 1);
     if let Some(ref d) = diag_plain {
@@ -1451,7 +1460,10 @@ pub fn run_cli_check_update(
             } else {
                 println!(
                     "{}",
-                    out.style("  Could not launch browser; open the URL above manually.", &["warn"])
+                    out.style(
+                        "  Could not launch browser; open the URL above manually.",
+                        &["warn"]
+                    )
                 );
             }
         }
@@ -1512,15 +1524,15 @@ pub fn run_cli_check_update(
         let note_lines: Vec<&str> = notes.lines().collect();
         let max_lines = 16usize;
         for line in note_lines.iter().take(max_lines) {
-            println!("{}", out.style(&format!("  {}", to_ascii(line)), &["muted"]));
+            println!(
+                "{}",
+                out.style(&format!("  {}", to_ascii(line)), &["muted"])
+            );
         }
         if note_lines.len() > max_lines {
             println!(
                 "{}",
-                out.style(
-                    &format!("  ... full changelog: {release_url}"),
-                    &["accent"]
-                )
+                out.style(&format!("  ... full changelog: {release_url}"), &["accent"])
             );
         }
     }
@@ -2041,11 +2053,7 @@ pub fn install_desktop_entry(
         None => std::env::current_exe()
             .map_err(|e| format!("could not resolve blip executable path: {e}"))?,
     };
-    if exec_path
-        .to_string_lossy()
-        .chars()
-        .any(|c| c.is_control())
-    {
+    if exec_path.to_string_lossy().chars().any(|c| c.is_control()) {
         return Err("blip executable path contains unsupported control characters".to_string());
     }
     let dest = desktop_entry_path(dir_override);
@@ -2072,8 +2080,7 @@ pub fn uninstall_desktop_entry(dir_override: Option<&Path>) -> Result<Option<Pat
     if !dest.exists() {
         return Ok(None);
     }
-    std::fs::remove_file(&dest)
-        .map_err(|e| format!("could not remove {}: {e}", dest.display()))?;
+    std::fs::remove_file(&dest).map_err(|e| format!("could not remove {}: {e}", dest.display()))?;
     Ok(Some(dest))
 }
 
@@ -2150,10 +2157,7 @@ pub fn run_cli_list_servers(
     let out = CliPrinter::new(use_color, is_tty, theme);
 
     if filtered.is_empty() {
-        println!(
-            "{}",
-            out.style("No matching servers found.", &["muted"])
-        );
+        println!("{}", out.style("No matching servers found.", &["muted"]));
         return 0;
     }
 
@@ -2166,10 +2170,16 @@ pub fn run_cli_list_servers(
     for s in filtered {
         println!(
             "{}  {}  {}  {}  {}",
-            out.style(&format!("{:<18}", s.id.chars().take(18).collect::<String>()), &["accent", "bold"]),
+            out.style(
+                &format!("{:<18}", s.id.chars().take(18).collect::<String>()),
+                &["accent", "bold"]
+            ),
             out.style(&format!("{:<6}", s.country), &["warn"]),
             out.style(&format!("{:<11}", s.provider.label()), &["muted"]),
-            out.style(&format!("{:<28}", s.name.chars().take(28).collect::<String>()), &["white"]),
+            out.style(
+                &format!("{:<28}", s.name.chars().take(28).collect::<String>()),
+                &["white"]
+            ),
             out.style(&s.host, &["muted"]),
         );
     }

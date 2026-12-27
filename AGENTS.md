@@ -6,7 +6,7 @@
 - **Crate Stack & Minimal Footprint:**
   - CLI: `clap` (derive)
   - TUI: `ratatui` + `crossterm`
-  - Network/TLS: `ureq` (with `rustls` + `webpki-roots`, no system OpenSSL dependency)
+  - Network/TLS: `ureq` + `rustls` (`rustls-native-certs` OS trust store + `webpki-roots` fallback + custom `--ca-cert` PEM, no system OpenSSL dependency)
   - Storage: `rusqlite` with `bundled` SQLite (no system `libsqlite3` dependency)
   - Serialization & Time: `serde`, `serde_json`, `chrono`, `dirs`, `ctrlc`
   - Keep binaries self-contained with zero runtime system library dependencies beyond libc/OS primitives.
@@ -14,6 +14,7 @@
   - `src/main.rs` — CLI entrypoint, config resolution, mode dispatch
   - `src/constants.rs` — Logos, glyphs, Unicode/ASCII translation, `SIZE_PRESETS`, `IATA_CITIES`, sparkline/progress bar renderers, `colo`/interface helpers
   - `src/theme.rs` — 10 built-in 256-color palettes + `no_color` fallback
+  - `src/tls.rs` — Centralized `rustls` trust store (OS native CAs + `webpki-roots` fallback + `--ca-cert`/`BLIP_CA_CERT`/`SSL_CERT_FILE` PEM loader) and `ureq::AgentBuilder` helper
   - `src/bufferbloat.rs` — `blip Score`, suitability ratings, gateway diagnosis, and glossary
   - `src/export.rs` — CSV/JSON/Markdown export formatters, privacy masking, and atomic writes
   - `src/config.rs` — `~/.blip/config.json` (`BLIP_CONFIG`) loader and `CLI > env > config > default` precedence
@@ -35,20 +36,8 @@
 - **Supported Platforms:** All features must work across **macOS and Linux** (`x86_64` and `aarch64` / `arm64`) and **Windows** (`x86_64`).
 - **TUI & CLI Mode Awareness:** `blip` supports both an interactive TUI and non-TUI CLI modes (`--cli`, `--simple`, `--csv`, `--json`, `--format`, `--bufferbloat`, `--history`, `--export`, `--list-servers`, `--doctor`, `--check-update`, `--changelog`, `--explain`). When adding or modifying a TUI feature, evaluate whether a corresponding CLI option should also be added or updated (keeping `--json`, `--privacy`, `--no-color`, `--no-unicode`, and `--db` consistent where applicable).
 - **Doc & Surface Sync Checklists:**
-  - **TUI / CLI / Preference Changes:** Whenever adding, removing, or renaming a TUI keybinding, CLI flag, or persisted `preferences` key, update every applicable surface in the same change:
-    - Help & Guide modal (`[?]` in `src/tui.rs`) for TUI keybindings and workflows
-    - Man page (`man/blip.1`) under `.SH OPTIONS` / `.SH TUI KEYBINDINGS` / `.SH CONFIGURATION`
-    - `README.md` (feature bullets, keybindings/CLI flags tables, config/storage preference lists)
-    - `CHANGELOG.md` (under the active version heading)
-    - `AGENTS.md` (keybindings, `preferences` keys, and CLI mode lists)
-  - **Engine / Measurement Changes:** Whenever modifying transfer scaling, probing, packet loss, bufferbloat math, or `METHODOLOGY_VERSION`, update in the same PR:
-    - `docs/methodology.md` (relevant section + Section 6 Versioned Methodology Changelog)
-    - `README.md` (*How It Works*) and `AGENTS.md` (Section 4 *Speed Test Pipeline*)
-    - `blip-bench/stage3_field.py` (if methodology capabilities or limitations changed) and regenerate `docs/benchmarks/index.html` from `benchmarks/public/releases.json`
-    - `CHANGELOG.md` (under the active version heading)
-  - **Version Releases & Cross-Repo Website Sync (`blip` → `picogeeks`):**
-    - In `blip`: run `python3 scripts/bump_version.py <X.Y.Z>`, update `CHANGELOG.md` (`## [vX.Y.Z]`), run `cargo check` (updates `Cargo.lock`), sync CI-verified `benchmarks/public/releases.json` + regenerated `docs/benchmarks/index.html` if engine behavior changed, and verify `python3 scripts/verify_release.py` passes (CI enforces version & doc parity).
-    - In `picogeeks` (right after GitHub Release `vX.Y.Z` publishes): **always add a release note** in `src/content/notes/YYYY-MM-DD-blip-vXYZ.md` (use an ISO timestamp on `publishedAt` if publishing a second note on the same day so ordering is deterministic), bump fallback `version:` in `src/content/tools/blip.mdx`, sync `src/data/blip-benchmarks.json` if benchmarks updated, and verify `ASTRO_TELEMETRY_DISABLED=1 npm run build`.
+  - **TUI / CLI / Preference / Engine Changes:** Update every affected surface in the same PR: `[?]` Help modal (`src/tui.rs`), `man/blip.1`, `README.md`, `docs/methodology.md` (body + Section 6 if engine math changed), `CHANGELOG.md`, and `AGENTS.md`.
+  - **Releases & `picogeeks` Sync:** Use `scripts/bump_version.py <X.Y.Z>`, pass `scripts/verify_release.py` (enforced in CI), regenerate `docs/benchmarks/index.html` when CI benchmarks change, and follow the global `picogeeks-release` skill (including the mandatory `picogeeks` release note after the GitHub tag publishes).
 
 ---
 
@@ -154,7 +143,7 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
 - Passive CLI notices read cache only (`network = false`) and write to `stderr` in `--cli` pretty mode so `--json`/`--csv`/`--simple` stay clean.
 
 ### Configuration (`~/.blip/config.json`)
-- Optional defaults: `size`, `duration`, `streams`, `max_bytes`, `plan_down_mbps`, `plan_up_mbps`, `privacy`, `color`, `unicode`, `db`, `update_interval`, `theme`, `server`, `country`, `servers`. `BLIP_CONFIG` overrides the path.
+- Optional defaults: `size`, `duration`, `streams`, `max_bytes`, `plan_down_mbps`, `plan_up_mbps`, `privacy`, `color`, `unicode`, `db`, `ca_cert`, `update_interval`, `theme`, `server`, `country`, `servers`. `BLIP_CONFIG` overrides the path.
 - Precedence: **CLI flag > environment variable > config file > built-in default** (`resolve_settings()`).
 - `load_config()` must never panic/error out: unknown or invalid keys are returned as issues, printed on `stderr` by `main()`, and skipped. The same issues feed `--doctor`.
 - Tests must never read the live config; pass an explicit temp path.

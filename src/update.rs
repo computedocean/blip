@@ -234,7 +234,9 @@ pub struct UpdateCache {
 pub fn read_update_cache(path: &Path) -> Option<UpdateCache> {
     let raw = std::fs::read_to_string(path).ok()?;
     let mut cache: UpdateCache = serde_json::from_str(&raw).ok()?;
-    cache.latest = strip_terminal_escapes(&cache.latest, false).trim().to_string();
+    cache.latest = strip_terminal_escapes(&cache.latest, false)
+        .trim()
+        .to_string();
     if cache.latest.is_empty() {
         return None;
     }
@@ -280,7 +282,7 @@ pub fn fetch_release_notes_from(
     let raw_repo_base = raw_repo_base.trim_end_matches('/');
     let api_repo_base = api_repo_base.trim_end_matches('/');
 
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::tls::agent_builder()
         .timeout(Duration::from_secs(timeout_secs))
         .redirects(5)
         .user_agent(&format!("blip/{VERSION}"))
@@ -289,9 +291,7 @@ pub fn fetch_release_notes_from(
     let asset_url = format!("{releases_base}/download/{tag}/RELEASE_NOTES.md");
     if let Ok(resp) = agent.get(&asset_url).call() {
         if resp.status() == 200 {
-            if let Some(body) =
-                read_bounded_string(resp.into_reader(), MAX_RELEASE_ASSET_BYTES)
-            {
+            if let Some(body) = read_bounded_string(resp.into_reader(), MAX_RELEASE_ASSET_BYTES) {
                 if let Some(clean) = sanitize_notes(&body) {
                     return Some(clean);
                 }
@@ -364,7 +364,7 @@ pub fn fetch_latest_release_from(
     let releases_base = releases_base.trim_end_matches('/');
     let api_repo_base = api_repo_base.trim_end_matches('/');
 
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::tls::agent_builder()
         .timeout(Duration::from_secs(timeout_secs))
         .redirects(0)
         .user_agent(&format!("blip/{VERSION}"))
@@ -667,11 +667,7 @@ fn dir_has_blip_dist_info(site_dir: &Path) -> bool {
 }
 
 /// Pure, cross-platform install channel classifier from a resolved executable path.
-pub fn detect_install_channel_from_path(
-    exe: &Path,
-    is_windows: bool,
-    has_pacman: bool,
-) -> String {
+pub fn detect_install_channel_from_path(exe: &Path, is_windows: bool, has_pacman: bool) -> String {
     let raw = exe.to_string_lossy().replace('\\', "/");
     let low = raw.to_ascii_lowercase();
 

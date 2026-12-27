@@ -801,7 +801,7 @@ fn fetch_librespeed_servers() -> Option<String> {
 }
 
 pub(crate) fn fetch_librespeed_servers_from(url: &str) -> Option<String> {
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::tls::agent_builder()
         .timeout(Duration::from_secs(6))
         .build();
     let resp = agent
@@ -917,7 +917,7 @@ pub fn resolve_server(
 /// Probe a single server's HTTP RTT (ms) with 1 warmup request (reusing keep-alive TLS)
 /// followed by 1 timed request, subtracting Cloudflare `Server-Timing` processing time if present.
 pub fn probe_server_rtt_ms(server: &ServerSpec, timeout: Duration) -> Option<f64> {
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::tls::agent_builder()
         .timeout_connect(timeout)
         .timeout_read(timeout)
         .timeout_write(timeout)

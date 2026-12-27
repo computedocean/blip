@@ -7,7 +7,7 @@ use crate::theme::{normalize_theme_name, THEME_ORDER};
 
 pub const CONFIG_ENV: &str = "BLIP_CONFIG";
 pub const THEME_ENV: &str = "BLIP_THEME";
-pub const CONFIG_KEYS: [&str; 15] = [
+pub const CONFIG_KEYS: [&str; 16] = [
     "size",
     "duration",
     "streams",
@@ -18,6 +18,7 @@ pub const CONFIG_KEYS: [&str; 15] = [
     "color",
     "unicode",
     "db",
+    "ca_cert",
     "update_interval",
     "theme",
     "server",
@@ -50,6 +51,7 @@ pub struct ConfigData {
     pub color: Option<bool>,
     pub unicode: Option<bool>,
     pub db: Option<String>,
+    pub ca_cert: Option<String>,
     pub update_interval: Option<String>,
     pub theme: Option<String>,
     pub server: Option<String>,
@@ -66,6 +68,7 @@ pub struct ResolvedSettings {
     pub plan_down_mbps: Option<f64>,
     pub plan_up_mbps: Option<f64>,
     pub db: PathBuf,
+    pub ca_cert: Option<PathBuf>,
     pub privacy: bool,
     pub no_color: bool,
     pub unicode: bool,
@@ -83,6 +86,7 @@ pub struct CliOverrides {
     pub plan_down_mbps: Option<f64>,
     pub plan_up_mbps: Option<f64>,
     pub db: Option<PathBuf>,
+    pub ca_cert: Option<PathBuf>,
     pub privacy: Option<bool>,
     pub no_color: Option<bool>,
     pub unicode: Option<bool>,
@@ -195,10 +199,14 @@ pub fn load_config(path: Option<&Path>) -> (ConfigData, Vec<String>) {
                     } else {
                         issues.push("streams must be an integer between 1 and 16".to_string());
                     }
-                } else if value.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("auto")) {
+                } else if value
+                    .as_str()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("auto"))
+                {
                     settings.streams = None;
                 } else {
-                    issues.push("streams must be 'auto' or an integer between 1 and 16".to_string());
+                    issues
+                        .push("streams must be 'auto' or an integer between 1 and 16".to_string());
                 }
             }
             "max_bytes" => {
@@ -209,7 +217,8 @@ pub fn load_config(path: Option<&Path>) -> (ConfigData, Vec<String>) {
                         issues.push("max_bytes (MB) must be between 10 and 10000".to_string());
                     }
                 } else {
-                    issues.push("max_bytes (MB) must be an integer between 10 and 10000".to_string());
+                    issues
+                        .push("max_bytes (MB) must be an integer between 10 and 10000".to_string());
                 }
             }
             "plan_down_mbps" => {
@@ -220,7 +229,8 @@ pub fn load_config(path: Option<&Path>) -> (ConfigData, Vec<String>) {
                         issues.push("plan_down_mbps must be between 0.5 and 100000".to_string());
                     }
                 } else {
-                    issues.push("plan_down_mbps must be a number between 0.5 and 100000".to_string());
+                    issues
+                        .push("plan_down_mbps must be a number between 0.5 and 100000".to_string());
                 }
             }
             "plan_up_mbps" => {
@@ -249,6 +259,10 @@ pub fn load_config(path: Option<&Path>) -> (ConfigData, Vec<String>) {
             "db" => match value.as_str() {
                 Some(s) if !s.trim().is_empty() => settings.db = Some(s.trim().to_string()),
                 _ => issues.push("db must be a non-empty path string".to_string()),
+            },
+            "ca_cert" => match value.as_str() {
+                Some(s) if !s.trim().is_empty() => settings.ca_cert = Some(s.trim().to_string()),
+                _ => issues.push("ca_cert must be a non-empty path string".to_string()),
             },
             "server" => match value.as_str() {
                 Some(s) if !s.trim().is_empty() => settings.server = Some(s.trim().to_string()),
@@ -361,6 +375,12 @@ pub fn resolve_settings(cli: &CliOverrides, config: &ConfigData) -> ResolvedSett
         .clone()
         .or_else(|| config.db.as_deref().map(expand_tilde))
         .unwrap_or_else(default_db_path);
+    let ca_cert = cli
+        .ca_cert
+        .clone()
+        .or_else(|| env_non_empty_path(crate::tls::CA_CERT_ENV))
+        .or_else(|| env_non_empty_path(crate::tls::SSL_CERT_FILE_ENV))
+        .or_else(|| config.ca_cert.as_deref().map(expand_tilde));
     let privacy = cli.privacy.or(config.privacy).unwrap_or(false);
     let no_color = cli
         .no_color
@@ -377,6 +397,7 @@ pub fn resolve_settings(cli: &CliOverrides, config: &ConfigData) -> ResolvedSett
         plan_down_mbps,
         plan_up_mbps,
         db,
+        ca_cert,
         privacy,
         no_color,
         unicode: use_unicode,
@@ -384,6 +405,14 @@ pub fn resolve_settings(cli: &CliOverrides, config: &ConfigData) -> ResolvedSett
         server,
         country,
     }
+}
+
+fn env_non_empty_path(key: &str) -> Option<PathBuf> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| expand_tilde(&s))
 }
 
 fn env_u64(key: &str, min: u64, max: u64) -> Option<u64> {

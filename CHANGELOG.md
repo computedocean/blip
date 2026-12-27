@@ -2,6 +2,13 @@
 
 All notable changes to `blip` — including pre-releases — are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **System CA Trust Store & Custom `--ca-cert` Support ([#54](https://github.com/picogeeks/blip/issues/54)):**
+  - `blip` now loads OS native CA certificates (`rustls-native-certs` across macOS Keychain, Windows Certificate Store, and Linux `/etc/ssl/certs`) by default alongside bundled `webpki-roots` fallback (zero OpenSSL dependency), enabling corporate TLS proxies out of the box.
+  - Added `--ca-cert <PATH>`, `BLIP_CA_CERT`, `SSL_CERT_FILE`, and `config.json` `ca_cert` to trust private PEM CA bundles while keeping strict certificate and hostname verification enabled, with trust-store details reported in `blip --doctor`.
+
 ## [v0.11.1] - 2026-12-26
 
 ### Fixed & Improved

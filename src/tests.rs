@@ -233,8 +233,14 @@ fn test_update_version_and_prompt_logic() {
         100
     ));
     assert_eq!(channel_label("npm"), "npm");
-    assert_eq!(upgrade_command("npm"), "npm install -g @picogeeks/blip-speedtest@latest");
-    assert_eq!(upgrade_command("cargo"), "cargo install blip-speedtest --force");
+    assert_eq!(
+        upgrade_command("npm"),
+        "npm install -g @picogeeks/blip-speedtest@latest"
+    );
+    assert_eq!(
+        upgrade_command("cargo"),
+        "cargo install blip-speedtest --force"
+    );
     assert_eq!(upgrade_command("homebrew"), "brew upgrade blip-speedtest");
     assert_eq!(upgrade_command("aur"), "yay -Syu blip-speedtest-bin");
 }
@@ -314,7 +320,15 @@ fn test_cli_format_flags_and_formatters() {
         server: "speed.cloudflare.com".to_string(),
         protocol: "HTTP/1.1".to_string(),
     };
-    let csv_out = format_csv_result("2026-12-16 02:20", 14.2, 245.67, 89.12, 25.0, 10.0, &profile);
+    let csv_out = format_csv_result(
+        "2026-12-16 02:20",
+        14.2,
+        245.67,
+        89.12,
+        25.0,
+        10.0,
+        &profile,
+    );
     let lines: Vec<&str> = csv_out.lines().collect();
     assert_eq!(lines.len(), 2);
     assert!(lines[0].starts_with("tested_at,ping_ms,download_mbps,upload_mbps"));
@@ -344,7 +358,9 @@ fn test_desktop_entry_install_and_uninstall() {
 
     let dir = TempDir::new().unwrap();
     let app_dir = dir.path().join("applications");
-    assert!(install_desktop_entry(Some(&app_dir), Some(Path::new("/tmp/bad\nExec=id/blip"))).is_err());
+    assert!(
+        install_desktop_entry(Some(&app_dir), Some(Path::new("/tmp/bad\nExec=id/blip"))).is_err()
+    );
     let installed =
         install_desktop_entry(Some(&app_dir), Some(Path::new("/usr/local/bin/blip"))).unwrap();
     assert_eq!(installed, app_dir.join("blip.desktop"));
@@ -410,8 +426,8 @@ fn test_server_catalog_and_resolution() {
     let by_id = resolve_server(Some("hetzner-nbg1"), None, &catalog).unwrap();
     assert_eq!(by_id.country, "DE");
 
-    let custom = resolve_server(Some("https://speed.example.org/100MB.bin"), None, &catalog)
-        .unwrap();
+    let custom =
+        resolve_server(Some("https://speed.example.org/100MB.bin"), None, &catalog).unwrap();
     assert_eq!(custom.host, "speed.example.org");
     assert_eq!(custom.provider, ProviderKind::StaticHttp);
 
@@ -501,8 +517,7 @@ fn test_compute_latency_stats() {
 
     // Consecutive diffs: |20-10|=10, |15-20|=5, |25-15|=10 -> avg = 25/3
     // Sorted: [10, 15, 20, 25] -> even-length median = (15 + 20) / 2 = 17.5
-    let (med, min, max, jit, loss) =
-        compute_latency_stats(&[10.0, 20.0, 15.0, 25.0], 1).unwrap();
+    let (med, min, max, jit, loss) = compute_latency_stats(&[10.0, 20.0, 15.0, 25.0], 1).unwrap();
     assert!((med - 17.5).abs() < 1e-6);
     assert!((min - 10.0).abs() < 1e-6);
     assert!((max - 25.0).abs() < 1e-6);
@@ -769,9 +784,7 @@ fn test_windows_ping_loss_and_netsh_interfaces() {
     let both_plain = crate::cli::format_loaded_summary(Some(34.2), None, Some(49.7), None);
     assert!(both_plain == "↓ 34.2 ms  ↑ 49.7 ms" || both_plain == "v 34.2 ms  ^ 49.7 ms");
     let down_only = crate::cli::format_loaded_summary(Some(34.2), Some(4.3), None, None);
-    assert!(
-        down_only == "↓ 34.2 ms (jit 4.3)  ↑ —" || down_only == "v 34.2 ms (jit 4.3)  ^ --"
-    );
+    assert!(down_only == "↓ 34.2 ms (jit 4.3)  ↑ —" || down_only == "v 34.2 ms (jit 4.3)  ^ --");
     let empty = crate::cli::format_loaded_summary(None, None, None, None);
     assert!(empty == "—" || empty == "--");
 
@@ -825,12 +838,7 @@ fn test_adaptive_target_streams_and_steady_state_mbps() {
     assert_eq!(compute_steady_state_mbps(&[], 0, 5.0), 0.0);
 
     // Warmup (<1.2s) + outlier spike/dip are trimmed out of steady-state mean
-    let mut slices = vec![
-        (0.2, 50.0),
-        (0.5, 150.0),
-        (0.9, 400.0),
-        (1.1, 600.0),
-    ];
+    let mut slices = vec![(0.2, 50.0), (0.5, 150.0), (0.9, 400.0), (1.1, 600.0)];
     // 20 steady-state slices: 18 at 900.0 Mbps, 1 low outlier (100.0), 1 high outlier (1800.0)
     slices.push((1.3, 100.0));
     for i in 0..18 {
@@ -844,7 +852,10 @@ fn test_adaptive_target_streams_and_steady_state_mbps() {
     // Short/ultra-slow fallback when < 6 slices exist
     let short_slices = vec![(0.5, 1.0), (1.0, 2.0)];
     let fallback_mbps = compute_steady_state_mbps(&short_slices, 500_000, 2.0);
-    assert!((fallback_mbps - 2.0).abs() < 1e-6, "expected 2.0, got {fallback_mbps}");
+    assert!(
+        (fallback_mbps - 2.0).abs() < 1e-6,
+        "expected 2.0, got {fallback_mbps}"
+    );
 
     // Zero-byte draining ticks between bursts must NOT be discarded
     let mut bursty = Vec::new();
@@ -854,7 +865,10 @@ fn test_adaptive_target_streams_and_steady_state_mbps() {
         bursty.push((t, if i % 2 == 0 { 100.0 } else { 0.0 }));
     }
     let bursty_mbps = compute_steady_state_mbps(&bursty, 12_500_000, 3.3);
-    assert!((bursty_mbps - 50.0).abs() < 1e-6, "expected 50.0, got {bursty_mbps}");
+    assert!(
+        (bursty_mbps - 50.0).abs() < 1e-6,
+        "expected 50.0, got {bursty_mbps}"
+    );
 }
 
 #[test]
@@ -973,10 +987,7 @@ fn test_multistream_mock_server_and_cancel() {
                                     }
                                 })
                                 .unwrap_or(0);
-                            let body_start = req_str
-                                .find("\r\n\r\n")
-                                .map(|i| i + 4)
-                                .unwrap_or(n);
+                            let body_start = req_str.find("\r\n\r\n").map(|i| i + 4).unwrap_or(n);
                             let mut rem = cl.saturating_sub(n.saturating_sub(body_start));
                             let mut sink = [0u8; 16384];
                             while rem > 0 {
@@ -1074,13 +1085,31 @@ fn test_blip_score_suitability_and_glossary() {
     assert!(s2.tail_spike); // p95 bloat = 165 ms (C)
 
     // Suitability checks
-    let good = compute_suitability(500.0, 400.0, 12.0, Some(4.0), Some(8.0), Some(12.0), Some(2.0), Some(0.0));
+    let good = compute_suitability(
+        500.0,
+        400.0,
+        12.0,
+        Some(4.0),
+        Some(8.0),
+        Some(12.0),
+        Some(2.0),
+        Some(0.0),
+    );
     assert_eq!(good.web_streaming.rating, Rating::Good);
     assert_eq!(good.calls.rating, Rating::Good);
     assert_eq!(good.gaming.rating, Rating::Good);
     assert_eq!(good.remote_shell.rating, Rating::Good);
 
-    let poor = compute_suitability(8.0, 2.0, 110.0, Some(250.0), Some(300.0), Some(420.0), Some(60.0), Some(3.5));
+    let poor = compute_suitability(
+        8.0,
+        2.0,
+        110.0,
+        Some(250.0),
+        Some(300.0),
+        Some(420.0),
+        Some(60.0),
+        Some(3.5),
+    );
     assert_eq!(poor.web_streaming.rating, Rating::Poor);
     assert_eq!(poor.calls.rating, Rating::Poor);
     assert_eq!(poor.gaming.rating, Rating::Poor);
@@ -1139,12 +1168,14 @@ fn test_compute_loaded_stats_warmup_and_p95() {
 #[test]
 fn test_gateway_parsers_ping_rtt_and_diagnosis() {
     use crate::bufferbloat::diagnose_bufferbloat;
-    use crate::engine::{
-        parse_linux_proc_route_gateway, parse_macos_gateway, parse_ping_rtt_ms,
-    };
+    use crate::engine::{parse_linux_proc_route_gateway, parse_macos_gateway, parse_ping_rtt_ms};
 
-    let mac_out = "   route to: default\ndestination: default\n    gateway: 192.168.1.1\n  interface: en0\n";
-    assert_eq!(parse_macos_gateway(mac_out), Some("192.168.1.1".to_string()));
+    let mac_out =
+        "   route to: default\ndestination: default\n    gateway: 192.168.1.1\n  interface: en0\n";
+    assert_eq!(
+        parse_macos_gateway(mac_out),
+        Some("192.168.1.1".to_string())
+    );
 
     // 0101A8C0 in little-endian hex = 192.168.1.1
     let linux_route = "Iface\tDestination\tGateway\tFlags\neth0\t00000000\t0101A8C0\t0003\n";
@@ -1153,13 +1184,30 @@ fn test_gateway_parsers_ping_rtt_and_diagnosis() {
         Some("192.168.1.1".to_string())
     );
 
-    assert_eq!(parse_ping_rtt_ms("64 bytes from 192.168.1.1: icmp_seq=0 ttl=64 time=2.45 ms"), Some(2.45));
-    assert_eq!(parse_ping_rtt_ms("Reply from 192.168.1.1: bytes=32 time<1ms TTL=64"), Some(1.0));
+    assert_eq!(
+        parse_ping_rtt_ms("64 bytes from 192.168.1.1: icmp_seq=0 ttl=64 time=2.45 ms"),
+        Some(2.45)
+    );
+    assert_eq!(
+        parse_ping_rtt_ms("Reply from 192.168.1.1: bytes=32 time<1ms TTL=64"),
+        Some(1.0)
+    );
 
-    assert!(diagnose_bufferbloat(Some(1.5), Some(2.0), Some(2.5), Some(12.0), true).contains("Clean"));
-    assert!(diagnose_bufferbloat(Some(1.5), Some(80.0), Some(2.0), Some(90.0), true).contains("Wi-Fi/router"));
-    assert!(diagnose_bufferbloat(Some(1.5), Some(80.0), Some(2.0), Some(90.0), false).contains("router queue"));
-    assert!(diagnose_bufferbloat(Some(1.5), Some(3.0), Some(4.0), Some(120.0), false).contains("upstream"));
+    assert!(
+        diagnose_bufferbloat(Some(1.5), Some(2.0), Some(2.5), Some(12.0), true).contains("Clean")
+    );
+    assert!(
+        diagnose_bufferbloat(Some(1.5), Some(80.0), Some(2.0), Some(90.0), true)
+            .contains("Wi-Fi/router")
+    );
+    assert!(
+        diagnose_bufferbloat(Some(1.5), Some(80.0), Some(2.0), Some(90.0), false)
+            .contains("router queue")
+    );
+    assert!(
+        diagnose_bufferbloat(Some(1.5), Some(3.0), Some(4.0), Some(120.0), false)
+            .contains("upstream")
+    );
     assert!(diagnose_bufferbloat(None, None, None, Some(120.0), false).contains("didn't reply"));
 }
 
@@ -1261,9 +1309,18 @@ fn test_export_formats_privacy_and_atomic_write() {
     assert!(fname.starts_with("blip-run-42-") && fname.ends_with(".csv"));
     let hname = default_export_filename(ExportScope::Visible, Some(42), ExportFormat::Markdown);
     assert!(hname.starts_with("blip-history-") && hname.ends_with(".md"));
-    assert_eq!(ExportFormat::from_extension(Path::new("out.json")), Some(ExportFormat::Json));
-    assert_eq!(ExportFormat::from_extension(Path::new("out.CSV")), Some(ExportFormat::Csv));
-    assert_eq!(ExportFormat::from_extension(Path::new("out.md")), Some(ExportFormat::Markdown));
+    assert_eq!(
+        ExportFormat::from_extension(Path::new("out.json")),
+        Some(ExportFormat::Json)
+    );
+    assert_eq!(
+        ExportFormat::from_extension(Path::new("out.CSV")),
+        Some(ExportFormat::Csv)
+    );
+    assert_eq!(
+        ExportFormat::from_extension(Path::new("out.md")),
+        Some(ExportFormat::Markdown)
+    );
     assert_eq!(ExportFormat::from_extension(Path::new("out.txt")), None);
 
     // Atomic write in isolated temp directory
@@ -1285,12 +1342,18 @@ fn test_idle_ping_reuses_warm_keepalive_and_server_timing() {
     use std::time::Duration;
 
     // Unit checks on Server-Timing parser
-    assert_eq!(parse_server_timing_ms("cfRequestDuration;dur=4.75"), Some(4.75));
+    assert_eq!(
+        parse_server_timing_ms("cfRequestDuration;dur=4.75"),
+        Some(4.75)
+    );
     assert_eq!(
         parse_server_timing_ms("cfL4;desc=proto, cfRequestDuration;dur=12.5, edge;dur=1"),
         Some(12.5)
     );
-    assert_eq!(parse_server_timing_ms("CFREQUESTDURATION;DUR=0.8"), Some(0.8));
+    assert_eq!(
+        parse_server_timing_ms("CFREQUESTDURATION;DUR=0.8"),
+        Some(0.8)
+    );
     assert_eq!(parse_server_timing_ms("other;dur=9.9"), None);
     assert_eq!(parse_server_timing_ms("cfRequestDuration;dur=-3.0"), None);
     assert_eq!(parse_server_timing_ms("cfRequestDuration;dur=bad"), None);
@@ -1467,13 +1530,28 @@ fn test_resolve_packet_loss_blocked_icmp_fallback() {
     use crate::engine::resolve_packet_loss;
 
     // 100% ICMP loss while HTTP probes succeeded -> firewall blocked ICMP, fall back to HTTP
-    assert_eq!(resolve_packet_loss(Some(100.0), 0.0), (0.0, "http".to_string()));
-    assert_eq!(resolve_packet_loss(Some(100.0), 10.0), (10.0, "http".to_string()));
+    assert_eq!(
+        resolve_packet_loss(Some(100.0), 0.0),
+        (0.0, "http".to_string())
+    );
+    assert_eq!(
+        resolve_packet_loss(Some(100.0), 10.0),
+        (10.0, "http".to_string())
+    );
     // Real total outage (both ICMP and HTTP 100% loss) -> keep ICMP
-    assert_eq!(resolve_packet_loss(Some(100.0), 100.0), (100.0, "icmp".to_string()));
+    assert_eq!(
+        resolve_packet_loss(Some(100.0), 100.0),
+        (100.0, "icmp".to_string())
+    );
     // Reachable ICMP with partial loss -> trust wire-level ICMP
-    assert_eq!(resolve_packet_loss(Some(5.0), 0.0), (5.0, "icmp".to_string()));
-    assert_eq!(resolve_packet_loss(Some(0.0), 0.0), (0.0, "icmp".to_string()));
+    assert_eq!(
+        resolve_packet_loss(Some(5.0), 0.0),
+        (5.0, "icmp".to_string())
+    );
+    assert_eq!(
+        resolve_packet_loss(Some(0.0), 0.0),
+        (0.0, "icmp".to_string())
+    );
     // No ICMP available -> fall back to HTTP
     assert_eq!(resolve_packet_loss(None, 20.0), (20.0, "http".to_string()));
 }
@@ -1630,20 +1708,57 @@ fn test_suitability_idle_gaming_p95_and_missing_bloat() {
     use crate::bufferbloat::{compute_blip_score, compute_suitability, Rating};
 
     // GEO satellite: fast bandwidth, 0% loss, 0 bloat, but 650 ms idle ping -> Calls & SSH/RDP Poor
-    let sat = compute_suitability(150.0, 25.0, 650.0, Some(5.0), Some(5.0), Some(10.0), Some(3.0), Some(0.0));
+    let sat = compute_suitability(
+        150.0,
+        25.0,
+        650.0,
+        Some(5.0),
+        Some(5.0),
+        Some(10.0),
+        Some(3.0),
+        Some(0.0),
+    );
     assert_eq!(sat.web_streaming.rating, Rating::Good);
     assert_eq!(sat.calls.rating, Rating::Poor);
     assert!(sat.calls.reason.as_deref().unwrap_or("").contains("idle"));
     assert_eq!(sat.gaming.rating, Rating::Poor);
     assert_eq!(sat.remote_shell.rating, Rating::Poor);
-    assert!(sat.remote_shell.reason.as_deref().unwrap_or("").contains("idle"));
+    assert!(sat
+        .remote_shell
+        .reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("idle"));
 
     // Gaming requires minimum bandwidth (>= 5/1 Mbps) and low p95 bloat (< 60 ms)
-    let slow_game = compute_suitability(1.0, 0.3, 15.0, Some(5.0), Some(5.0), Some(10.0), Some(1.0), Some(0.0));
+    let slow_game = compute_suitability(
+        1.0,
+        0.3,
+        15.0,
+        Some(5.0),
+        Some(5.0),
+        Some(10.0),
+        Some(1.0),
+        Some(0.0),
+    );
     assert_eq!(slow_game.gaming.rating, Rating::Poor);
-    let spiky_game = compute_suitability(200.0, 50.0, 15.0, Some(10.0), Some(12.0), Some(85.0), Some(2.0), Some(0.0));
+    let spiky_game = compute_suitability(
+        200.0,
+        50.0,
+        15.0,
+        Some(10.0),
+        Some(12.0),
+        Some(85.0),
+        Some(2.0),
+        Some(0.0),
+    );
     assert_eq!(spiky_game.gaming.rating, Rating::Fair);
-    assert!(spiky_game.gaming.reason.as_deref().unwrap_or("").contains("p95"));
+    assert!(spiky_game
+        .gaming
+        .reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("p95"));
 
     // Missing loaded latency discloses "bloat n/a" on latency-sensitive apps instead of silent Good
     let no_bloat = compute_suitability(300.0, 100.0, 15.0, None, None, None, Some(2.0), Some(0.0));
@@ -1686,9 +1801,7 @@ eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000
 
 #[test]
 fn test_install_channel_detection_and_os_upgrade_commands() {
-    use crate::update::{
-        channel_label, detect_install_channel_from_path, upgrade_command_for_os,
-    };
+    use crate::update::{channel_label, detect_install_channel_from_path, upgrade_command_for_os};
     use std::path::Path;
 
     // Homebrew (macOS & Linuxbrew)
@@ -1711,7 +1824,11 @@ fn test_install_channel_detection_and_os_upgrade_commands() {
 
     // Cargo & source checkout with Windows backslashes and Unix forward slashes
     assert_eq!(
-        detect_install_channel_from_path(Path::new(r"C:\Users\alice\.cargo\bin\blip.exe"), true, false),
+        detect_install_channel_from_path(
+            Path::new(r"C:\Users\alice\.cargo\bin\blip.exe"),
+            true,
+            false
+        ),
         "cargo"
     );
     assert_eq!(
@@ -1719,14 +1836,20 @@ fn test_install_channel_detection_and_os_upgrade_commands() {
         "cargo"
     );
     assert_eq!(
-        detect_install_channel_from_path(Path::new(r"C:\dev\blip\target\release\blip.exe"), true, false),
+        detect_install_channel_from_path(
+            Path::new(r"C:\dev\blip\target\release\blip.exe"),
+            true,
+            false
+        ),
         "source"
     );
 
     // npm, pnpm, pipx, uv, scoop, AUR
     assert_eq!(
         detect_install_channel_from_path(
-            Path::new(r"C:\Users\alice\AppData\Roaming\npm\node_modules\@picogeeks\blip-speedtest-linux-x64\bin\blip"),
+            Path::new(
+                r"C:\Users\alice\AppData\Roaming\npm\node_modules\@picogeeks\blip-speedtest-linux-x64\bin\blip"
+            ),
             true,
             false
         ),
@@ -1803,7 +1926,10 @@ fn test_install_channel_detection_and_os_upgrade_commands() {
     // OS-aware upgrade commands
     assert!(upgrade_command_for_os("standalone", true).contains("install.ps1"));
     assert!(upgrade_command_for_os("standalone", false).contains("install.sh"));
-    assert_eq!(upgrade_command_for_os("uv", false), "uv tool upgrade blip-speedtest");
+    assert_eq!(
+        upgrade_command_for_os("uv", false),
+        "uv tool upgrade blip-speedtest"
+    );
     assert_eq!(upgrade_command_for_os("scoop", true), "scoop update blip");
     assert_eq!(channel_label("uv"), "uv tool");
     assert_eq!(channel_label("scoop"), "Scoop");
@@ -2125,7 +2251,10 @@ fn test_update_http_redirect_and_notes_fallback_mock_server() {
         fb_url,
         "https://github.com/picogeeks/blip/releases/tag/v0.15.0"
     );
-    assert_eq!(fb_notes.as_deref(), Some("### Added\n- API latest fallback"));
+    assert_eq!(
+        fb_notes.as_deref(),
+        Some("### Added\n- API latest fallback")
+    );
 
     // 2. Priority 1: RELEASE_NOTES.md asset
     let n1 = fetch_release_notes_from(&releases_base, &raw_base, &api_base, "v0.11.0", 3);
@@ -2176,7 +2305,9 @@ fn test_effective_release_notes_and_pip_venv_support() {
     // Same version as latest prefers fetched notes (falling back to embedded)
     let same = UpdateInfo {
         latest: Some(format!("v{VERSION}")),
-        url: Some(format!("https://github.com/picogeeks/blip/releases/tag/v{VERSION}")),
+        url: Some(format!(
+            "https://github.com/picogeeks/blip/releases/tag/v{VERSION}"
+        )),
         notes: Some("Remote same-version notes".to_string()),
         ..ahead.clone()
     };
@@ -2751,7 +2882,10 @@ fn test_librespeed_catalog_url_validation_and_url_host() {
         url_host("https://user:pass@speed.example.com:8443/path?a=1#frag"),
         "speed.example.com:8443"
     );
-    assert_eq!(url_host("https://speed.example.com?a=1"), "speed.example.com");
+    assert_eq!(
+        url_host("https://speed.example.com?a=1"),
+        "speed.example.com"
+    );
 }
 
 #[test]
@@ -2835,7 +2969,10 @@ fn test_local_permissions_atomic_temp_writes_and_concurrency() {
         victim
     };
     atomic_write_file(&report, "id,ping\n1,12.3\n").unwrap();
-    assert_eq!(std::fs::read_to_string(&report).unwrap(), "id,ping\n1,12.3\n");
+    assert_eq!(
+        std::fs::read_to_string(&report).unwrap(),
+        "id,ping\n1,12.3\n"
+    );
     #[cfg(unix)]
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "do-not-touch");
 
@@ -2877,7 +3014,10 @@ fn test_local_permissions_atomic_temp_writes_and_concurrency() {
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
         .collect();
-    assert!(stray_tmps.is_empty(), "stray temp files left behind: {stray_tmps:?}");
+    assert!(
+        stray_tmps.is_empty(),
+        "stray temp files left behind: {stray_tmps:?}"
+    );
 }
 
 #[test]
@@ -2932,14 +3072,18 @@ fn test_cross_platform_vpn_ipv4_detection() {
     assert!(!linux_set.contains("wg0"));
 
     assert_eq!(
-        extract_ifconfig_inet_ipv4("\tinet 100.90.1.2 --> 100.90.1.2 netmask 0xffffffff").as_deref(),
+        extract_ifconfig_inet_ipv4("\tinet 100.90.1.2 --> 100.90.1.2 netmask 0xffffffff")
+            .as_deref(),
         Some("100.90.1.2")
     );
     assert_eq!(
         extract_ifconfig_inet_ipv4("\tinet 169.254.44.55 netmask 0xffff0000").as_deref(),
         Some("169.254.44.55")
     );
-    assert_eq!(extract_ifconfig_inet_ipv4("\tinet6 fe80::1%utun0 prefixlen 64"), None);
+    assert_eq!(
+        extract_ifconfig_inet_ipv4("\tinet6 fe80::1%utun0 prefixlen 64"),
+        None
+    );
 
     let win_out = r#"
 Configuration for interface "Wi-Fi"
@@ -2991,11 +3135,15 @@ fn test_speed_unit_and_100gbps_cell_alignment() {
         "100000.0 Mbps"
     );
     assert_eq!(
-        format_speed_cell(1_202.5, SpeedUnit::Mbps, false, 13).chars().count(),
+        format_speed_cell(1_202.5, SpeedUnit::Mbps, false, 13)
+            .chars()
+            .count(),
         13
     );
     assert_eq!(
-        format_speed_cell(1_202.5, SpeedUnit::Mbps, true, 10).chars().count(),
+        format_speed_cell(1_202.5, SpeedUnit::Mbps, true, 10)
+            .chars()
+            .count(),
         10
     );
     // Extreme >100 Gbps in fixed Mbps still stays inside the column width.
@@ -3013,14 +3161,38 @@ fn test_speed_unit_and_100gbps_cell_alignment() {
     );
 
     // Auto unit mode scales cleanly across Kbps / Mbps / Gbps / Tbps.
-    assert_eq!(format_speed_parts(0.85, SpeedUnit::Auto, false), ("850.0".into(), "Kbps"));
-    assert_eq!(format_speed_parts(42.5, SpeedUnit::Auto, false), ("42.50".into(), "Mbps"));
-    assert_eq!(format_speed_parts(1_202.5, SpeedUnit::Auto, false), ("1.20".into(), "Gbps"));
-    assert_eq!(format_speed_parts(100_000.0, SpeedUnit::Auto, false), ("100.0".into(), "Gbps"));
-    assert_eq!(format_speed_parts(1_250_000.0, SpeedUnit::Auto, false), ("1.25".into(), "Tbps"));
-    assert_eq!(format_speed_parts(100_000.0, SpeedUnit::Auto, true), ("100.0".into(), "G"));
-    assert_eq!(format_speed_cell(100_000.0, SpeedUnit::Auto, true, 10), "   100.0 G");
-    assert_eq!(format_speed_cell(100_000.0, SpeedUnit::Auto, false, 13), "   100.0 Gbps");
+    assert_eq!(
+        format_speed_parts(0.85, SpeedUnit::Auto, false),
+        ("850.0".into(), "Kbps")
+    );
+    assert_eq!(
+        format_speed_parts(42.5, SpeedUnit::Auto, false),
+        ("42.50".into(), "Mbps")
+    );
+    assert_eq!(
+        format_speed_parts(1_202.5, SpeedUnit::Auto, false),
+        ("1.20".into(), "Gbps")
+    );
+    assert_eq!(
+        format_speed_parts(100_000.0, SpeedUnit::Auto, false),
+        ("100.0".into(), "Gbps")
+    );
+    assert_eq!(
+        format_speed_parts(1_250_000.0, SpeedUnit::Auto, false),
+        ("1.25".into(), "Tbps")
+    );
+    assert_eq!(
+        format_speed_parts(100_000.0, SpeedUnit::Auto, true),
+        ("100.0".into(), "G")
+    );
+    assert_eq!(
+        format_speed_cell(100_000.0, SpeedUnit::Auto, true, 10),
+        "   100.0 G"
+    );
+    assert_eq!(
+        format_speed_cell(100_000.0, SpeedUnit::Auto, false, 13),
+        "   100.0 Gbps"
+    );
 
     // Transfer-size MB pair column is always exactly 9 chars (fixes gigabit+ skew).
     for (down, up, expected) in [
@@ -3059,7 +3231,8 @@ fn test_udp_stun_packet_loss_mock_zero_and_ten_percent() {
     let spawn_mock_stun = |drop_every_nth: Option<usize>| {
         let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = srv.local_addr().unwrap();
-        srv.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        srv.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
         let handle = std::thread::spawn(move || {
@@ -3105,7 +3278,10 @@ fn test_udp_stun_packet_loss_mock_zero_and_ten_percent() {
     let _ = h10.join();
     assert_eq!(sent10, 20);
     assert_eq!(recv10, 18);
-    assert!((loss10 - 10.0).abs() < 1e-6, "expected 10% loss, got {loss10}");
+    assert!(
+        (loss10 - 10.0).abs() < 1e-6,
+        "expected 10% loss, got {loss10}"
+    );
 }
 
 #[test]
@@ -3181,11 +3357,7 @@ fn test_plan_parsing_config_and_saturation_guard() {
     // Config persistence + CLI override for plan_down_mbps / plan_up_mbps
     let dir = TempDir::new().unwrap();
     let cfg_path = dir.path().join("config.json");
-    std::fs::write(
-        &cfg_path,
-        r#"{"plan_down_mbps": 500, "plan_up_mbps": 250}"#,
-    )
-    .unwrap();
+    std::fs::write(&cfg_path, r#"{"plan_down_mbps": 500, "plan_up_mbps": 250}"#).unwrap();
     let (cfg, issues) = load_config(Some(&cfg_path));
     assert!(issues.is_empty(), "unexpected config issues: {issues:?}");
     assert_eq!(cfg.plan_down_mbps, Some(500.0));
@@ -3200,14 +3372,32 @@ fn test_plan_parsing_config_and_saturation_guard() {
     assert_eq!(resolved.plan_up_mbps, Some(250.0));
 
     // Saturated link (>=75% of plan, >=2.5s steady, flat ramp) -> confident
-    let ok = evaluate_saturation(280.0, 92.0, Some(300.0), Some(100.0), 6.5, 6.2, Some(1.02), Some(0.99));
+    let ok = evaluate_saturation(
+        280.0,
+        92.0,
+        Some(300.0),
+        Some(100.0),
+        6.5,
+        6.2,
+        Some(1.02),
+        Some(0.99),
+    );
     assert!(ok.confident);
     assert!(ok.warnings.is_empty());
     assert_eq!(ok.down_pct_of_plan, Some(93.3));
     assert_eq!(ok.up_pct_of_plan, Some(92.0));
 
     // Under-saturated Wi-Fi (<75% of plan) -> not confident with explicit warning
-    let low = evaluate_saturation(120.0, 95.0, Some(300.0), Some(100.0), 6.5, 6.2, Some(1.01), Some(1.00));
+    let low = evaluate_saturation(
+        120.0,
+        95.0,
+        Some(300.0),
+        Some(100.0),
+        6.5,
+        6.2,
+        Some(1.01),
+        Some(1.00),
+    );
     assert!(!low.confident);
     assert_eq!(low.down_pct_of_plan, Some(40.0));
     assert!(low.warnings.iter().any(|w| w.contains("<75%")));
@@ -3320,7 +3510,13 @@ fn test_cli_fastest_and_plan_flags() {
     use clap::Parser;
 
     let args = CliArgs::try_parse_from([
-        "blip", "--cli", "--fastest", "--country", "DE", "--plan", "300/100",
+        "blip",
+        "--cli",
+        "--fastest",
+        "--country",
+        "DE",
+        "--plan",
+        "300/100",
     ])
     .unwrap();
     assert!(args.fastest);
@@ -3328,8 +3524,240 @@ fn test_cli_fastest_and_plan_flags() {
     assert_eq!(args.plan.as_deref(), Some("300/100"));
 
     // --fastest conflicts with explicit --server
-    assert!(CliArgs::try_parse_from(["blip", "--cli", "--fastest", "--server", "cloudflare"]).is_err());
+    assert!(
+        CliArgs::try_parse_from(["blip", "--cli", "--fastest", "--server", "cloudflare"]).is_err()
+    );
 }
 
+#[test]
+fn test_tls_ca_cert_errors_and_config_precedence() {
+    use crate::cli::CliArgs;
+    use crate::config::{load_config, resolve_settings, CliOverrides};
+    use crate::tls::{build_client_config, load_pem_certs};
+    use clap::Parser;
+    use std::path::PathBuf;
 
+    let tmp = tempfile::TempDir::new().unwrap();
 
+    // Missing CA file fails clearly
+    let missing = tmp.path().join("does-not-exist.pem");
+    assert!(load_pem_certs(&missing).is_err());
+    assert!(build_client_config(Some(&missing), false).is_err());
+
+    // Non-PEM file fails clearly
+    let garbage = tmp.path().join("not-a-cert.pem");
+    std::fs::write(&garbage, b"hello world, not pem").unwrap();
+    let err = build_client_config(Some(&garbage), false).unwrap_err();
+    assert!(
+        err.contains("no valid PEM certificates"),
+        "unexpected err: {err}"
+    );
+
+    // Default trust store loads bundled roots (+ OS roots when present)
+    let (_cfg, summary) = build_client_config(None, true).unwrap();
+    assert!(summary.bundled_roots >= 100);
+    assert!(summary.describe().contains("bundled:"));
+
+    // Config file ca_cert + CLI --ca-cert precedence
+    let cfg_path = tmp.path().join("config.json");
+    std::fs::write(&cfg_path, r#"{"ca_cert": "/etc/custom-ca.pem"}"#).unwrap();
+    let (cfg, issues) = load_config(Some(&cfg_path));
+    assert!(issues.is_empty(), "unexpected config issues: {issues:?}");
+    assert_eq!(cfg.ca_cert.as_deref(), Some("/etc/custom-ca.pem"));
+
+    let resolved_cli = resolve_settings(
+        &CliOverrides {
+            ca_cert: Some(PathBuf::from("/cli/override-ca.pem")),
+            ..Default::default()
+        },
+        &cfg,
+    );
+    assert_eq!(
+        resolved_cli.ca_cert,
+        Some(PathBuf::from("/cli/override-ca.pem"))
+    );
+
+    let args =
+        CliArgs::try_parse_from(["blip", "--doctor", "--offline", "--ca-cert", "/tmp/ca.pem"])
+            .unwrap();
+    assert_eq!(args.ca_cert, Some(PathBuf::from("/tmp/ca.pem")));
+}
+
+#[test]
+fn test_tls_custom_ca_accepts_trusted_and_rejects_untrusted_and_bad_host() {
+    use crate::tls::{agent_builder_with_tls, build_client_config};
+    use rustls::ServerConfig;
+    use rustls_pki_types::pem::PemObject;
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    // Static ECDSA P-256 test fixtures (valid through 2095; test-only, never used in production).
+    const CA_A_PEM: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+MIIBeDCCAR6gAwIBAgIUOjKuFypjikWmi6MPu09qJ/sOgrkwCgYIKoZIzj0EAwIw\n\
+GTEXMBUGA1UEAwwOYmxpcC10ZXN0LWNhLWEwIBcNMjYxMjI3MTEwNjAxWhgPMjA5\n\
+NTA2MDgxMTA2MDFaMBkxFzAVBgNVBAMMDmJsaXAtdGVzdC1jYS1hMFkwEwYHKoZI\n\
+zj0CAQYIKoZIzj0DAQcDQgAEtjFVXbzBEO2kqyy00CYa6r4V3T1AZEkp+IUCf4EN\n\
+4aso1okDeWDPb9u87H7bDq6C7O+iG7/C7MpyTkftHXlNIqNCMEAwHQYDVR0OBBYE\n\
+FLzV6vXsSiI3hKBvOO5DYjr3/gshMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/\n\
+BAQDAgEGMAoGCCqGSM49BAMCA0gAMEUCID1j8YwQrWoPvcV29qBfOuZnzXWh0fkg\n\
+0uKzy/E7kUe1AiEAk98xsgI08ObYKGYKYet3ZJ+Whih2CrTmhxZtMfJMqY8=\n\
+-----END CERTIFICATE-----\n";
+
+    const SRV_OK_PEM: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+MIIBfDCCASKgAwIBAgIUYKNA+UZyxLHclRB92k09R63ooxAwCgYIKoZIzj0EAwIw\n\
+GTEXMBUGA1UEAwwOYmxpcC10ZXN0LWNhLWEwIBcNMjYxMjI3MTEwNjAxWhgPMjA5\n\
+NTA2MDgxMTA2MDFaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEG\n\
+CCqGSM49AwEHA0IABPxBz9wH0m5DqMuxXqQB+5OBZPijsLprKgG4PP2PiEVTOZOj\n\
+Qmd0RRVrRIAwDXzpuuf9TT7ErZD6WC9p56KxJkujSzBJMAkGA1UdEwQCMAAwCwYD\n\
+VR0PBAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBoGA1UdEQQTMBGCCWxvY2Fs\n\
+aG9zdIcEfwAAATAKBggqhkjOPQQDAgNIADBFAiEA78+9dfn8N3RvfZCu7mUWVQS3\n\
+ysrGYBNSlUBZGn8wmH0CIERTqnv6sHC1mrPyZBSoXjOz37+i4zbJffTzgKqEUjwo\n\
+-----END CERTIFICATE-----\n";
+
+    const SRV_OK_KEY: &str = "\
+-----BEGIN EC PRIVATE KEY-----\n\
+MHcCAQEEIJWoeHohFXYR8HSFs5b5qMIl/dLx5bLwvE7nyr1kVFiMoAoGCCqGSM49\n\
+AwEHoUQDQgAE/EHP3AfSbkOoy7FepAH7k4Fk+KOwumsqAbg8/Y+IRVM5k6NCZ3RF\n\
+FWtEgDANfOm65/1NPsStkPpYL2nnorEmSw==\n\
+-----END EC PRIVATE KEY-----\n";
+
+    const SRV_BADHOST_PEM: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+MIIBhzCCAS6gAwIBAgIUYKNA+UZyxLHclRB92k09R63ooxEwCgYIKoZIzj0EAwIw\n\
+GTEXMBUGA1UEAwwOYmxpcC10ZXN0LWNhLWEwIBcNMjYxMjI3MTEwNjAxWhgPMjA5\n\
+NTA2MDgxMTA2MDFaMB0xGzAZBgNVBAMMEndyb25nLWhvc3QuZXhhbXBsZTBZMBMG\n\
+ByqGSM49AgEGCCqGSM49AwEHA0IABHahYBZweBnuzRVVd1FldBndH91wdnBqRWmV\n\
+uw34fs4wLaiYXBE1/C3HY/4wc8Tcu/mTFlIhJaligDwP5Vd1SLCjTjBMMAkGA1Ud\n\
+EwQCMAAwCwYDVR0PBAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMB0GA1UdEQQW\n\
+MBSCEndyb25nLWhvc3QuZXhhbXBsZTAKBggqhkjOPQQDAgNHADBEAiAAucnJo61e\n\
+YlBqXnFXw7qdnQDTUxgs+l2DgSgSc0YnQQIgRTVOw0t2p/Kph4tC+6gnu5Qg8wLH\n\
+/gSsTrOoY94672Q=\n\
+-----END CERTIFICATE-----\n";
+
+    const SRV_BADHOST_KEY: &str = "\
+-----BEGIN EC PRIVATE KEY-----\n\
+MHcCAQEEIMSLXtX1ickdrIv6Xx6T6puvFsejD5vo68vczREt17Q2oAoGCCqGSM49\n\
+AwEHoUQDQgAEdqFgFnB4Ge7NFVV3UWV0Gd0f3XB2cGpFaZW7Dfh+zjAtqJhcETX8\n\
+Lcdj/jBzxNy7+ZMWUiElqWKAPA/lV3VIsA==\n\
+-----END EC PRIVATE KEY-----\n";
+
+    const SRV_UNTRUSTED_PEM: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+MIIBfDCCASKgAwIBAgIUQr3fNPFHcT2KSeuXFKFFoSoF/MkwCgYIKoZIzj0EAwIw\n\
+GTEXMBUGA1UEAwwOYmxpcC10ZXN0LWNhLWIwIBcNMjYxMjI3MTEwNjAxWhgPMjA5\n\
+NTA2MDgxMTA2MDFaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEG\n\
+CCqGSM49AwEHA0IABA/5su/Qdo5EazqpOqWPzp6NABPz878AG96Heg0sm0DH6ewF\n\
+lJjODZ0/y3wqnD8qm+RQEHOgAsSHmJBIvt8EnxSjSzBJMAkGA1UdEwQCMAAwCwYD\n\
+VR0PBAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBoGA1UdEQQTMBGCCWxvY2Fs\n\
+aG9zdIcEfwAAATAKBggqhkjOPQQDAgNIADBFAiEAjMutZCnCwSkqkIaEu3v5/uGA\n\
+Uf8CCGnhp3HMAnWliHYCICdJivOUSBnz17VOL4BJXxT5lT1y4bZmTRkVUm5Beqt4\n\
+-----END CERTIFICATE-----\n";
+
+    const SRV_UNTRUSTED_KEY: &str = "\
+-----BEGIN EC PRIVATE KEY-----\n\
+MHcCAQEEILUaB2E+wAjycou7V12eb+3K0byUBT7kCO0P3FK7pkbGoAoGCCqGSM49\n\
+AwEHoUQDQgAED/my79B2jkRrOqk6pY/Ono0AE/PzvwAb3od6DSybQMfp7AWUmM4N\n\
+nT/LfCqcPyqb5FAQc6ACxIeYkEi+3wSfFA==\n\
+-----END EC PRIVATE KEY-----\n";
+
+    fn spawn_once_tls(cert_pem: &str, key_pem: &str) -> (u16, std::thread::JoinHandle<()>) {
+        let certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+                .map(|r| r.unwrap())
+                .collect();
+        let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
+        let server_cfg = Arc::new(
+            ServerConfig::builder_with_provider(crate::tls::ring_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut tcp, _)) = listener.accept() {
+                let _ = tcp.set_read_timeout(Some(Duration::from_secs(3)));
+                let _ = tcp.set_write_timeout(Some(Duration::from_secs(3)));
+                if let Ok(mut conn) = rustls::ServerConnection::new(server_cfg) {
+                    let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+                    let mut buf = [0u8; 1024];
+                    if tls.read(&mut buf).is_ok() {
+                        let _ = tls.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        );
+                        let _ = tls.flush();
+                    }
+                }
+            }
+        });
+        (port, handle)
+    }
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ca_a_path = tmp.path().join("ca_a.pem");
+    std::fs::write(&ca_a_path, CA_A_PEM).unwrap();
+
+    let (trusted_cfg, summary) = build_client_config(Some(&ca_a_path), false).unwrap();
+    assert_eq!(summary.custom_certs, 1);
+    assert!(summary.describe().contains("custom: 1"));
+
+    // 1. Valid server cert signed by CA_A with matching IP SAN succeeds
+    let (p_ok, h_ok) = spawn_once_tls(SRV_OK_PEM, SRV_OK_KEY);
+    let agent_ok = agent_builder_with_tls(trusted_cfg.clone())
+        .timeout(Duration::from_secs(3))
+        .build();
+    let resp = agent_ok
+        .get(&format!("https://127.0.0.1:{p_ok}/"))
+        .call()
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.into_string().unwrap(), "ok");
+    let _ = h_ok.join();
+
+    // 2. Hostname/IP mismatch signed by the SAME trusted CA_A is strictly rejected
+    let (p_badhost, h_badhost) = spawn_once_tls(SRV_BADHOST_PEM, SRV_BADHOST_KEY);
+    let err_host = agent_ok
+        .get(&format!("https://127.0.0.1:{p_badhost}/"))
+        .call()
+        .unwrap_err();
+    assert!(
+        matches!(err_host, ureq::Error::Transport(_)),
+        "expected TLS transport error on bad host, got {err_host:?}"
+    );
+    let _ = h_badhost.join();
+
+    // 3. Server cert signed by an untrusted CA_B is strictly rejected
+    let (p_untrusted, h_untrusted) = spawn_once_tls(SRV_UNTRUSTED_PEM, SRV_UNTRUSTED_KEY);
+    let err_ca = agent_ok
+        .get(&format!("https://127.0.0.1:{p_untrusted}/"))
+        .call()
+        .unwrap_err();
+    assert!(
+        matches!(err_ca, ureq::Error::Transport(_)),
+        "expected TLS transport error on untrusted CA, got {err_ca:?}"
+    );
+    let _ = h_untrusted.join();
+
+    // 4. Default client without CA_A strictly rejects private CA_A server cert
+    let (default_cfg, _) = build_client_config(None, false).unwrap();
+    let agent_def = agent_builder_with_tls(default_cfg)
+        .timeout(Duration::from_secs(3))
+        .build();
+    let (p_def, h_def) = spawn_once_tls(SRV_OK_PEM, SRV_OK_KEY);
+    let err_def = agent_def
+        .get(&format!("https://127.0.0.1:{p_def}/"))
+        .call()
+        .unwrap_err();
+    assert!(
+        matches!(err_def, ureq::Error::Transport(_)),
+        "expected default client to reject private CA, got {err_def:?}"
+    );
+    let _ = h_def.join();
+}
