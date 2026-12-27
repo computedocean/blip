@@ -6,7 +6,7 @@
 - **Crate Stack & Minimal Footprint:**
   - CLI: `clap` (derive)
   - TUI: `ratatui` + `crossterm`
-  - Network/TLS: `ureq` + `rustls` (`rustls-native-certs` OS trust store + `webpki-roots` fallback + custom `--ca-cert` PEM, no system OpenSSL dependency)
+  - Network/TLS: `ureq` + `rustls` (`rustls-native-certs` OS trust store + `webpki-roots` fallback + custom `--ca-cert` PEM + `ring` Ed25519 registry signature verification, zero OpenSSL)
   - Storage: `rusqlite` with `bundled` SQLite (no system `libsqlite3` dependency)
   - Serialization & Time: `serde`, `serde_json`, `chrono`, `dirs`, `ctrlc`
   - Keep binaries self-contained with zero runtime system library dependencies beyond libc/OS primitives.
@@ -19,13 +19,14 @@
   - `src/export.rs` — CSV/JSON/Markdown export formatters, privacy masking, and atomic writes
   - `src/config.rs` — `~/.blip/config.json` (`BLIP_CONFIG`) loader, atomic `save_custom_servers` / `upsert_custom_server` / `remove_custom_server`, and `CLI > env > config > default` precedence
   - `src/history.rs` — Thread-safe SQLite `HistoryStore` with idempotent migrations (stores `pinned_servers` and UI prefs)
-  - `src/servers.rs` — Built-in Cloudflare/Hetzner nodes, cached LibreSpeed catalog (`~/.blip/servers.json`), custom `config.json` servers, `TrustTier` (`verified`/`custom`/`community`), smart `auto` URL probing, parallel RTT batch/stream probes, and trust-scoped `--fastest`
+  - `src/servers.rs` — Offline Cloudflare fallback, Ed25519-signed verified registry (`~/.blip/verified_servers.json` + `.sig` via `ring`), cached community LibreSpeed catalog (`~/.blip/servers.json`), custom `config.json` servers, DNS Anti-SSRF guard, curated `Link` capacity tiers, smart `auto` URL probing, parallel RTT probes, and geo-aware `--fastest`
   - `src/engine.rs` — `SpeedTestRunner`, Cloudflare/LibreSpeed/StaticHttp/Blip speed test pipeline, clean `download-only` mode, auto-stretch data-usage tracking, RFC 5389 UDP STUN + loaded packet loss, native Windows `IcmpSendEcho`, saturation guard, macOS/Linux/Windows interface & VPN detection
   - `src/update.rs` — GitHub Releases update checker, release notes/embedded `CHANGELOG.md` extraction, `~/.blip/update.json` cache, cross-platform install channel detection, clipboard/browser helpers
   - `src/doctor.rs` — `--doctor` runtime, terminal, TLS, DNS, endpoint, SQLite, config, and update cache diagnostics
   - `src/cli.rs` — Headless `--cli` (`--simple`, `--csv`, `--json`, `--format`, `--bufferbloat`, `--download-only`), `--history`, `--export`, `--list-servers` (`--trusted-only`, `--all`, `--ping`), `--server-add`/`--server-remove`/`--server-pin`/`--server-unpin`, `--changelog`, `--explain`, and `--check-update` (`--copy`, `--open`) output
   - `src/tui.rs` — `BlipTuiApp` (`ratatui` + `crossterm` dashboard, live-RTT `[G]` Server Picker + inline custom server editor, modals, and event loop)
   - `src/tests.rs` — Unit & offline mock-HTTP tests (`#[cfg(test)]`)
+  - `registry/` — Curated verified server seed list (`sources.json`) and registry/signing documentation (`README.md`), published daily to GitHub Pages by `scripts/check_server_registry.py` + `.github/workflows/server-registry.yml`
   - `blip-bench/` — Self-contained 3-Stage Benchmark Suite (`stage1_synthetic.py`, `stage2_netem.py`, `stage3_field.py`, `publish_ci_ledger.py`, `README.md`)
   - `scripts/verify_release.py` — Offline + optional `--live` end-to-end verifier for version/doc parity, all 10 update channels, changelog, and server switching (runs in CI on macOS, Linux, and Windows)
   - `scripts/bump_version.py` — Single-command release version bumper across `Cargo.toml`, `pyproject.toml`, `npm/blip/package.json`, and `README.md`

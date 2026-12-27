@@ -39,6 +39,7 @@ pub struct CustomServerEntry {
     pub down_url: Option<String>,
     pub up_url: Option<String>,
     pub token: Option<String>,
+    pub capacity: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -470,6 +471,7 @@ fn parse_custom_server_entry(value: &Value, idx: usize) -> Result<CustomServerEn
     let down_url = opt_non_empty_str(obj, "down_url");
     let up_url = opt_non_empty_str(obj, "up_url");
     let token = opt_non_empty_str(obj, "token");
+    let capacity = opt_non_empty_str(obj, "capacity");
 
     for (field, val) in [
         ("url", &url),
@@ -503,6 +505,7 @@ fn parse_custom_server_entry(value: &Value, idx: usize) -> Result<CustomServerEn
         down_url,
         up_url,
         token,
+        capacity,
     })
 }
 
@@ -554,6 +557,14 @@ fn custom_server_to_json(entry: &CustomServerEntry) -> Value {
     if let Some(ref tok) = entry.token {
         if !tok.trim().is_empty() {
             obj.insert("token".to_string(), Value::String(tok.trim().to_string()));
+        }
+    }
+    if let Some(ref cap) = entry.capacity {
+        if !cap.trim().is_empty() {
+            obj.insert(
+                "capacity".to_string(),
+                Value::String(cap.trim().to_string()),
+            );
         }
     }
     Value::Object(obj)

@@ -417,6 +417,19 @@ fn test_server_catalog_and_resolution() {
     let dir = TempDir::new().unwrap();
     let cache = dir.path().join("servers.json");
     std::fs::write(&cache, sample).unwrap();
+    // Seed signed verified registry cache so offline resolution finds verified nodes
+    let verified_cache = dir.path().join("verified_servers.json");
+    let verified_sig = dir.path().join("verified_servers.json.sig");
+    std::fs::write(
+        &verified_cache,
+        include_str!("../docs/registry/servers.json"),
+    )
+    .unwrap();
+    std::fs::write(
+        &verified_sig,
+        include_str!("../docs/registry/servers.json.sig"),
+    )
+    .unwrap();
     let catalog = load_server_catalog(&cache, false);
     assert!(catalog.len() > builtin_servers().len());
 
@@ -481,6 +494,16 @@ fn test_generic_country_urls_and_custom_config_servers() {
     assert_eq!(issues.len(), 1);
 
     let cache = dir.path().join("servers.json");
+    std::fs::write(
+        dir.path().join("verified_servers.json"),
+        include_str!("../docs/registry/servers.json"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("verified_servers.json.sig"),
+        include_str!("../docs/registry/servers.json.sig"),
+    )
+    .unwrap();
     let catalog = load_server_catalog_with_custom(&cache, false, &cfg.servers);
     assert_eq!(catalog[0].name, "Office LibreSpeed");
     assert_eq!(catalog[0].country, "DE");
@@ -1015,6 +1038,7 @@ fn test_multistream_mock_server_and_cancel() {
         id: "mock-local".to_string(),
         name: "Mock Local".to_string(),
         country: "US".to_string(),
+        continent: None,
         location: "Localhost".to_string(),
         provider: ProviderKind::LibreSpeed,
         trust: crate::servers::TrustTier::Custom,
@@ -1022,6 +1046,7 @@ fn test_multistream_mock_server_and_cancel() {
         ping_url: format!("http://127.0.0.1:{}/empty", addr.port()),
         down_url: format!("http://127.0.0.1:{}/down", addr.port()),
         up_url: format!("http://127.0.0.1:{}/up", addr.port()),
+        capacity: None,
         token: None,
     };
 
@@ -1481,6 +1506,7 @@ fn test_idle_ping_reuses_warm_keepalive_and_server_timing() {
         id: "mock-keepalive".to_string(),
         name: "Mock KeepAlive".to_string(),
         country: "US".to_string(),
+        continent: None,
         location: "Localhost".to_string(),
         provider: ProviderKind::LibreSpeed,
         trust: crate::servers::TrustTier::Custom,
@@ -1488,6 +1514,7 @@ fn test_idle_ping_reuses_warm_keepalive_and_server_timing() {
         ping_url: format!("http://127.0.0.1:{}/empty", addr.port()),
         down_url: format!("http://127.0.0.1:{}/down", addr.port()),
         up_url: format!("http://127.0.0.1:{}/up", addr.port()),
+        capacity: None,
         token: None,
     };
 
@@ -2098,6 +2125,7 @@ fn test_static_http_ping_handles_servers_that_drop_head() {
         id: "mock-hetzner".to_string(),
         name: "Mock Hetzner".to_string(),
         country: "DE".to_string(),
+        continent: None,
         location: "Nuremberg, DE".to_string(),
         provider: ProviderKind::StaticHttp,
         trust: crate::servers::TrustTier::Custom,
@@ -2105,6 +2133,7 @@ fn test_static_http_ping_handles_servers_that_drop_head() {
         ping_url: format!("http://127.0.0.1:{}/100MB.bin", addr.port()),
         down_url: format!("http://127.0.0.1:{}/100MB.bin", addr.port()),
         up_url: format!("http://127.0.0.1:{}/up", addr.port()),
+        capacity: None,
         token: None,
     };
 
@@ -2129,11 +2158,24 @@ fn test_static_http_ping_handles_servers_that_drop_head() {
 
 #[test]
 fn test_expanded_server_country_inference_and_no_ovh() {
-    use crate::servers::{builtin_servers, parse_librespeed_json};
+    use crate::servers::{
+        builtin_servers, parse_librespeed_json, parse_signed_verified_registry, REGISTRY_PUBLIC_KEY,
+    };
 
+    // Only Cloudflare Anycast remains built into the binary as offline fallback
     let builtins = builtin_servers();
-    assert!(!builtins.iter().any(|s| s.id == "ovh-rbx"));
-    assert!(builtins.iter().any(|s| s.id == "hetzner-sin"));
+    assert_eq!(builtins.len(), 1);
+    assert_eq!(builtins[0].id, "cloudflare");
+
+    // Signed verified registry carries Hetzner Singapore (and zero ovh-rbx)
+    let verified = parse_signed_verified_registry(
+        include_str!("../docs/registry/servers.json"),
+        include_str!("../docs/registry/servers.json.sig"),
+        &REGISTRY_PUBLIC_KEY,
+    )
+    .expect("checked-in signed registry must verify cleanly");
+    assert!(!verified.iter().any(|s| s.id == "ovh-rbx"));
+    assert!(verified.iter().any(|s| s.id == "hetzner-sin"));
 
     let sample = r#"[
         {"id": 104, "name": "Argalasti, Magnesia, Greece", "server": "https://argalasti.example/"},
@@ -2357,10 +2399,17 @@ fn test_effective_release_notes_and_pip_venv_support() {
 #[test]
 fn test_hetzner_builtin_endpoints_and_custom_id_fallback() {
     use crate::config::CustomServerEntry;
-    use crate::servers::{builtin_servers, custom_entries_to_specs};
+    use crate::servers::{
+        custom_entries_to_specs, parse_signed_verified_registry, REGISTRY_PUBLIC_KEY,
+    };
 
-    let builtins = builtin_servers();
-    let hetzners: Vec<_> = builtins
+    let verified = parse_signed_verified_registry(
+        include_str!("../docs/registry/servers.json"),
+        include_str!("../docs/registry/servers.json.sig"),
+        &REGISTRY_PUBLIC_KEY,
+    )
+    .expect("checked-in signed registry must verify cleanly");
+    let hetzners: Vec<_> = verified
         .iter()
         .filter(|s| s.id.starts_with("hetzner-"))
         .collect();
@@ -2372,6 +2421,7 @@ fn test_hetzner_builtin_endpoints_and_custom_id_fallback() {
             "Hetzner download should use /1GB.bin"
         );
         assert_eq!(h.up_url, "https://speed.cloudflare.com/__up");
+        assert_eq!(h.capacity.as_deref(), Some("10G"));
         assert_eq!(
             h.cross_host_upload_host().as_deref(),
             Some("speed.cloudflare.com")
@@ -2390,10 +2440,12 @@ fn test_hetzner_builtin_endpoints_and_custom_id_fallback() {
         up_url: None,
         ping_url: None,
         token: None,
+        capacity: Some("10G".to_string()),
     }]);
     assert_eq!(custom.len(), 1);
     assert!(!custom[0].id.is_empty());
     assert_eq!(custom[0].id, "mirror-example-org");
+    assert_eq!(custom[0].capacity.as_deref(), Some("10G"));
 }
 
 #[test]
@@ -2501,6 +2553,7 @@ fn test_static_http_six_stream_download_avoids_range_416() {
         id: "mock-static-6".to_string(),
         name: "Mock Static 6-stream".to_string(),
         country: "DE".to_string(),
+        continent: None,
         location: "Nuremberg, DE".to_string(),
         provider: ProviderKind::StaticHttp,
         trust: crate::servers::TrustTier::Custom,
@@ -2508,6 +2561,7 @@ fn test_static_http_six_stream_download_avoids_range_416() {
         ping_url: format!("http://127.0.0.1:{}/", addr.port()),
         down_url: format!("http://127.0.0.1:{}/1GB.bin", addr.port()),
         up_url: format!("http://127.0.0.1:{}/up", addr.port()),
+        capacity: None,
         token: None,
     };
 
@@ -3481,6 +3535,7 @@ fn test_pick_fastest_server_mock_offline() {
             id: "mock-slow".to_string(),
             name: "Mock Slow".to_string(),
             country: "DE".to_string(),
+            continent: Some("EU".to_string()),
             location: "Slow, DE".to_string(),
             provider: ProviderKind::LibreSpeed,
             trust: crate::servers::TrustTier::Verified,
@@ -3488,12 +3543,14 @@ fn test_pick_fastest_server_mock_offline() {
             ping_url: format!("http://127.0.0.1:{}/empty", slow_addr.port()),
             down_url: format!("http://127.0.0.1:{}/garbage", slow_addr.port()),
             up_url: format!("http://127.0.0.1:{}/empty", slow_addr.port()),
+            capacity: None,
             token: None,
         },
         ServerSpec {
             id: "mock-fast".to_string(),
             name: "Mock Fast".to_string(),
             country: "DE".to_string(),
+            continent: Some("EU".to_string()),
             location: "Fast, DE".to_string(),
             provider: ProviderKind::LibreSpeed,
             trust: crate::servers::TrustTier::Verified,
@@ -3501,6 +3558,7 @@ fn test_pick_fastest_server_mock_offline() {
             ping_url: format!("http://127.0.0.1:{}/empty", fast_addr.port()),
             down_url: format!("http://127.0.0.1:{}/garbage", fast_addr.port()),
             up_url: format!("http://127.0.0.1:{}/empty", fast_addr.port()),
+            capacity: None,
             token: None,
         },
     ];
@@ -4010,6 +4068,7 @@ fn test_download_only_engine_run_skips_upload_offline() {
         id: "mock-dl-only".to_string(),
         name: "Mock Wheel".to_string(),
         country: "CUSTOM".to_string(),
+        continent: None,
         location: "127.0.0.1".to_string(),
         provider: ProviderKind::StaticHttp,
         trust: TrustTier::Custom,
@@ -4017,6 +4076,7 @@ fn test_download_only_engine_run_skips_upload_offline() {
         ping_url: format!("http://127.0.0.1:{port}/pkg.whl"),
         down_url: format!("http://127.0.0.1:{port}/pkg.whl"),
         up_url: String::new(),
+        capacity: None,
         token: Some("test-secret".to_string()),
     };
     assert!(server.is_download_only());
@@ -4110,6 +4170,7 @@ fn test_atomic_custom_servers_config_preservation_and_token_redaction() {
         down_url: None,
         up_url: None,
         token: Some("super-secret-token".to_string()),
+        capacity: Some("10G".to_string()),
     };
     let (_, list1) = upsert_custom_server(Some(&cfg_path), entry1).unwrap();
     assert_eq!(list1.len(), 1);
@@ -4126,6 +4187,7 @@ fn test_atomic_custom_servers_config_preservation_and_token_redaction() {
         down_url: None,
         up_url: None,
         token: Some("rotated-token".to_string()),
+        capacity: Some("10G".to_string()),
     };
     let (_, list2) = upsert_custom_server(Some(&cfg_path), entry1_updated).unwrap();
     assert_eq!(list2.len(), 1);
@@ -4162,7 +4224,7 @@ fn test_atomic_custom_servers_config_preservation_and_token_redaction() {
 #[test]
 fn test_pinned_servers_trusted_filter_and_fastest_trust_scope() {
     use crate::servers::{
-        filter_and_sort_servers, parse_pinned_servers, pick_fastest_server_with_options,
+        filter_and_sort_servers, parse_pinned_servers, pick_fastest_server_unchecked_for_test,
         serialize_pinned_servers, FastestOptions, ProviderKind, ServerSpec, TrustTier,
     };
     use std::io::{Read, Write};
@@ -4179,6 +4241,7 @@ fn test_pinned_servers_trusted_filter_and_fastest_trust_scope() {
         id: id.to_string(),
         name: id.to_string(),
         country: "DE".to_string(),
+        continent: Some("EU".to_string()),
         location: "DE".to_string(),
         provider: ProviderKind::LibreSpeed,
         trust,
@@ -4186,6 +4249,7 @@ fn test_pinned_servers_trusted_filter_and_fastest_trust_scope() {
         ping_url: format!("http://127.0.0.1:{port}/empty"),
         down_url: format!("http://127.0.0.1:{port}/garbage"),
         up_url: format!("http://127.0.0.1:{port}/empty"),
+        capacity: None,
         token: None,
     };
 
@@ -4249,16 +4313,17 @@ fn test_pinned_servers_trusted_filter_and_fastest_trust_scope() {
     ];
 
     let (default_win, _) =
-        pick_fastest_server_with_options(&live_cat, Some("DE"), &FastestOptions::default());
+        pick_fastest_server_unchecked_for_test(&live_cat, Some("DE"), &FastestOptions::default());
     assert_eq!(default_win.id, "ver-de");
 
-    let (opt_in_win, _) = pick_fastest_server_with_options(
+    let (opt_in_win, _) = pick_fastest_server_unchecked_for_test(
         &live_cat,
         Some("DE"),
         &FastestOptions {
             include_community: true,
             include_custom: false,
             pinned_ids: Vec::new(),
+            user_country: None,
         },
     );
     assert_eq!(opt_in_win.id, "comm-de");
@@ -4344,4 +4409,236 @@ fn test_cli_v0120_server_management_flags_parse() {
 
     let pin_args = CliArgs::try_parse_from(["blip", "--server-pin", "hetzner-nbg1"]).unwrap();
     assert_eq!(pin_args.server_pin.as_deref(), Some("hetzner-nbg1"));
+}
+
+#[test]
+fn test_verified_registry_ed25519_valid_and_tampered_rejection() {
+    use crate::servers::{
+        load_server_catalog, parse_signed_verified_registry, verify_registry_signature,
+        REGISTRY_PUBLIC_KEY,
+    };
+
+    let payload = include_str!("../docs/registry/servers.json");
+    let sig = include_str!("../docs/registry/servers.json.sig");
+
+    // 1. Valid Ed25519 signature over checked-in baseline succeeds
+    assert!(verify_registry_signature(
+        payload.as_bytes(),
+        sig,
+        &REGISTRY_PUBLIC_KEY
+    ));
+    let verified = parse_signed_verified_registry(payload, sig, &REGISTRY_PUBLIC_KEY)
+        .expect("checked-in signed registry must parse and verify");
+    assert!(verified.len() >= 30);
+    assert!(verified
+        .iter()
+        .any(|s| s.id == "cloudflare" && s.link_label() == "Anycast"));
+    assert!(verified
+        .iter()
+        .any(|s| s.id == "init7-zrh" && s.link_label() == "25G"));
+    assert!(verified
+        .iter()
+        .any(|s| s.id == "vultr-bom" && s.country == "IN" && s.link_label() == "10G"));
+
+    // 2. Flipping 1 byte of payload strictly rejects the signature
+    let tampered_payload = payload.replacen("Hetzner Nuremberg", "Hetzner Nuremburg", 1);
+    assert_ne!(payload, tampered_payload);
+    assert!(parse_signed_verified_registry(&tampered_payload, sig, &REGISTRY_PUBLIC_KEY).is_none());
+
+    // 3. Corrupting the signature or using a wrong key strictly rejects
+    let mut bad_sig = sig.trim().to_string();
+    let replacement = if bad_sig.starts_with('A') { 'B' } else { 'A' };
+    bad_sig.replace_range(0..1, &replacement.to_string());
+    assert!(parse_signed_verified_registry(payload, &bad_sig, &REGISTRY_PUBLIC_KEY).is_none());
+
+    let mut wrong_key = REGISTRY_PUBLIC_KEY;
+    wrong_key[0] ^= 0xff;
+    assert!(parse_signed_verified_registry(payload, sig, &wrong_key).is_none());
+
+    // 4. Local cache tampering is detected and falls back safely to Cloudflare-only built-in
+    let dir = TempDir::new().unwrap();
+    let cache = dir.path().join("servers.json");
+    let v_cache = dir.path().join("verified_servers.json");
+    let v_sig = dir.path().join("verified_servers.json.sig");
+    std::fs::write(&v_cache, payload).unwrap();
+    std::fs::write(&v_sig, sig).unwrap();
+    let ok_cat = load_server_catalog(&cache, false);
+    assert!(ok_cat.len() >= 30);
+
+    std::fs::write(&v_cache, &tampered_payload).unwrap();
+    let fallback_cat = load_server_catalog(&cache, false);
+    assert_eq!(fallback_cat.len(), 1);
+    assert_eq!(fallback_cat[0].id, "cloudflare");
+}
+
+#[test]
+fn test_anti_ssrf_ip_and_remote_server_guard() {
+    use crate::engine::{SpeedTestRunner, TestOptions};
+    use crate::servers::{
+        validate_public_ip_addrs, validate_remote_server_ssrf, ProviderKind, ServerSpec, TrustTier,
+    };
+    use std::net::IpAddr;
+    use std::str::FromStr;
+
+    // Non-public IPv4 and IPv6 ranges must all be rejected
+    for blocked in [
+        "127.0.0.1",
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.1.10",
+        "100.64.0.1",
+        "169.254.169.254",
+        "0.0.0.0",
+        "224.0.0.1",
+        "::1",
+        "fe80::1",
+        "fc00::1",
+        "fd12:3456:789a::1",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+    ] {
+        let ip = IpAddr::from_str(blocked).unwrap();
+        assert!(
+            validate_public_ip_addrs(&[ip]).is_err(),
+            "expected SSRF guard to block {blocked}"
+        );
+    }
+    for allowed in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"] {
+        let ip = IpAddr::from_str(allowed).unwrap();
+        assert!(
+            validate_public_ip_addrs(&[ip]).is_ok(),
+            "expected public IP {allowed} to pass"
+        );
+    }
+
+    let mk_srv = |trust: TrustTier, url: &str| ServerSpec {
+        id: "test".to_string(),
+        name: "Test".to_string(),
+        country: "US".to_string(),
+        continent: None,
+        location: "Test".to_string(),
+        provider: ProviderKind::StaticHttp,
+        trust,
+        host: "test".to_string(),
+        ping_url: url.to_string(),
+        down_url: url.to_string(),
+        up_url: String::new(),
+        capacity: None,
+        token: None,
+    };
+
+    // Remote community/verified servers targeting localhost, metadata, HTTP, or weird ports are blocked
+    for bad_url in [
+        "http://127.0.0.1:8080/100MB.bin",
+        "https://127.0.0.1/100MB.bin",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://localhost/100MB.bin",
+        "https://redis.internal/100MB.bin",
+        "https://1.1.1.1:6379/100MB.bin",
+    ] {
+        assert!(
+            validate_remote_server_ssrf(&mk_srv(TrustTier::Community, bad_url)).is_err(),
+            "expected community SSRF block for {bad_url}"
+        );
+        assert!(
+            validate_remote_server_ssrf(&mk_srv(TrustTier::Verified, bad_url)).is_err(),
+            "expected verified SSRF block for {bad_url}"
+        );
+    }
+
+    // Engine enforces Anti-SSRF before opening any connection on remote tiers
+    let runner = SpeedTestRunner::new();
+    let err = runner
+        .run_test_with_options(
+            &mk_srv(TrustTier::Community, "http://127.0.0.1:1/test"),
+            TestOptions::default(),
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("https://") || err.to_string().contains("SSRF"),
+        "expected SSRF error, got: {err}"
+    );
+
+    // Custom LAN/localhost servers remain allowed
+    assert!(validate_remote_server_ssrf(&mk_srv(
+        TrustTier::Custom,
+        "http://192.168.1.50:8080/__down"
+    ))
+    .is_ok());
+    assert!(validate_remote_server_ssrf(&mk_srv(
+        TrustTier::Custom,
+        "http://127.0.0.1:8080/__down"
+    ))
+    .is_ok());
+}
+
+#[test]
+fn test_geo_aware_fastest_candidate_shortlist() {
+    use crate::servers::{
+        parse_signed_verified_registry, select_fastest_candidates, FastestOptions, ProviderKind,
+        ServerSpec, TrustTier, REGISTRY_PUBLIC_KEY,
+    };
+
+    let mut catalog = parse_signed_verified_registry(
+        include_str!("../docs/registry/servers.json"),
+        include_str!("../docs/registry/servers.json.sig"),
+        &REGISTRY_PUBLIC_KEY,
+    )
+    .unwrap();
+    // Append a Community node in IN to verify default excludes Community
+    catalog.push(ServerSpec {
+        id: "ls-community-in".to_string(),
+        name: "Community IN".to_string(),
+        country: "IN".to_string(),
+        continent: Some("AS".to_string()),
+        location: "India".to_string(),
+        provider: ProviderKind::LibreSpeed,
+        trust: TrustTier::Community,
+        host: "community.example.in".to_string(),
+        ping_url: "https://community.example.in/empty.php".to_string(),
+        down_url: "https://community.example.in/garbage.php".to_string(),
+        up_url: "https://community.example.in/empty.php".to_string(),
+        capacity: None,
+        token: None,
+    });
+
+    // User in India: Cloudflare -> 3 IN nodes -> AS continent nodes, zero community nodes
+    let in_shortlist = select_fastest_candidates(
+        &catalog,
+        None,
+        &FastestOptions {
+            include_community: false,
+            include_custom: false,
+            pinned_ids: Vec::new(),
+            user_country: Some("IN".to_string()),
+        },
+    );
+    assert_eq!(in_shortlist.len(), 12);
+    assert_eq!(in_shortlist[0].id, "cloudflare");
+    let top4: Vec<&str> = in_shortlist[1..4].iter().map(|s| s.id.as_str()).collect();
+    assert!(top4.contains(&"vultr-bom"));
+    assert!(top4.contains(&"vultr-blr"));
+    assert!(top4.contains(&"vultr-del"));
+    assert!(in_shortlist.iter().all(|s| s.trust == TrustTier::Verified));
+    assert!(in_shortlist.iter().any(|s| s.id == "hetzner-sin"));
+
+    // User in DE with a pinned AU node: Cloudflare -> pinned AU -> DE nodes -> EU nodes
+    let de_shortlist = select_fastest_candidates(
+        &catalog,
+        None,
+        &FastestOptions {
+            include_community: false,
+            include_custom: false,
+            pinned_ids: vec!["vultr-syd".to_string()],
+            user_country: Some("DE".to_string()),
+        },
+    );
+    assert_eq!(de_shortlist[0].id, "cloudflare");
+    assert_eq!(de_shortlist[1].id, "vultr-syd");
+    assert_eq!(de_shortlist[2].country, "DE");
+
+    // Explicit --country AU scopes strictly to AU verified servers
+    let au_shortlist = select_fastest_candidates(&catalog, Some("AU"), &FastestOptions::default());
+    assert_eq!(au_shortlist.len(), 2);
+    assert!(au_shortlist.iter().all(|s| s.country == "AU"));
 }

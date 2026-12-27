@@ -399,6 +399,13 @@ pub struct CliArgs {
     pub server_id: Option<String>,
 
     #[arg(
+        long = "capacity",
+        value_name = "TIER",
+        help = "Optional published link capacity label for --server-add (e.g., 1G, 10G, 25G)"
+    )]
+    pub server_capacity: Option<String>,
+
+    #[arg(
         long = "server-remove",
         value_name = "ID_OR_NAME",
         help = "Remove a custom server from ~/.blip/config.json by ID or name"
@@ -2438,9 +2445,11 @@ pub fn run_cli_list_servers(
                     "id": s.id,
                     "name": s.name,
                     "country": s.country,
+                    "continent": s.continent,
                     "location": s.location,
                     "provider": s.provider.label(),
                     "trust": s.trust.label(),
+                    "capacity": s.capacity,
                     "host": s.host,
                     "ping_url": s.ping_url,
                     "down_url": s.down_url,
@@ -2478,18 +2487,18 @@ pub fn run_cli_list_servers(
 
     if probe_rtt {
         let header = format!(
-            "{:<3}  {:<18}  {:<6}  {:<9}  {:<10}  {:>9}  {:<24}  {}",
-            "Pin", "ID", "CC", "Trust", "Provider", "RTT", "Name", "Host"
+            "{:<3}  {:<18}  {:<6}  {:<9}  {:<10}  {:<7}  {:>9}  {:<22}  {}",
+            "Pin", "ID", "CC", "Trust", "Provider", "Link", "RTT", "Name", "Host"
         );
         println!("{}", out.style(&header, &["muted", "bold"]));
-        println!("{}", out.style(&"─".repeat(110), &["muted"]));
+        println!("{}", out.style(&"─".repeat(118), &["muted"]));
     } else {
         let header = format!(
-            "{:<3}  {:<18}  {:<6}  {:<9}  {:<10}  {:<26}  {}",
-            "Pin", "ID", "CC", "Trust", "Provider", "Name", "Host"
+            "{:<3}  {:<18}  {:<6}  {:<9}  {:<10}  {:<7}  {:<24}  {}",
+            "Pin", "ID", "CC", "Trust", "Provider", "Link", "Name", "Host"
         );
         println!("{}", out.style(&header, &["muted", "bold"]));
-        println!("{}", out.style(&"─".repeat(100), &["muted"]));
+        println!("{}", out.style(&"─".repeat(108), &["muted"]));
     }
 
     for s in &filtered {
@@ -2503,12 +2512,20 @@ pub fn run_cli_list_servers(
             TrustTier::Custom => "accent",
             TrustTier::Community => "muted",
         };
+        let link_str: String = s.link_label().chars().take(7).collect();
+        let link_col = if link_str == "--" {
+            "muted"
+        } else if link_str.eq_ignore_ascii_case("anycast") {
+            "accent"
+        } else {
+            "down"
+        };
         let mut name_disp: String = s
             .name
             .chars()
-            .take(if probe_rtt { 24 } else { 26 })
+            .take(if probe_rtt { 22 } else { 24 })
             .collect();
-        if s.is_download_only() && name_disp.chars().count() <= 19 {
+        if s.is_download_only() && name_disp.chars().count() <= 17 {
             name_disp.push_str(" [DL]");
         }
         if probe_rtt {
@@ -2517,6 +2534,22 @@ pub fn run_cli_list_servers(
                 Some(None) => (format!("{:>9}", "offline"), "warn"),
                 None => (format!("{:>9}", "--"), "muted"),
             };
+            println!(
+                "{}  {}  {}  {}  {}  {}  {}  {}  {}",
+                out.style(&format!("{pin_mark:<3}"), &["warn", "bold"]),
+                out.style(
+                    &format!("{:<18}", s.id.chars().take(18).collect::<String>()),
+                    &["accent", "bold"]
+                ),
+                out.style(&format!("{:<6}", s.country), &["warn"]),
+                out.style(&format!("{:<9}", s.trust.label()), &[trust_col]),
+                out.style(&format!("{:<10}", s.provider.label()), &["muted"]),
+                out.style(&format!("{link_str:<7}"), &[link_col]),
+                out.style(&rtt_cell, &[rtt_col]),
+                out.style(&format!("{name_disp:<22}"), &["white"]),
+                out.style(&s.host, &["muted"]),
+            );
+        } else {
             println!(
                 "{}  {}  {}  {}  {}  {}  {}  {}",
                 out.style(&format!("{pin_mark:<3}"), &["warn", "bold"]),
@@ -2527,22 +2560,8 @@ pub fn run_cli_list_servers(
                 out.style(&format!("{:<6}", s.country), &["warn"]),
                 out.style(&format!("{:<9}", s.trust.label()), &[trust_col]),
                 out.style(&format!("{:<10}", s.provider.label()), &["muted"]),
-                out.style(&rtt_cell, &[rtt_col]),
+                out.style(&format!("{link_str:<7}"), &[link_col]),
                 out.style(&format!("{name_disp:<24}"), &["white"]),
-                out.style(&s.host, &["muted"]),
-            );
-        } else {
-            println!(
-                "{}  {}  {}  {}  {}  {}  {}",
-                out.style(&format!("{pin_mark:<3}"), &["warn", "bold"]),
-                out.style(
-                    &format!("{:<18}", s.id.chars().take(18).collect::<String>()),
-                    &["accent", "bold"]
-                ),
-                out.style(&format!("{:<6}", s.country), &["warn"]),
-                out.style(&format!("{:<9}", s.trust.label()), &[trust_col]),
-                out.style(&format!("{:<10}", s.provider.label()), &["muted"]),
-                out.style(&format!("{name_disp:<26}"), &["white"]),
                 out.style(&s.host, &["muted"]),
             );
         }
@@ -2560,6 +2579,7 @@ pub fn run_cli_server_add(
     up_url: Option<&str>,
     ping_url: Option<&str>,
     token: Option<&str>,
+    capacity: Option<&str>,
     allow_network_probe: bool,
     as_json: bool,
     no_color: bool,
@@ -2639,6 +2659,10 @@ pub fn run_cli_server_add(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string),
         token: token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        capacity: capacity
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string),

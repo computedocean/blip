@@ -1,0 +1,68 @@
+name: Publish Signed Trusted Server Registry
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  push:
+    branches: [main]
+    paths:
+      - 'registry/sources.json'
+      - 'scripts/check_server_registry.py'
+      - '.github/workflows/server-registry.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  publish-registry:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Health-check and sign verified server registry
+        env:
+          BLIP_REGISTRY_SIGNING_KEY: ${{ secrets.BLIP_REGISTRY_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${BLIP_REGISTRY_SIGNING_KEY}" ]; then
+            echo "error: BLIP_REGISTRY_SIGNING_KEY secret is not configured" >&2
+            exit 1
+          fi
+          KEY_FILE="${RUNNER_TEMP}/blip-registry-signing.pem"
+          umask 077
+          printf '%s\n' "${BLIP_REGISTRY_SIGNING_KEY}" > "${KEY_FILE}"
+          mkdir -p _site/registry
+          python3 scripts/check_server_registry.py \
+            --sources registry/sources.json \
+            --output _site/registry/servers.json \
+            --sig-output _site/registry/servers.json.sig \
+            --prior-url "https://picogeeks.github.io/blip/registry/servers.json" \
+            --sign-key "${KEY_FILE}"
+
+      - name: Wipe temporary signing key
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/blip-registry-signing.pem"
+
+      - name: Stage benchmarks dashboard alongside signed registry
+        run: |
+          mkdir -p _site/benchmarks
+          cp docs/benchmarks/index.html _site/benchmarks/index.html
+          cp docs/benchmarks/index.html _site/index.html
+          cp benchmarks/public/releases.json _site/benchmarks/releases.json
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v4

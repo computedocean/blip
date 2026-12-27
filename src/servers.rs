@@ -1,19 +1,35 @@
 use std::fs;
 use std::io::Read;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, Instant, SystemTime};
 
+use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{blip_dir, CustomServerEntry};
 use crate::constants::{read_bounded_string, strip_terminal_escapes, USER_AGENT_BROWSER, VERSION};
 use crate::engine::parse_server_timing_ms;
 
+const VERIFIED_REGISTRY_PRIMARY_URL: &str =
+    "https://picogeeks.github.io/blip/registry/servers.json";
+const VERIFIED_REGISTRY_PRIMARY_SIG_URL: &str =
+    "https://picogeeks.github.io/blip/registry/servers.json.sig";
+const VERIFIED_REGISTRY_FALLBACK_URL: &str =
+    "https://raw.githubusercontent.com/picogeeks/blip/main/docs/registry/servers.json";
+const VERIFIED_REGISTRY_FALLBACK_SIG_URL: &str =
+    "https://raw.githubusercontent.com/picogeeks/blip/main/docs/registry/servers.json.sig";
 const LIBRESPEED_SERVERS_URL: &str = "https://librespeed.org/backend-servers/servers.php";
 const SERVERS_CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
 const MAX_LIBRESPEED_CATALOG_BYTES: usize = 2 * 1024 * 1024;
+const MAX_REGISTRY_SIG_BYTES: usize = 1024;
+
+/// 32-byte Ed25519 public key used to verify the signed trusted server registry (`servers.json.sig`).
+pub const REGISTRY_PUBLIC_KEY: [u8; 32] = [
+    0x1b, 0x5c, 0xab, 0x65, 0x39, 0x3b, 0x6b, 0x52, 0x17, 0xd1, 0x6c, 0xae, 0x95, 0x94, 0x3d, 0x2d,
+    0xf3, 0x63, 0xe0, 0x3e, 0x5f, 0x5d, 0xfb, 0xd3, 0x4b, 0xa3, 0x33, 0x45, 0xc3, 0x30, 0x65, 0x67,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -77,6 +93,7 @@ pub struct FastestOptions {
     pub include_community: bool,
     pub include_custom: bool,
     pub pinned_ids: Vec<String>,
+    pub user_country: Option<String>,
 }
 
 pub fn apply_server_token(req: ureq::Request, token: Option<&str>) -> ureq::Request {
@@ -122,6 +139,8 @@ pub struct ServerSpec {
     pub id: String,
     pub name: String,
     pub country: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub continent: Option<String>,
     pub location: String,
     pub provider: ProviderKind,
     #[serde(default)]
@@ -130,6 +149,8 @@ pub struct ServerSpec {
     pub ping_url: String,
     pub down_url: String,
     pub up_url: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub capacity: Option<String>,
     #[serde(skip_serializing, default)]
     pub token: Option<String>,
 }
@@ -140,6 +161,7 @@ impl ServerSpec {
             id: "cloudflare".to_string(),
             name: "Cloudflare Anycast".to_string(),
             country: "AUTO".to_string(),
+            continent: Some("GLOBAL".to_string()),
             location: "Nearest Edge (Anycast)".to_string(),
             provider: ProviderKind::Cloudflare,
             trust: TrustTier::Verified,
@@ -147,8 +169,17 @@ impl ServerSpec {
             ping_url: "https://speed.cloudflare.com/__down?bytes=0".to_string(),
             down_url: "https://speed.cloudflare.com/__down".to_string(),
             up_url: "https://speed.cloudflare.com/__up".to_string(),
+            capacity: Some("Anycast".to_string()),
             token: None,
         }
+    }
+
+    pub fn link_label(&self) -> &str {
+        self.capacity
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("--")
     }
 
     pub fn is_cloudflare(&self) -> bool {
@@ -209,70 +240,343 @@ pub fn default_servers_cache_path() -> PathBuf {
     blip_dir().join("servers.json")
 }
 
-pub fn builtin_servers() -> Vec<ServerSpec> {
-    let static_nodes = [
-        (
-            "hetzner-nbg1",
-            "Hetzner Nuremberg",
-            "DE",
-            "Nuremberg, DE",
-            "nbg1-speed.hetzner.com",
-        ),
-        (
-            "hetzner-fsn1",
-            "Hetzner Falkenstein",
-            "DE",
-            "Falkenstein, DE",
-            "fsn1-speed.hetzner.com",
-        ),
-        (
-            "hetzner-hel1",
-            "Hetzner Helsinki",
-            "FI",
-            "Helsinki, FI",
-            "hel1-speed.hetzner.com",
-        ),
-        (
-            "hetzner-ash",
-            "Hetzner Ashburn",
-            "US",
-            "Ashburn, VA, US",
-            "ash-speed.hetzner.com",
-        ),
-        (
-            "hetzner-hil",
-            "Hetzner Hillsboro",
-            "US",
-            "Hillsboro, OR, US",
-            "hil-speed.hetzner.com",
-        ),
-        (
-            "hetzner-sin",
-            "Hetzner Singapore",
-            "SG",
-            "Singapore, SG",
-            "sin-speed.hetzner.com",
-        ),
-    ];
+pub fn verified_cache_path_for(cache_path: &Path) -> PathBuf {
+    cache_path.with_file_name("verified_servers.json")
+}
 
-    let mut out = vec![ServerSpec::cloudflare()];
-    for (id, name, country, location, host) in static_nodes {
+fn sig_path_for(json_path: &Path) -> PathBuf {
+    let name = json_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("verified_servers.json");
+    json_path.with_file_name(format!("{name}.sig"))
+}
+
+/// Only Cloudflare Anycast remains built into the binary as offline fallback;
+/// all other verified global nodes are loaded from the Ed25519-signed registry.
+pub fn builtin_servers() -> Vec<ServerSpec> {
+    vec![ServerSpec::cloudflare()]
+}
+
+/// Decode standard base64 (ignoring ASCII whitespace) into raw bytes.
+pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if cleaned.is_empty() || !cleaned.len().is_multiple_of(4) {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    let mut pos = 0usize;
+    while pos + 4 <= cleaned.len() {
+        let is_last = pos + 4 == cleaned.len();
+        let a = val(cleaned[pos])?;
+        let b = val(cleaned[pos + 1])?;
+        if cleaned[pos + 2] == b'=' {
+            if !is_last || cleaned[pos + 3] != b'=' {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+        } else {
+            let c = val(cleaned[pos + 2])?;
+            out.push((a << 2) | (b >> 4));
+            if cleaned[pos + 3] == b'=' {
+                if !is_last {
+                    return None;
+                }
+                out.push((b << 4) | (c >> 2));
+            } else {
+                let d = val(cleaned[pos + 3])?;
+                out.push((b << 4) | (c >> 2));
+                out.push((c << 6) | d);
+            }
+        }
+        pos += 4;
+    }
+    Some(out)
+}
+
+/// Verify an Ed25519 base64 signature over exact registry payload bytes using bundled `ring`.
+pub fn verify_registry_signature(payload: &[u8], sig_b64: &str, pubkey: &[u8; 32]) -> bool {
+    let Some(sig_bytes) = decode_base64(sig_b64) else {
+        return false;
+    };
+    if sig_bytes.len() != 64 {
+        return false;
+    }
+    let verifier = UnparsedPublicKey::new(&ED25519, pubkey);
+    verifier.verify(payload, &sig_bytes).is_ok()
+}
+
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+
+pub fn validate_public_ip_addrs(addrs: &[IpAddr]) -> Result<(), String> {
+    if addrs.is_empty() {
+        return Err("DNS returned no IP addresses".to_string());
+    }
+    for &ip in addrs {
+        if !is_public_ip(ip) {
+            return Err(format!("Anti-SSRF guard blocked non-public IP {ip}"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_https_remote_url(url: &str, allowed_ports: &[u16]) -> Result<(String, u16), String> {
+    let trimmed = url.trim();
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err(format!("remote catalog URL must use https:// ({trimmed})"));
+    };
+    if rest.is_empty()
+        || rest.len() > 512
+        || rest
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\\' | '#' | '@'))
+    {
+        return Err(format!("invalid remote catalog URL ({trimmed})"));
+    }
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(format!("missing host in remote URL ({trimmed})"));
+    }
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let (addr_str, tail) = after_open
+            .split_once(']')
+            .ok_or_else(|| format!("malformed IPv6 host in {trimmed}"))?;
+        let ip = Ipv6Addr::from_str(addr_str)
+            .map_err(|_| format!("invalid IPv6 literal in {trimmed}"))?;
+        if !is_public_ipv6(ip) {
+            return Err(format!("Anti-SSRF guard blocked non-public IPv6 {ip}"));
+        }
+        let port = if tail.is_empty() {
+            443
+        } else {
+            let p_str = tail
+                .strip_prefix(':')
+                .ok_or_else(|| format!("malformed port in {trimmed}"))?;
+            p_str
+                .parse::<u16>()
+                .map_err(|_| format!("invalid port in {trimmed}"))?
+        };
+        (addr_str.to_string(), port)
+    } else {
+        let (h, port) = match authority.split_once(':') {
+            Some((h, p)) => (
+                h,
+                p.parse::<u16>()
+                    .map_err(|_| format!("invalid port in {trimmed}"))?,
+            ),
+            None => (authority, 443),
+        };
+        let host_lower = h.trim_end_matches('.').to_ascii_lowercase();
+        if host_lower.is_empty() {
+            return Err(format!("empty host in {trimmed}"));
+        }
+        if let Ok(ip) = Ipv4Addr::from_str(&host_lower) {
+            if !is_public_ipv4(ip) {
+                return Err(format!("Anti-SSRF guard blocked non-public IPv4 {ip}"));
+            }
+        } else if host_lower == "localhost"
+            || host_lower.ends_with(".localhost")
+            || host_lower.ends_with(".local")
+            || host_lower.ends_with(".internal")
+            || !host_lower.contains('.')
+        {
+            return Err(format!(
+                "Anti-SSRF guard blocked non-public host {host_lower}"
+            ));
+        }
+        (host_lower, port)
+    };
+    if !allowed_ports.contains(&port) {
+        return Err(format!(
+            "Anti-SSRF guard blocked non-standard port {port} on remote server {host}"
+        ));
+    }
+    Ok((host, port))
+}
+
+/// Enforce HTTPS-only standard ports + public DNS resolution for remote (`verified`/`community`) servers.
+/// User-defined `custom` servers remain unrestricted so LAN/homelab/localhost endpoints work freely.
+pub fn validate_remote_server_ssrf(server: &ServerSpec) -> Result<(), String> {
+    if server.trust == TrustTier::Custom {
+        return Ok(());
+    }
+    let allowed_ports: &[u16] = match server.trust {
+        TrustTier::Verified => &[443],
+        TrustTier::Community => &[443, 8443],
+        TrustTier::Custom => return Ok(()),
+    };
+    let mut hosts_to_check: Vec<(String, u16)> = Vec::new();
+    for url in [&server.ping_url, &server.down_url, &server.up_url] {
+        if url.trim().is_empty() {
+            continue;
+        }
+        let hp = validate_https_remote_url(url, allowed_ports)?;
+        if !hosts_to_check.contains(&hp) {
+            hosts_to_check.push(hp);
+        }
+    }
+    for (host, port) in hosts_to_check {
+        let resolved: Vec<IpAddr> = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?
+            .map(|sa| sa.ip())
+            .collect();
+        validate_public_ip_addrs(&resolved).map_err(|e| format!("{e} (host {host})"))?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct VerifiedRegistryDoc {
+    schema_version: Option<u32>,
+    servers: Vec<VerifiedRegistryItem>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct VerifiedRegistryItem {
+    id: String,
+    name: String,
+    country: String,
+    continent: Option<String>,
+    location: String,
+    provider: String,
+    host: String,
+    ping_url: String,
+    down_url: String,
+    #[serde(default)]
+    up_url: String,
+    capacity: Option<String>,
+}
+
+pub fn parse_verified_registry_json(raw: &str) -> Vec<ServerSpec> {
+    let Ok(doc) = serde_json::from_str::<VerifiedRegistryDoc>(raw) else {
+        return Vec::new();
+    };
+    if doc.schema_version.unwrap_or(1) != 1 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for item in doc.servers {
+        let id = strip_terminal_escapes(&item.id, false)
+            .trim()
+            .to_ascii_lowercase();
+        let name = strip_terminal_escapes(&item.name, false).trim().to_string();
+        if id.is_empty() || name.is_empty() {
+            continue;
+        }
+        let provider = match item.provider.trim().to_ascii_lowercase().as_str() {
+            "cloudflare" => ProviderKind::Cloudflare,
+            "http" | "statichttp" => ProviderKind::StaticHttp,
+            "librespeed" => ProviderKind::LibreSpeed,
+            "blip" => ProviderKind::Blip,
+            _ => continue,
+        };
+        if validate_https_remote_url(&item.ping_url, &[443]).is_err()
+            || validate_https_remote_url(&item.down_url, &[443]).is_err()
+        {
+            continue;
+        }
+        if !item.up_url.trim().is_empty()
+            && validate_https_remote_url(&item.up_url, &[443]).is_err()
+        {
+            continue;
+        }
+        let country = strip_terminal_escapes(&item.country, false)
+            .trim()
+            .to_ascii_uppercase();
+        let continent = item
+            .continent
+            .as_deref()
+            .map(|c| strip_terminal_escapes(c, false).trim().to_ascii_uppercase())
+            .filter(|c| !c.is_empty())
+            .or_else(|| country_to_continent(&country).map(ToString::to_string));
+        let location = strip_terminal_escapes(&item.location, false)
+            .trim()
+            .to_string();
+        let host = strip_terminal_escapes(&item.host, false).trim().to_string();
+        let capacity = item
+            .capacity
+            .as_deref()
+            .map(|c| strip_terminal_escapes(c, false).trim().to_string())
+            .filter(|c| !c.is_empty());
+
         out.push(ServerSpec {
-            id: id.to_string(),
-            name: name.to_string(),
-            country: country.to_string(),
-            location: location.to_string(),
-            provider: ProviderKind::StaticHttp,
+            id,
+            name,
+            country,
+            continent,
+            location,
+            provider,
             trust: TrustTier::Verified,
-            host: host.to_string(),
-            // Root index has no nginx limit_req (unlike *.bin), keeping idle & loaded probes clean.
-            ping_url: format!("https://{host}/"),
-            down_url: format!("https://{host}/1GB.bin"),
-            up_url: "https://speed.cloudflare.com/__up".to_string(),
+            host,
+            ping_url: item.ping_url.trim().to_string(),
+            down_url: item.down_url.trim().to_string(),
+            up_url: item.up_url.trim().to_string(),
+            capacity,
             token: None,
         });
     }
     out
+}
+
+pub fn parse_signed_verified_registry(
+    payload: &str,
+    sig_b64: &str,
+    pubkey: &[u8; 32],
+) -> Option<Vec<ServerSpec>> {
+    if !verify_registry_signature(payload.as_bytes(), sig_b64, pubkey) {
+        return None;
+    }
+    let parsed = parse_verified_registry_json(payload);
+    if parsed.is_empty() {
+        None
+    } else {
+        Some(parsed)
+    }
+}
+
+pub fn country_to_continent(cc: &str) -> Option<&'static str> {
+    match cc.trim().to_ascii_uppercase().as_str() {
+        "AUTO" => Some("GLOBAL"),
+        // Europe
+        "AD" | "AL" | "AT" | "BA" | "BE" | "BG" | "BY" | "CH" | "CY" | "CZ" | "DE" | "DK"
+        | "EE" | "ES" | "FI" | "FR" | "GB" | "GR" | "HR" | "HU" | "IE" | "IS" | "IT" | "LI"
+        | "LT" | "LU" | "LV" | "MC" | "MD" | "ME" | "MK" | "MT" | "NL" | "NO" | "PL" | "PT"
+        | "RO" | "RS" | "SE" | "SI" | "SK" | "SM" | "UA" | "VA" => Some("EU"),
+        // North America
+        "CA" | "CR" | "CU" | "DO" | "GT" | "HN" | "JM" | "MX" | "NI" | "PA" | "PR" | "SV"
+        | "US" => Some("NA"),
+        // South America
+        "AR" | "BO" | "BR" | "CL" | "CO" | "EC" | "GY" | "PE" | "PY" | "SR" | "UY" | "VE" => {
+            Some("SA")
+        }
+        // Asia
+        "AE" | "AM" | "AZ" | "BD" | "BH" | "BN" | "CN" | "GE" | "HK" | "ID" | "IL" | "IN"
+        | "IQ" | "IR" | "JO" | "JP" | "KG" | "KH" | "KR" | "KW" | "KZ" | "LA" | "LB" | "LK"
+        | "MM" | "MN" | "MO" | "MY" | "NP" | "OM" | "PH" | "PK" | "QA" | "SA" | "SG" | "TH"
+        | "TR" | "TW" | "UZ" | "VN" => Some("AS"),
+        // Oceania
+        "AU" | "FJ" | "GU" | "NC" | "NZ" | "PG" => Some("OC"),
+        // Africa
+        "AO" | "BF" | "BW" | "CM" | "DZ" | "EG" | "ET" | "GH" | "KE" | "MA" | "MU" | "MZ"
+        | "NA" | "NG" | "RW" | "SN" | "TN" | "TZ" | "UG" | "ZA" | "ZM" | "ZW" => Some("AF"),
+        _ => None,
+    }
 }
 
 fn is_public_ipv4(ip: Ipv4Addr) -> bool {
@@ -410,7 +714,7 @@ fn validate_public_librespeed_base(raw: &str) -> Option<(String, String)> {
             return None;
         }
         let port_num: u16 = p.parse().ok()?;
-        if port_num == 0 {
+        if !matches!(port_num, 443 | 8443) {
             return None;
         }
         format!("{host_part}:{port_num}")
@@ -533,6 +837,7 @@ pub fn parse_librespeed_json(raw: &str) -> Vec<ServerSpec> {
         out.push(ServerSpec {
             id: raw_id,
             name: name.clone(),
+            continent: country_to_continent(&country).map(ToString::to_string),
             country,
             location: name,
             provider: ProviderKind::LibreSpeed,
@@ -541,6 +846,7 @@ pub fn parse_librespeed_json(raw: &str) -> Vec<ServerSpec> {
             ping_url: format!("{base_trimmed}/{ping_rel}"),
             down_url: format!("{base_trimmed}/{dl_rel}"),
             up_url: format!("{base_trimmed}/{ul_rel}"),
+            capacity: None,
             token: None,
         });
     }
@@ -960,6 +1266,7 @@ pub fn custom_entries_to_specs(entries: &[CustomServerEntry]) -> Vec<ServerSpec>
         out.push(ServerSpec {
             id,
             name: entry.name.clone(),
+            continent: country_to_continent(&country).map(ToString::to_string),
             country,
             location,
             provider,
@@ -968,10 +1275,91 @@ pub fn custom_entries_to_specs(entries: &[CustomServerEntry]) -> Vec<ServerSpec>
             ping_url,
             down_url,
             up_url,
+            capacity: entry.capacity.clone(),
             token: entry.token.clone(),
         });
     }
     out
+}
+
+fn fetch_bounded_text(url: &str, max_bytes: usize) -> Option<String> {
+    let agent = crate::tls::agent_builder()
+        .timeout(Duration::from_secs(6))
+        .build();
+    let resp = agent
+        .get(url)
+        .set("User-Agent", &format!("blip/{VERSION}"))
+        .call()
+        .ok()?;
+    if resp.status() != 200 {
+        return None;
+    }
+    read_bounded_string(resp.into_reader(), max_bytes)
+}
+
+fn fetch_signed_verified_registry_pair(
+    json_url: &str,
+    sig_url: &str,
+    pubkey: &[u8; 32],
+) -> Option<(String, String, Vec<ServerSpec>)> {
+    let payload = fetch_bounded_text(json_url, MAX_LIBRESPEED_CATALOG_BYTES)?;
+    let sig = fetch_bounded_text(sig_url, MAX_REGISTRY_SIG_BYTES)?;
+    let parsed = parse_signed_verified_registry(&payload, &sig, pubkey)?;
+    Some((payload, sig, parsed))
+}
+
+fn read_verified_registry_cache(cache_path: &Path, pubkey: &[u8; 32]) -> Option<Vec<ServerSpec>> {
+    let sig_path = sig_path_for(cache_path);
+    let payload = fs::read_to_string(cache_path).ok()?;
+    let sig = fs::read_to_string(sig_path).ok()?;
+    parse_signed_verified_registry(&payload, &sig, pubkey)
+}
+
+pub fn load_verified_registry_with_key(
+    cache_path: &Path,
+    allow_network: bool,
+    force_refresh: bool,
+    pubkey: &[u8; 32],
+) -> Vec<ServerSpec> {
+    let sig_path = sig_path_for(cache_path);
+    let cache_fresh = !force_refresh
+        && cache_path.exists()
+        && sig_path.exists()
+        && fs::metadata(cache_path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mt| SystemTime::now().duration_since(mt).ok())
+            .is_some_and(|age| age < SERVERS_CACHE_TTL);
+
+    if cache_fresh || !allow_network {
+        if let Some(verified) = read_verified_registry_cache(cache_path, pubkey) {
+            return verified;
+        }
+        if !allow_network {
+            return Vec::new();
+        }
+    }
+
+    let fetched = fetch_signed_verified_registry_pair(
+        VERIFIED_REGISTRY_PRIMARY_URL,
+        VERIFIED_REGISTRY_PRIMARY_SIG_URL,
+        pubkey,
+    )
+    .or_else(|| {
+        fetch_signed_verified_registry_pair(
+            VERIFIED_REGISTRY_FALLBACK_URL,
+            VERIFIED_REGISTRY_FALLBACK_SIG_URL,
+            pubkey,
+        )
+    });
+
+    if let Some((payload, sig, parsed)) = fetched {
+        let _ = crate::export::atomic_write_private_file(cache_path, &payload);
+        let _ = crate::export::atomic_write_private_file(&sig_path, &sig);
+        return parsed;
+    }
+
+    read_verified_registry_cache(cache_path, pubkey).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1001,9 +1389,24 @@ fn load_server_catalog_inner(
     custom: &[CustomServerEntry],
 ) -> Vec<ServerSpec> {
     let mut servers = custom_entries_to_specs(custom);
+
+    // Always keep built-in Cloudflare Anycast available as offline fallback.
     for builtin in builtin_servers() {
         if !servers.iter().any(|existing| existing.id == builtin.id) {
             servers.push(builtin);
+        }
+    }
+
+    // Load Ed25519-signed verified global registry (cached in verified_servers.json + .sig).
+    let verified_cache = verified_cache_path_for(cache_path);
+    for srv in load_verified_registry_with_key(
+        &verified_cache,
+        allow_network,
+        force_refresh,
+        &REGISTRY_PUBLIC_KEY,
+    ) {
+        if !servers.iter().any(|existing| existing.id == srv.id) {
+            servers.push(srv);
         }
     }
 
@@ -1201,6 +1604,7 @@ pub fn resolve_server_with_options(
             return Ok(ServerSpec {
                 id: host.clone(),
                 name: format!("Custom ({host})"),
+                continent: country_to_continent(&country).map(ToString::to_string),
                 country,
                 location: host.clone(),
                 provider,
@@ -1209,6 +1613,7 @@ pub fn resolve_server_with_options(
                 ping_url,
                 down_url,
                 up_url,
+                capacity: None,
                 token: opts
                     .token
                     .as_deref()
@@ -1258,7 +1663,15 @@ pub fn resolve_server_with_options(
 
 /// Probe a single server's HTTP RTT (ms) with 1 warmup request (reusing keep-alive TLS)
 /// followed by 1 timed request, subtracting Cloudflare `Server-Timing` processing time if present.
+/// Remote (`verified`/`community`) servers are guarded by Anti-SSRF validation first.
 pub fn probe_server_rtt_ms(server: &ServerSpec, timeout: Duration) -> Option<f64> {
+    if validate_remote_server_ssrf(server).is_err() {
+        return None;
+    }
+    probe_server_rtt_ms_inner(server, timeout)
+}
+
+fn probe_server_rtt_ms_inner(server: &ServerSpec, timeout: Duration) -> Option<f64> {
     let agent = crate::tls::agent_builder()
         .timeout_connect(timeout)
         .timeout_read(timeout)
@@ -1397,29 +1810,13 @@ pub fn spawn_server_rtt_probes(
     rx
 }
 
-#[cfg(test)]
-pub fn pick_fastest_server(
-    catalog: &[ServerSpec],
-    country_filter: Option<&str>,
-) -> (ServerSpec, Vec<(String, f64)>) {
-    pick_fastest_server_with_options(
-        catalog,
-        country_filter,
-        &FastestOptions {
-            include_community: true,
-            include_custom: true,
-            pinned_ids: Vec::new(),
-        },
-    )
-}
-
-/// Probe up to 12 candidate servers in parallel honoring trust tier & pin filters.
-/// Defaults to `verified`-only unless `include_community` / `include_custom` are enabled.
-pub fn pick_fastest_server_with_options(
+/// Build a geo-aware shortlist of up to 12 eligible servers for parallel `--fastest` probing.
+/// Prioritizes: explicit country filter -> else Cloudflare + pinned + same-country + same-continent + global.
+pub fn select_fastest_candidates(
     catalog: &[ServerSpec],
     country_filter: Option<&str>,
     opts: &FastestOptions,
-) -> (ServerSpec, Vec<(String, f64)>) {
+) -> Vec<ServerSpec> {
     const MAX_CANDIDATES: usize = 12;
 
     let eligible: Vec<&ServerSpec> = catalog
@@ -1440,7 +1837,6 @@ pub fn pick_fastest_server_with_options(
 
     if let Some(cc) = country_filter {
         let target = normalize_country_input(cc).unwrap_or_else(|| cc.trim().to_ascii_uppercase());
-        // Pinned matching-country servers first
         for s in &eligible {
             if s.country.eq_ignore_ascii_case(&target) && is_server_pinned(&opts.pinned_ids, &s.id)
             {
@@ -1454,19 +1850,92 @@ pub fn pick_fastest_server_with_options(
         }
     }
     if candidates.is_empty() {
-        // Cloudflare first, then pinned eligible nodes, then remaining eligible nodes.
+        // 1. Cloudflare Anycast first when eligible.
         if let Some(cf) = eligible.iter().find(|s| s.is_cloudflare()) {
             push_unique(&mut candidates, cf);
         }
+        // 2. Pinned eligible nodes.
         for s in &eligible {
             if is_server_pinned(&opts.pinned_ids, &s.id) {
                 push_unique(&mut candidates, s);
             }
         }
+        // 3. Geo-aware: same-country eligible nodes (e.g. from Cloudflare /meta).
+        if let Some(user_cc_raw) = opts.user_country.as_deref() {
+            let user_cc = normalize_country_input(user_cc_raw)
+                .unwrap_or_else(|| user_cc_raw.trim().to_ascii_uppercase());
+            if !user_cc.is_empty() {
+                for s in &eligible {
+                    if s.country.eq_ignore_ascii_case(&user_cc) {
+                        push_unique(&mut candidates, s);
+                    }
+                }
+                // 4. Same-continent eligible nodes.
+                if let Some(user_cont) = country_to_continent(&user_cc) {
+                    for s in &eligible {
+                        let srv_cont = s
+                            .continent
+                            .as_deref()
+                            .or_else(|| country_to_continent(&s.country));
+                        if srv_cont.is_some_and(|c| c.eq_ignore_ascii_case(user_cont)) {
+                            push_unique(&mut candidates, s);
+                        }
+                    }
+                }
+            }
+        }
+        // 5. Fill remaining slots with global eligible nodes.
         for s in &eligible {
             push_unique(&mut candidates, s);
         }
     }
+    candidates
+}
+
+#[cfg(test)]
+pub fn pick_fastest_server_unchecked_for_test(
+    catalog: &[ServerSpec],
+    country_filter: Option<&str>,
+    opts: &FastestOptions,
+) -> (ServerSpec, Vec<(String, f64)>) {
+    pick_fastest_server_impl(catalog, country_filter, opts, probe_server_rtt_ms_inner)
+}
+
+#[cfg(test)]
+pub fn pick_fastest_server(
+    catalog: &[ServerSpec],
+    country_filter: Option<&str>,
+) -> (ServerSpec, Vec<(String, f64)>) {
+    pick_fastest_server_impl(
+        catalog,
+        country_filter,
+        &FastestOptions {
+            include_community: true,
+            include_custom: true,
+            pinned_ids: Vec::new(),
+            user_country: None,
+        },
+        probe_server_rtt_ms_inner,
+    )
+}
+
+/// Probe up to 12 geo-prioritized candidate servers in parallel honoring trust tier & pin filters.
+/// Defaults to `verified`-only unless `include_community` / `include_custom` are enabled.
+pub fn pick_fastest_server_with_options(
+    catalog: &[ServerSpec],
+    country_filter: Option<&str>,
+    opts: &FastestOptions,
+) -> (ServerSpec, Vec<(String, f64)>) {
+    pick_fastest_server_impl(catalog, country_filter, opts, probe_server_rtt_ms)
+}
+
+fn pick_fastest_server_impl(
+    catalog: &[ServerSpec],
+    country_filter: Option<&str>,
+    opts: &FastestOptions,
+    probe_fn: fn(&ServerSpec, Duration) -> Option<f64>,
+) -> (ServerSpec, Vec<(String, f64)>) {
+    let candidates = select_fastest_candidates(catalog, country_filter, opts);
     if candidates.is_empty() {
         return (ServerSpec::cloudflare(), Vec::new());
     }
@@ -1476,7 +1945,7 @@ pub fn pick_fastest_server_with_options(
         .cloned()
         .map(|srv| {
             std::thread::spawn(move || {
-                let rtt = probe_server_rtt_ms(&srv, Duration::from_secs(2));
+                let rtt = probe_fn(&srv, Duration::from_secs(2));
                 (srv, rtt)
             })
         })

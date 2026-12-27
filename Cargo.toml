@@ -14,6 +14,7 @@ exclude = [
     "!assets/blip.svg",
     "benchmarks/",
     "blip-bench/",
+    "registry/",
     "npm/",
     "packaging/",
     "docs/",
@@ -42,6 +43,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-native-certs = "0.8"
 rustls-pki-types = "1"
 webpki-roots = "0.26"
+ring = "0.17"
 chrono = "0.4"
 ctrlc = "3.4"
 dirs = "5.0"
