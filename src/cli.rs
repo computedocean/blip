@@ -8,6 +8,7 @@ use clap::{ArgAction, Parser, ValueEnum};
 use serde::Serialize;
 
 use crate::bufferbloat::{compute_blip_score, compute_suitability, explain_glossary, Rating};
+use crate::config::{remove_custom_server, upsert_custom_server, CustomServerEntry};
 use crate::constants::{
     build_logo_lines, format_edge_node, format_mb_pair_cell, format_speed_cell, format_speed_parts,
     iface_media_type, mask_iface_ascii, render_thick_bar, split_legacy_iface_vpn, to_ascii,
@@ -16,7 +17,12 @@ use crate::constants::{
 use crate::engine::{SpeedTestRunner, TestError, TestOptions, TestPhase};
 use crate::export::{atomic_write_file, render_export, ExportFormat};
 use crate::history::{DelayMetrics, HistoryStore};
-use crate::servers::{filter_servers, normalize_country_input, ServerSpec};
+use crate::servers::{
+    custom_entries_to_specs, detect_url_provider, filter_and_sort_servers, is_server_pinned,
+    is_static_file_url, normalize_country_input, parse_pinned_servers, probe_server_rtt_ms,
+    probe_servers_rtt_batch, serialize_pinned_servers, ProviderKind, ServerKindHint, ServerSpec,
+    TrustTier,
+};
 use crate::theme::{get_theme, THEME_ORDER};
 use crate::update::{
     auto_update_check_enabled, channel_label, check_for_update, copy_to_clipboard,
@@ -30,6 +36,25 @@ pub enum OutputFormat {
     Simple,
     Json,
     Csv,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerKindArg {
+    Auto,
+    Http,
+    Librespeed,
+    Blip,
+}
+
+impl From<ServerKindArg> for ServerKindHint {
+    fn from(val: ServerKindArg) -> Self {
+        match val {
+            ServerKindArg::Auto => ServerKindHint::Auto,
+            ServerKindArg::Http => ServerKindHint::Http,
+            ServerKindArg::Librespeed => ServerKindHint::LibreSpeed,
+            ServerKindArg::Blip => ServerKindHint::Blip,
+        }
+    }
 }
 
 #[derive(Parser, Debug)]
@@ -129,7 +154,12 @@ pub struct CliArgs {
     #[arg(long = "streams", value_parser = clap::value_parser!(u16).range(1..=16), value_name = "N", help = "Parallel TCP streams per phase (1-16; default: adaptive auto)")]
     pub streams: Option<u16>,
 
-    #[arg(long = "max-bytes", value_parser = clap::value_parser!(u64).range(10..=10000), value_name = "MB", help = "Maximum transfer ceiling per phase in MB (safety cap)")]
+    #[arg(
+        long = "max-bytes",
+        value_parser = clap::value_parser!(u64).range(10..=10000),
+        value_name = "MB",
+        help = "Hard transfer ceiling per phase in MB (locks cap; without it, >=1 Gbps links auto-stretch up to 10000 MB)"
+    )]
     pub max_bytes: Option<u64>,
 
     #[arg(
@@ -231,16 +261,64 @@ pub struct CliArgs {
     #[arg(
         long = "server",
         value_name = "ID_OR_URL",
-        help = "Test server ID, name, or HTTPS URL (default: cloudflare)"
+        help = "Test server ID, name, or HTTP(S) URL (default: cloudflare)"
     )]
     pub server: Option<String>,
 
     #[arg(
+        long = "server-kind",
+        value_enum,
+        default_value_t = ServerKindArg::Auto,
+        value_name = "KIND",
+        help = "Protocol for custom/ad-hoc --server URLs (auto, http, librespeed, blip)"
+    )]
+    pub server_kind: ServerKindArg,
+
+    #[arg(
+        long = "up-url",
+        value_name = "URL",
+        help = "Explicit upload endpoint URL for custom/static HTTP servers"
+    )]
+    pub up_url: Option<String>,
+
+    #[arg(
+        long = "ping-url",
+        value_name = "URL",
+        help = "Explicit ping/latency probe URL for custom servers"
+    )]
+    pub ping_url: Option<String>,
+
+    #[arg(
+        long = "download-only",
+        help = "Skip the upload phase (automatic for static HTTP URLs without --up-url)"
+    )]
+    pub download_only: bool,
+
+    #[arg(
+        long = "server-token",
+        value_name = "TOKEN",
+        help = "Bearer/auth token for protected custom or blip --serve endpoints (or BLIP_SERVER_TOKEN)"
+    )]
+    pub server_token: Option<String>,
+
+    #[arg(
         long = "fastest",
         conflicts_with = "server",
-        help = "Probe candidate servers in parallel and auto-select the lowest-RTT node"
+        help = "Probe verified candidate servers in parallel and auto-select the lowest-RTT node"
     )]
     pub fastest: bool,
+
+    #[arg(
+        long = "include-community",
+        help = "Include community LibreSpeed nodes in --fastest auto-selection"
+    )]
+    pub include_community: bool,
+
+    #[arg(
+        long = "include-custom",
+        help = "Include user-defined custom servers in --fastest auto-selection"
+    )]
+    pub include_custom: bool,
 
     #[arg(
         long = "country",
@@ -251,9 +329,79 @@ pub struct CliArgs {
 
     #[arg(
         long = "list-servers",
-        help = "List available test servers (filter with --country, supports --json)"
+        help = "List available test servers (supports --trusted-only, --all, --ping, --country, --json)"
     )]
     pub list_servers: bool,
+
+    #[arg(
+        long = "trusted-only",
+        conflicts_with = "all_servers",
+        help = "Show only verified and custom servers in --list-servers (hide community nodes)"
+    )]
+    pub trusted_only: bool,
+
+    #[arg(
+        long = "all",
+        conflicts_with = "trusted_only",
+        help = "Show all servers including community LibreSpeed nodes in --list-servers"
+    )]
+    pub all_servers: bool,
+
+    #[arg(
+        long = "ping",
+        help = "Probe live RTT latency for listed servers in --list-servers"
+    )]
+    pub ping_servers: bool,
+
+    #[arg(
+        long = "server-add",
+        help = "Add or update a custom server in ~/.blip/config.json (use with --name and --url)"
+    )]
+    pub server_add: bool,
+
+    #[arg(
+        long = "name",
+        value_name = "NAME",
+        help = "Display name for --server-add"
+    )]
+    pub server_name: Option<String>,
+
+    #[arg(
+        long = "url",
+        value_name = "URL",
+        help = "Server URL (base URL or static file URL) for --server-add"
+    )]
+    pub server_url: Option<String>,
+
+    #[arg(
+        long = "id",
+        value_name = "ID",
+        help = "Optional custom server ID slug for --server-add"
+    )]
+    pub server_id: Option<String>,
+
+    #[arg(
+        long = "server-remove",
+        value_name = "ID_OR_NAME",
+        help = "Remove a custom server from ~/.blip/config.json by ID or name"
+    )]
+    pub server_remove: Option<String>,
+
+    #[arg(
+        long = "server-pin",
+        value_name = "ID",
+        conflicts_with = "server_unpin",
+        help = "Pin a favorite server ID to the top of the server picker and --list-servers"
+    )]
+    pub server_pin: Option<String>,
+
+    #[arg(
+        long = "server-unpin",
+        value_name = "ID",
+        conflicts_with = "server_pin",
+        help = "Unpin a server ID from favorites"
+    )]
+    pub server_unpin: Option<String>,
 
     #[arg(
         long = "ca-cert",
@@ -431,11 +579,28 @@ pub fn resolve_cli_format(args: &CliArgs) -> OutputFormat {
     }
 }
 
+#[cfg(test)]
 pub fn format_simple_result(ping_ms: f64, down_mbps: f64, up_mbps: f64) -> String {
-    format!(
-        "Ping: {:.1} ms\nDownload: {:.2} Mbps\nUpload: {:.2} Mbps",
-        ping_ms, down_mbps, up_mbps
-    )
+    format_simple_result_ext(ping_ms, down_mbps, up_mbps, false)
+}
+
+pub fn format_simple_result_ext(
+    ping_ms: f64,
+    down_mbps: f64,
+    up_mbps: f64,
+    download_only: bool,
+) -> String {
+    if download_only {
+        format!(
+            "Ping: {:.1} ms\nDownload: {:.2} Mbps\nUpload: skipped (download-only)",
+            ping_ms, down_mbps
+        )
+    } else {
+        format!(
+            "Ping: {:.1} ms\nDownload: {:.2} Mbps\nUpload: {:.2} Mbps",
+            ping_ms, down_mbps, up_mbps
+        )
+    }
 }
 
 pub(crate) fn csv_escape(field: &str) -> String {
@@ -455,6 +620,7 @@ pub(crate) fn csv_escape(field: &str) -> String {
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn format_csv_result(
     tested_at: &str,
@@ -465,15 +631,41 @@ pub fn format_csv_result(
     up_mb: f64,
     profile: &ProfileFields,
 ) -> String {
+    format_csv_result_ext(
+        tested_at, ping_ms, down_mbps, up_mbps, down_mb, up_mb, profile, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn format_csv_result_ext(
+    tested_at: &str,
+    ping_ms: f64,
+    down_mbps: f64,
+    up_mbps: f64,
+    down_mb: f64,
+    up_mb: f64,
+    profile: &ProfileFields,
+    download_only: bool,
+) -> String {
     let header =
         "tested_at,ping_ms,download_mbps,upload_mbps,down_mb,up_mb,isp,location,ip,iface,vpn,edge";
+    let up_mbps_cell = if download_only {
+        String::new()
+    } else {
+        format!("{:.2}", up_mbps)
+    };
+    let up_mb_cell = if download_only {
+        String::new()
+    } else {
+        format!("{:.1}", up_mb)
+    };
     let row = [
         csv_escape(tested_at),
         format!("{:.1}", ping_ms),
         format!("{:.2}", down_mbps),
-        format!("{:.2}", up_mbps),
+        up_mbps_cell,
         format!("{:.1}", down_mb),
-        format!("{:.1}", up_mb),
+        up_mb_cell,
         csv_escape(&profile.isp),
         csv_escape(&profile.location),
         csv_escape(&profile.ip),
@@ -565,6 +757,7 @@ pub fn run_cli_test(
     duration_override: Option<u64>,
     streams_override: Option<usize>,
     max_bytes_override: Option<u64>,
+    download_only: bool,
     bufferbloat_mode: bool,
     plan_down_mbps: Option<f64>,
     plan_up_mbps: Option<f64>,
@@ -612,6 +805,7 @@ pub fn run_cli_test(
             .map(|mb| mb * 1_000_000)
             .unwrap_or(default_up_bytes),
         explicit_max_bytes: max_bytes_override.is_some(),
+        download_only: download_only || server.is_download_only(),
         bufferbloat_mode,
         plan_down_mbps,
         plan_up_mbps,
@@ -980,9 +1174,20 @@ pub fn run_cli_test(
                 "gateway": json_gateway,
                 "suitability": suitability,
                 "download_mbps": (res.down_mbps * 100.0).round() / 100.0,
-                "upload_mbps": (res.up_mbps * 100.0).round() / 100.0,
+                "upload_mbps": if res.download_only {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!((res.up_mbps * 100.0).round() / 100.0)
+                },
                 "down_mb": (res.actual_down_mb * 10.0).round() / 10.0,
-                "up_mb": (res.actual_up_mb * 10.0).round() / 10.0,
+                "up_mb": if res.download_only {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!((res.actual_up_mb * 10.0).round() / 10.0)
+                },
+                "download_only": res.download_only,
+                "upload_skipped_reason": res.upload_skipped_reason,
+                "auto_stretched_cap_mb": res.auto_stretched_cap_mb,
                 "down_streams": res.down_streams,
                 "up_streams": res.up_streams,
                 "timings": {
@@ -1011,7 +1216,12 @@ pub fn run_cli_test(
         OutputFormat::Simple => {
             println!(
                 "{}",
-                format_simple_result(res.ping_ms, res.down_mbps, res.up_mbps)
+                format_simple_result_ext(
+                    res.ping_ms,
+                    res.down_mbps,
+                    res.up_mbps,
+                    res.download_only
+                )
             );
             return 0;
         }
@@ -1034,7 +1244,7 @@ pub fn run_cli_test(
             };
             println!(
                 "{}",
-                format_csv_result(
+                format_csv_result_ext(
                     &tested_at,
                     res.ping_ms,
                     res.down_mbps,
@@ -1042,6 +1252,7 @@ pub fn run_cli_test(
                     res.actual_down_mb,
                     res.actual_up_mb,
                     &csv_profile,
+                    res.download_only,
                 )
             );
             return 0;
@@ -1111,8 +1322,12 @@ pub fn run_cli_test(
         ),
         (
             "Upload",
-            format!("{:.2} Mbps ({:.0} MB)", res.up_mbps, res.actual_up_mb),
-            "up",
+            if res.download_only {
+                "skipped (download-only)".to_string()
+            } else {
+                format!("{:.2} Mbps ({:.0} MB)", res.up_mbps, res.actual_up_mb)
+            },
+            if res.download_only { "muted" } else { "up" },
         ),
         (
             "Edge",
@@ -1156,13 +1371,22 @@ pub fn run_cli_test(
         .collect::<Vec<_>>()
         .join("   ");
     let diag_plain = res.gateway.as_ref().map(|gw| to_ascii(&gw.diagnosis));
-    let note_plain = res.upload_server.as_ref().map(|up_srv| {
-        if privacy {
+    let mut notes_plain: Vec<String> = Vec::new();
+    if let Some(ref reason) = res.upload_skipped_reason {
+        notes_plain.push(to_ascii(reason));
+    }
+    if let Some(ref up_srv) = res.upload_server {
+        notes_plain.push(if privacy {
             "Upload used a cross-host fallback endpoint".to_string()
         } else {
             format!("Upload used cross-host fallback ({up_srv})")
-        }
-    });
+        });
+    }
+    if let Some(cap_mb) = res.auto_stretched_cap_mb {
+        notes_plain.push(format!(
+            "High-speed link: auto-stretched cap to {cap_mb} MB (use --max-bytes to limit)"
+        ));
+    }
     let caution_plain = if !res.saturation.confident {
         res.saturation.warnings.first().map(|w| to_ascii(w))
     } else {
@@ -1182,8 +1406,8 @@ pub fn run_cli_test(
     if let Some(ref c) = caution_plain {
         content_max = content_max.max(1 + "Caution  : ".len() + c.chars().count() + 1);
     }
-    if let Some(ref n) = note_plain {
-        content_max = content_max.max(1 + "Note: ".len() + n.chars().count() + 1);
+    for n in &notes_plain {
+        content_max = content_max.max(1 + "Note     : ".len() + n.chars().count() + 1);
     }
     for (_, val, _) in &summary_lines {
         content_max = content_max.max(12 + to_ascii(val).chars().count() + 1);
@@ -1297,7 +1521,7 @@ pub fn run_cli_test(
             out.style("│", &["accent"])
         );
     }
-    if let Some(ref note) = note_plain {
+    for note in &notes_plain {
         let prefix = " Note     : ";
         let disp = trunc(note, inner_w.saturating_sub(prefix.len() + 1));
         let used = prefix.len() + disp.chars().count();
@@ -2125,28 +2349,62 @@ pub fn run_uninstall_desktop() -> i32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_cli_list_servers(
     catalog: &[ServerSpec],
     country: Option<&str>,
+    pinned_ids: &[String],
+    trusted_only: bool,
+    probe_rtt: bool,
     as_json: bool,
     no_color: bool,
     theme: &str,
 ) -> i32 {
-    let filtered: Vec<&ServerSpec> = if let Some(cc) = country {
+    let mut filtered = filter_and_sort_servers(catalog, "", pinned_ids, trusted_only);
+    if let Some(cc) = country {
         let target = normalize_country_input(cc).unwrap_or_else(|| cc.trim().to_ascii_uppercase());
-        catalog
-            .iter()
-            .filter(|s| s.country.eq_ignore_ascii_case(&target))
-            .collect()
+        filtered.retain(|s| s.country.eq_ignore_ascii_case(&target));
+    }
+
+    let rtts = if probe_rtt && !filtered.is_empty() {
+        let probe_slice: Vec<ServerSpec> = filtered.iter().take(36).map(|s| (*s).clone()).collect();
+        probe_servers_rtt_batch(&probe_slice, Duration::from_millis(1500), 12)
     } else {
-        filter_servers(catalog, "")
+        std::collections::HashMap::new()
     };
 
     if as_json {
+        let items: Vec<serde_json::Value> = filtered
+            .iter()
+            .map(|s| {
+                let mut obj = serde_json::json!({
+                    "id": s.id,
+                    "name": s.name,
+                    "country": s.country,
+                    "location": s.location,
+                    "provider": s.provider.label(),
+                    "trust": s.trust.label(),
+                    "host": s.host,
+                    "ping_url": s.ping_url,
+                    "down_url": s.down_url,
+                    "up_url": s.up_url,
+                    "pinned": is_server_pinned(pinned_ids, &s.id),
+                    "download_only": s.is_download_only(),
+                });
+                if probe_rtt {
+                    obj["rtt_ms"] = match rtts.get(&s.id).copied().flatten() {
+                        Some(ms) => serde_json::json!(ms),
+                        None => serde_json::Value::Null,
+                    };
+                }
+                obj
+            })
+            .collect();
         let payload = serde_json::json!({
             "version": VERSION,
-            "count": filtered.len(),
-            "servers": filtered,
+            "trusted_only": trusted_only,
+            "count": items.len(),
+            "servers": items,
         });
         println!("{}", serde_json::to_string_pretty(&payload).unwrap());
         return 0;
@@ -2161,26 +2419,403 @@ pub fn run_cli_list_servers(
         return 0;
     }
 
-    let header = format!(
-        "{:<18}  {:<6}  {:<11}  {:<28}  {}",
-        "ID", "CC", "Provider", "Name", "Host"
-    );
-    println!("{}", out.style(&header, &["muted", "bold"]));
-    println!("{}", out.style(&"─".repeat(86), &["muted"]));
-    for s in filtered {
+    if probe_rtt {
+        let header = format!(
+            "{:<3}  {:<18}  {:<6}  {:<9}  {:<10}  {:>9}  {:<24}  {}",
+            "Pin", "ID", "CC", "Trust", "Provider", "RTT", "Name", "Host"
+        );
+        println!("{}", out.style(&header, &["muted", "bold"]));
+        println!("{}", out.style(&"─".repeat(110), &["muted"]));
+    } else {
+        let header = format!(
+            "{:<3}  {:<18}  {:<6}  {:<9}  {:<10}  {:<26}  {}",
+            "Pin", "ID", "CC", "Trust", "Provider", "Name", "Host"
+        );
+        println!("{}", out.style(&header, &["muted", "bold"]));
+        println!("{}", out.style(&"─".repeat(100), &["muted"]));
+    }
+
+    for s in &filtered {
+        let pin_mark = if is_server_pinned(pinned_ids, &s.id) {
+            "*"
+        } else {
+            ""
+        };
+        let trust_col = match s.trust {
+            TrustTier::Verified => "down",
+            TrustTier::Custom => "accent",
+            TrustTier::Community => "muted",
+        };
+        let mut name_disp: String = s
+            .name
+            .chars()
+            .take(if probe_rtt { 24 } else { 26 })
+            .collect();
+        if s.is_download_only() && name_disp.chars().count() <= 19 {
+            name_disp.push_str(" [DL]");
+        }
+        if probe_rtt {
+            let (rtt_cell, rtt_col) = match rtts.get(&s.id) {
+                Some(Some(ms)) => (format!("{ms:>6.1} ms"), "down"),
+                Some(None) => (format!("{:>9}", "offline"), "warn"),
+                None => (format!("{:>9}", "--"), "muted"),
+            };
+            println!(
+                "{}  {}  {}  {}  {}  {}  {}  {}",
+                out.style(&format!("{pin_mark:<3}"), &["warn", "bold"]),
+                out.style(
+                    &format!("{:<18}", s.id.chars().take(18).collect::<String>()),
+                    &["accent", "bold"]
+                ),
+                out.style(&format!("{:<6}", s.country), &["warn"]),
+                out.style(&format!("{:<9}", s.trust.label()), &[trust_col]),
+                out.style(&format!("{:<10}", s.provider.label()), &["muted"]),
+                out.style(&rtt_cell, &[rtt_col]),
+                out.style(&format!("{name_disp:<24}"), &["white"]),
+                out.style(&s.host, &["muted"]),
+            );
+        } else {
+            println!(
+                "{}  {}  {}  {}  {}  {}  {}",
+                out.style(&format!("{pin_mark:<3}"), &["warn", "bold"]),
+                out.style(
+                    &format!("{:<18}", s.id.chars().take(18).collect::<String>()),
+                    &["accent", "bold"]
+                ),
+                out.style(&format!("{:<6}", s.country), &["warn"]),
+                out.style(&format!("{:<9}", s.trust.label()), &[trust_col]),
+                out.style(&format!("{:<10}", s.provider.label()), &["muted"]),
+                out.style(&format!("{name_disp:<26}"), &["white"]),
+                out.style(&s.host, &["muted"]),
+            );
+        }
+    }
+    0
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_cli_server_add(
+    name: Option<&str>,
+    url: Option<&str>,
+    id: Option<&str>,
+    country: Option<&str>,
+    kind_hint: ServerKindHint,
+    up_url: Option<&str>,
+    ping_url: Option<&str>,
+    token: Option<&str>,
+    allow_network_probe: bool,
+    as_json: bool,
+    no_color: bool,
+    theme: &str,
+) -> i32 {
+    let fail = |msg: &str| -> i32 {
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": false,
+                    "error": msg,
+                }))
+                .unwrap()
+            );
+        } else {
+            eprintln!("blip: --server-add: {msg}");
+        }
+        2
+    };
+
+    let Some(name_str) = name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fail("--name <NAME> is required");
+    };
+    let Some(url_str) = url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fail("--url <URL> is required (must start with https:// or http://)");
+    };
+
+    let resolved_provider = match kind_hint {
+        ServerKindHint::Http => ProviderKind::StaticHttp,
+        ServerKindHint::LibreSpeed => ProviderKind::LibreSpeed,
+        ServerKindHint::Blip => ProviderKind::Blip,
+        ServerKindHint::Auto => {
+            if is_static_file_url(url_str) {
+                ProviderKind::StaticHttp
+            } else if allow_network_probe {
+                detect_url_provider(url_str, token, Duration::from_secs(2))
+            } else {
+                ProviderKind::LibreSpeed
+            }
+        }
+    };
+
+    let entry = CustomServerEntry {
+        id: id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        name: name_str.to_string(),
+        country: country
+            .and_then(normalize_country_input)
+            .or_else(|| {
+                country
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_uppercase())
+            })
+            .unwrap_or_else(|| "CUSTOM".to_string()),
+        location: None,
+        kind: Some(resolved_provider.label().to_string()),
+        url: if resolved_provider == ProviderKind::StaticHttp {
+            None
+        } else {
+            Some(url_str.to_string())
+        },
+        down_url: if resolved_provider == ProviderKind::StaticHttp {
+            Some(url_str.to_string())
+        } else {
+            None
+        },
+        up_url: up_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        ping_url: ping_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        token: token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+    };
+
+    let spec = custom_entries_to_specs(std::slice::from_ref(&entry))
+        .into_iter()
+        .next()
+        .expect("single custom entry converts to ServerSpec");
+    let rtt_ms = if allow_network_probe {
+        probe_server_rtt_ms(&spec, Duration::from_secs(2))
+    } else {
+        None
+    };
+
+    match upsert_custom_server(None, entry) {
+        Ok((dest, _)) => {
+            if as_json {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "action": "add",
+                    "path": dest.to_string_lossy(),
+                    "server": {
+                        "id": spec.id,
+                        "name": spec.name,
+                        "country": spec.country,
+                        "provider": spec.provider.label(),
+                        "trust": spec.trust.label(),
+                        "host": spec.host,
+                        "ping_url": spec.ping_url,
+                        "down_url": spec.down_url,
+                        "up_url": spec.up_url,
+                        "download_only": spec.is_download_only(),
+                    },
+                    "rtt_ms": rtt_ms,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            } else {
+                let is_tty = std::io::stdout().is_terminal();
+                let use_color = is_tty && !no_color && std::env::var("NO_COLOR").is_err();
+                let out = CliPrinter::new(use_color, is_tty, theme);
+                let rtt_note = match rtt_ms {
+                    Some(ms) => format!(" ({ms:.1} ms)"),
+                    None if allow_network_probe => " (probe unreachable)".to_string(),
+                    None => String::new(),
+                };
+                let dl_note = if spec.is_download_only() {
+                    " [download-only]"
+                } else {
+                    ""
+                };
+                println!(
+                    "{}",
+                    out.style(
+                        &format!(
+                            "Saved custom server '{}' (id: {}, kind: {}){}{} -> {}",
+                            spec.name,
+                            spec.id,
+                            spec.provider.label(),
+                            dl_note,
+                            rtt_note,
+                            dest.display()
+                        ),
+                        &["down", "bold"]
+                    )
+                );
+            }
+            0
+        }
+        Err(e) => fail(&e),
+    }
+}
+
+pub fn run_cli_server_remove(id_or_name: &str, as_json: bool, no_color: bool, theme: &str) -> i32 {
+    match remove_custom_server(None, id_or_name) {
+        Ok((dest, _, true)) => {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "action": "remove",
+                        "id": id_or_name.trim(),
+                        "path": dest.to_string_lossy(),
+                    }))
+                    .unwrap()
+                );
+            } else {
+                let is_tty = std::io::stdout().is_terminal();
+                let use_color = is_tty && !no_color && std::env::var("NO_COLOR").is_err();
+                let out = CliPrinter::new(use_color, is_tty, theme);
+                println!(
+                    "{}",
+                    out.style(
+                        &format!(
+                            "Removed custom server '{}' from {}",
+                            id_or_name.trim(),
+                            dest.display()
+                        ),
+                        &["down", "bold"]
+                    )
+                );
+            }
+            0
+        }
+        Ok((_, _, false)) => {
+            let msg = format!("custom server '{}' not found in config", id_or_name.trim());
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": false,
+                        "error": msg,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                eprintln!("blip: {msg}");
+            }
+            1
+        }
+        Err(e) => {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": false,
+                        "error": e,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                eprintln!("blip: --server-remove: {e}");
+            }
+            1
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_cli_server_pin(
+    id_or_name: &str,
+    pin: bool,
+    catalog: &[ServerSpec],
+    db_path: &Path,
+    as_json: bool,
+    no_color: bool,
+    theme: &str,
+) -> i32 {
+    let q = id_or_name.trim();
+    if q.is_empty() {
+        eprintln!("blip: server ID must not be empty");
+        return 2;
+    }
+    let resolved_id = if pin {
+        match crate::servers::resolve_server(Some(q), None, catalog) {
+            Ok(srv) => srv.id,
+            Err(err) => {
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": false,
+                            "error": err,
+                        }))
+                        .unwrap()
+                    );
+                } else {
+                    eprintln!("blip: {err}");
+                }
+                return 1;
+            }
+        }
+    } else {
+        catalog
+            .iter()
+            .find(|s| {
+                s.id.eq_ignore_ascii_case(q)
+                    || s.name.eq_ignore_ascii_case(q)
+                    || s.host.eq_ignore_ascii_case(q)
+            })
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| q.to_ascii_lowercase())
+    };
+
+    let store = match HistoryStore::open(db_path) {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = format!("could not open preferences DB {}: {e}", db_path.display());
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": false,
+                        "error": msg,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                eprintln!("blip: {msg}");
+            }
+            return 1;
+        }
+    };
+
+    let mut pins = parse_pinned_servers(store.get_pref("pinned_servers").as_deref());
+    if pin {
+        if !is_server_pinned(&pins, &resolved_id) {
+            pins.push(resolved_id.to_ascii_lowercase());
+        }
+    } else {
+        pins.retain(|p| !p.eq_ignore_ascii_case(&resolved_id));
+    }
+    let _ = store.set_pref("pinned_servers", &serialize_pinned_servers(&pins));
+
+    if as_json {
         println!(
-            "{}  {}  {}  {}  {}",
-            out.style(
-                &format!("{:<18}", s.id.chars().take(18).collect::<String>()),
-                &["accent", "bold"]
-            ),
-            out.style(&format!("{:<6}", s.country), &["warn"]),
-            out.style(&format!("{:<11}", s.provider.label()), &["muted"]),
-            out.style(
-                &format!("{:<28}", s.name.chars().take(28).collect::<String>()),
-                &["white"]
-            ),
-            out.style(&s.host, &["muted"]),
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "action": if pin { "pin" } else { "unpin" },
+                "id": resolved_id,
+                "pinned_servers": pins,
+            }))
+            .unwrap()
+        );
+    } else {
+        let is_tty = std::io::stdout().is_terminal();
+        let use_color = is_tty && !no_color && std::env::var("NO_COLOR").is_err();
+        let out = CliPrinter::new(use_color, is_tty, theme);
+        let verb = if pin { "Pinned" } else { "Unpinned" };
+        println!(
+            "{}",
+            out.style(&format!("{verb} server '{resolved_id}'"), &["down", "bold"])
         );
     }
     0

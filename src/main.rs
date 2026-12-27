@@ -17,16 +17,19 @@ use clap::Parser;
 use crate::cli::{
     render_man_page, resolve_cli_format, run_cli_changelog, run_cli_check_update, run_cli_explain,
     run_cli_export, run_cli_history, run_cli_history_export_stdout, run_cli_list_servers,
-    run_cli_test, run_install_desktop, run_uninstall_desktop, CliArgs, OutputFormat,
+    run_cli_server_add, run_cli_server_pin, run_cli_server_remove, run_cli_test,
+    run_install_desktop, run_uninstall_desktop, CliArgs, OutputFormat,
 };
-use crate::config::{load_config, resolve_settings, CliOverrides, THEME_ENV};
+use crate::config::{load_config, resolve_settings, CliOverrides, SERVER_TOKEN_ENV, THEME_ENV};
 use crate::constants::{set_unicode, size_preset_for_mb};
 use crate::doctor::run_doctor;
 use crate::engine::parse_plan_speeds;
 use crate::export::ExportFormat;
+use crate::history::HistoryStore;
 use crate::servers::{
-    default_servers_cache_path, load_server_catalog_with_custom, pick_fastest_server,
-    resolve_server, ServerSpec,
+    default_servers_cache_path, load_server_catalog_with_custom, parse_pinned_servers,
+    pick_fastest_server_with_options, resolve_server_with_options, FastestOptions,
+    ServerResolveOptions, ServerSpec,
 };
 use crate::theme::THEME_ORDER;
 use crate::tui::{run_tui, ExplicitPrefs};
@@ -210,15 +213,97 @@ fn main() {
         std::process::exit(code);
     }
 
+    let effective_server_token = args
+        .server_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            std::env::var(SERVER_TOKEN_ENV)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    if args.server_add {
+        let url_src = args.server_url.as_deref().or(args.server.as_deref());
+        let code = run_cli_server_add(
+            args.server_name.as_deref(),
+            url_src,
+            args.server_id.as_deref(),
+            args.country.as_deref(),
+            args.server_kind.into(),
+            args.up_url.as_deref(),
+            args.ping_url.as_deref(),
+            effective_server_token.as_deref(),
+            !args.offline,
+            as_json,
+            settings.no_color,
+            &settings.theme,
+        );
+        std::process::exit(code);
+    }
+
+    if let Some(ref remove_id) = args.server_remove {
+        let code = run_cli_server_remove(remove_id, as_json, settings.no_color, &settings.theme);
+        std::process::exit(code);
+    }
+
+    if let Some(ref pin_id) = args.server_pin {
+        let catalog = load_server_catalog_with_custom(
+            &default_servers_cache_path(),
+            !args.offline,
+            &config.servers,
+        );
+        let code = run_cli_server_pin(
+            pin_id,
+            true,
+            &catalog,
+            &settings.db,
+            as_json,
+            settings.no_color,
+            &settings.theme,
+        );
+        std::process::exit(code);
+    }
+
+    if let Some(ref unpin_id) = args.server_unpin {
+        let catalog =
+            load_server_catalog_with_custom(&default_servers_cache_path(), false, &config.servers);
+        let code = run_cli_server_pin(
+            unpin_id,
+            false,
+            &catalog,
+            &settings.db,
+            as_json,
+            settings.no_color,
+            &settings.theme,
+        );
+        std::process::exit(code);
+    }
+
+    let load_pinned_ids = || -> Vec<String> {
+        HistoryStore::open(&settings.db)
+            .ok()
+            .and_then(|s| s.get_pref("pinned_servers"))
+            .map(|raw| parse_pinned_servers(Some(&raw)))
+            .unwrap_or_default()
+    };
+
     if args.list_servers {
         let catalog = load_server_catalog_with_custom(
             &default_servers_cache_path(),
             !args.offline,
             &config.servers,
         );
+        let pinned_ids = load_pinned_ids();
         let code = run_cli_list_servers(
             &catalog,
             settings.country.as_deref(),
+            &pinned_ids,
+            args.trusted_only,
+            args.ping_servers && !args.offline,
             as_json,
             settings.no_color,
             &settings.theme,
@@ -230,7 +315,14 @@ fn main() {
         if args.fastest {
             let cache = default_servers_cache_path();
             let catalog = load_server_catalog_with_custom(&cache, !args.offline, &config.servers);
-            let (winner, ranked) = pick_fastest_server(&catalog, settings.country.as_deref());
+            let pinned_ids = load_pinned_ids();
+            let opts = FastestOptions {
+                include_community: args.include_community,
+                include_custom: args.include_custom,
+                pinned_ids,
+            };
+            let (winner, ranked) =
+                pick_fastest_server_with_options(&catalog, settings.country.as_deref(), &opts);
             let note = if let Some((_, rtt)) = ranked.first() {
                 format!(
                     "Auto-selected fastest server: {} ({:.1} ms across {} reachable nodes)",
@@ -243,23 +335,35 @@ fn main() {
             };
             return (winner, Some(note));
         }
+        let resolve_opts = ServerResolveOptions {
+            kind: args.server_kind.into(),
+            up_url: args.up_url.clone(),
+            ping_url: args.ping_url.clone(),
+            token: effective_server_token.clone(),
+            allow_network_probe: !args.offline,
+        };
         if settings.server.is_none() && settings.country.is_none() {
-            return (ServerSpec::cloudflare(), None);
+            let cf = resolve_server_with_options(None, None, &[], &resolve_opts)
+                .unwrap_or_else(|_| ServerSpec::cloudflare());
+            return (cf, None);
         }
         let cache = default_servers_cache_path();
         let catalog = load_server_catalog_with_custom(&cache, false, &config.servers);
-        match resolve_server(
+        match resolve_server_with_options(
             settings.server.as_deref(),
             settings.country.as_deref(),
             &catalog,
+            &resolve_opts,
         ) {
             Ok(s) => (s, None),
             Err(_) => {
-                let refreshed = load_server_catalog_with_custom(&cache, true, &config.servers);
-                match resolve_server(
+                let refreshed =
+                    load_server_catalog_with_custom(&cache, !args.offline, &config.servers);
+                match resolve_server_with_options(
                     settings.server.as_deref(),
                     settings.country.as_deref(),
                     &refreshed,
+                    &resolve_opts,
                 ) {
                     Ok(s) => (s, None),
                     Err(err) => {
@@ -280,6 +384,7 @@ fn main() {
             settings.duration,
             settings.streams,
             settings.max_bytes,
+            args.download_only,
             args.bufferbloat,
             settings.plan_down_mbps,
             settings.plan_up_mbps,
@@ -321,6 +426,7 @@ fn main() {
         settings.duration,
         settings.streams,
         settings.max_bytes,
+        args.download_only,
         settings.privacy,
         settings.no_color,
         settings.theme,

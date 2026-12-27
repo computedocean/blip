@@ -8,6 +8,12 @@ All notable changes to `blip` — including pre-releases — are documented in t
 - **System CA Trust Store & Custom `--ca-cert` Support ([#54](https://github.com/picogeeks/blip/issues/54)):**
   - `blip` now loads OS native CA certificates (`rustls-native-certs` across macOS Keychain, Windows Certificate Store, and Linux `/etc/ssl/certs`) by default alongside bundled `webpki-roots` fallback (zero OpenSSL dependency), enabling corporate TLS proxies out of the box.
   - Added `--ca-cert <PATH>`, `BLIP_CA_CERT`, `SSL_CERT_FILE`, and `config.json` `ca_cert` to trust private PEM CA bundles while keeping strict certificate and hostname verification enabled, with trust-store details reported in `blip --doctor`.
+- **Custom Server Reliability, Download-Only Mode, Data-Usage Notice & `[G]` Picker Overhaul ([#55](https://github.com/picogeeks/blip/issues/55)):**
+  - Added smart `auto` protocol probing for ad-hoc `--server` URLs (`/__blip` -> `/empty.php` -> static HTTP `Range`/`HEAD`), expanded static file extension detection (`.whl`, `.tar`, `.gz`, `.dmg`, `.iso`, etc.), and explicit `--server-kind auto|http|librespeed|blip`, `--up-url`, `--ping-url`, `--download-only`, and `--server-token` (`BLIP_SERVER_TOKEN` / per-server `token`).
+  - Static HTTP URLs without an explicit `up_url` now default cleanly to `download-only` (`upload_mbps: null` in JSON, blank in CSV, clear UI/CLI note, zero silent `postman-echo.com` traffic).
+  - Added CLI custom-server and favorites management with full `--json` parity: `--server-add`, `--server-remove`, `--server-pin`, `--server-unpin`, `--list-servers [--trusted-only|--all] [--ping]`, and `--fastest` trust-tier scoping (`verified`-only by default; opt in via `--include-community` / `--include-custom`). Custom servers save atomically to `~/.blip/config.json` (preserving all other keys, `0600` perms) while auth tokens are never serialized in `--list-servers --json`.
+  - Overhauled the TUI `[G]` Server Picker with live background RTT probing, trust badges (`verified`, `custom`, `community`), `/` filter mode, `[F]` fastest auto-pick, `[*]`/`[P]` pinned favorites (SQLite `preferences`), `[V]` Trusted-Only vs All toggle, and `[A]`/`[E]`/`[D]` inline custom server form with `Ctrl+T` live connectivity probing.
+  - Documented the `>= 1 Gbps` `10 GB` auto-stretch transfer ceiling in `--help`, `README.md`, and `man/blip.1`, and surfaced an inline notice in CLI and TUI whenever auto-stretch expands past the preset cap (pointing to `--max-bytes`).
 
 ## [v0.11.1] - 2026-12-26
 

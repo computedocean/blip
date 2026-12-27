@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -16,7 +18,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 use ratatui::{Frame, Terminal};
 
 use crate::bufferbloat::{compute_blip_score, compute_suitability, Rating};
-use crate::config::CustomServerEntry;
+use crate::config::{remove_custom_server, upsert_custom_server, CustomServerEntry};
 use crate::constants::{
     build_logo_lines, cycle_glyph_mode, ellipsis_active_dot, format_edge_node, format_mb_pair_cell,
     format_speed_cell, format_speed_parts, glyph, logo_dots, mask_iface, pulse_bars,
@@ -31,8 +33,12 @@ use crate::export::{
 };
 use crate::history::{DelayMetrics, HistoryRow, HistoryStore};
 use crate::servers::{
-    default_servers_cache_path, filter_servers, force_refresh_server_catalog_with_custom,
-    load_server_catalog_with_custom, resolve_server, ServerSpec,
+    custom_entries_to_specs, default_servers_cache_path, detect_url_provider,
+    filter_and_sort_servers, force_refresh_server_catalog_with_custom, is_server_pinned,
+    is_static_file_url, load_server_catalog_with_custom, normalize_country_input,
+    parse_pinned_servers, pick_fastest_server_with_options, probe_server_rtt_ms, resolve_server,
+    serialize_pinned_servers, spawn_server_rtt_probes, FastestOptions, ProviderKind, ServerSpec,
+    TrustTier,
 };
 use crate::theme::{next_theme, normalize_theme_name, TuiColors};
 use crate::update::{
@@ -48,9 +54,141 @@ enum ModalKind {
     Detail,
     Update,
     Servers,
+    ServerForm,
     Explain,
     Export,
     ConfirmDelete,
+}
+
+type FastestProbeResult = (ServerSpec, Vec<(String, f64)>);
+
+const SERVER_FORM_KINDS: [&str; 4] = ["auto", "http", "librespeed", "blip"];
+
+#[derive(Default)]
+struct ServerFormState {
+    editing_id: Option<String>,
+    field_idx: usize,
+    name: String,
+    url: String,
+    kind_idx: usize,
+    country: String,
+    up_url: String,
+    token: String,
+    probe_status: Option<(String, bool)>,
+    probe_rx: Option<mpsc::Receiver<(ProviderKind, Option<f64>)>>,
+    error: Option<String>,
+}
+
+impl ServerFormState {
+    fn reset_new(&mut self) {
+        *self = Self::default();
+    }
+
+    fn load_entry(&mut self, entry: &CustomServerEntry, resolved_id: String) {
+        self.reset_new();
+        self.editing_id = Some(resolved_id);
+        self.name = entry.name.clone();
+        self.url = entry
+            .down_url
+            .clone()
+            .or_else(|| entry.url.clone())
+            .unwrap_or_default();
+        self.kind_idx = match entry.kind.as_deref() {
+            Some("http") | Some("statichttp") => 1,
+            Some("librespeed") => 2,
+            Some("blip") => 3,
+            _ => 0,
+        };
+        self.country = entry.country.clone();
+        self.up_url = entry.up_url.clone().unwrap_or_default();
+        self.token = entry.token.clone().unwrap_or_default();
+    }
+
+    fn active_text_mut(&mut self) -> Option<&mut String> {
+        match self.field_idx {
+            0 => Some(&mut self.name),
+            1 => Some(&mut self.url),
+            3 => Some(&mut self.country),
+            4 => Some(&mut self.up_url),
+            5 => Some(&mut self.token),
+            _ => None,
+        }
+    }
+
+    fn kind_str(&self) -> &'static str {
+        SERVER_FORM_KINDS[self.kind_idx % SERVER_FORM_KINDS.len()]
+    }
+
+    fn build_entry(&self, detected: Option<ProviderKind>) -> Result<CustomServerEntry, String> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Err("Name is required".to_string());
+        }
+        let url = self.url.trim();
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err("URL must start with https:// or http://".to_string());
+        }
+        let up = self.up_url.trim();
+        if !up.is_empty() && !(up.starts_with("https://") || up.starts_with("http://")) {
+            return Err("Upload URL must start with https:// or http://".to_string());
+        }
+        let provider = match self.kind_str() {
+            "http" => ProviderKind::StaticHttp,
+            "librespeed" => ProviderKind::LibreSpeed,
+            "blip" => ProviderKind::Blip,
+            _ => {
+                if let Some(p) = detected {
+                    p
+                } else if is_static_file_url(url) {
+                    ProviderKind::StaticHttp
+                } else {
+                    ProviderKind::LibreSpeed
+                }
+            }
+        };
+        let country = normalize_country_input(&self.country)
+            .or_else(|| {
+                let c = self.country.trim();
+                if c.is_empty() {
+                    None
+                } else {
+                    Some(c.to_ascii_uppercase())
+                }
+            })
+            .unwrap_or_else(|| "CUSTOM".to_string());
+        let token = {
+            let t = self.token.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        };
+        Ok(CustomServerEntry {
+            id: self.editing_id.clone(),
+            name: name.to_string(),
+            country,
+            location: None,
+            kind: Some(provider.label().to_string()),
+            url: if provider == ProviderKind::StaticHttp {
+                None
+            } else {
+                Some(url.to_string())
+            },
+            down_url: if provider == ProviderKind::StaticHttp {
+                Some(url.to_string())
+            } else {
+                None
+            },
+            up_url: if up.is_empty() {
+                None
+            } else {
+                Some(up.to_string())
+            },
+            ping_url: None,
+            token,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -161,6 +299,7 @@ pub struct BlipTuiApp {
     duration_override: Option<u64>,
     streams_override: Option<usize>,
     max_bytes_override: Option<u64>,
+    download_only: bool,
     privacy: bool,
     no_color: bool,
     theme: String,
@@ -178,12 +317,21 @@ pub struct BlipTuiApp {
     check_updates: bool,
     server: ServerSpec,
     custom_servers: Vec<CustomServerEntry>,
+    pinned_servers: Vec<String>,
     pending_saved_server_id: Option<String>,
     servers_catalog: Vec<ServerSpec>,
     servers_rx: Option<mpsc::Receiver<Vec<ServerSpec>>>,
     server_filter: String,
+    server_filtering: bool,
+    server_trusted_only: bool,
     server_selected_idx: usize,
     server_scroll: usize,
+    server_rtts: HashMap<String, Option<f64>>,
+    server_rtt_rx: Option<mpsc::Receiver<(String, Option<f64>)>>,
+    server_rtt_cancel: Option<Arc<AtomicBool>>,
+    server_fastest_rx: Option<mpsc::Receiver<FastestProbeResult>>,
+    server_modal_msg: Option<(String, bool, Instant)>,
+    server_form: ServerFormState,
     hist_sort: HistorySort,
     hist_desc: bool,
     hist_filter: String,
@@ -528,6 +676,7 @@ impl BlipTuiApp {
         duration_override: Option<u64>,
         streams_override: Option<usize>,
         max_bytes_override: Option<u64>,
+        download_only: bool,
         privacy: bool,
         no_color: bool,
         theme: String,
@@ -539,6 +688,7 @@ impl BlipTuiApp {
         let store = HistoryStore::open(&db_path)?;
         let rows = store.fetch_all().unwrap_or_default();
         let runner = SpeedTestRunner::new();
+        let pinned_servers = parse_pinned_servers(store.get_pref("pinned_servers").as_deref());
         let servers_catalog =
             load_server_catalog_with_custom(&default_servers_cache_path(), false, &custom_servers);
 
@@ -658,6 +808,7 @@ impl BlipTuiApp {
             duration_override,
             streams_override,
             max_bytes_override,
+            download_only,
             privacy,
             no_color,
             theme,
@@ -675,12 +826,21 @@ impl BlipTuiApp {
             check_updates,
             server,
             custom_servers,
+            pinned_servers,
             pending_saved_server_id,
             servers_catalog,
             servers_rx: Some(srv_rx),
             server_filter: String::new(),
+            server_filtering: false,
+            server_trusted_only: false,
             server_selected_idx: 0,
             server_scroll: 0,
+            server_rtts: HashMap::new(),
+            server_rtt_rx: None,
+            server_rtt_cancel: None,
+            server_fastest_rx: None,
+            server_modal_msg: None,
+            server_form: ServerFormState::default(),
             hist_sort: HistorySort::Id,
             hist_desc: true,
             hist_filter: String::new(),
@@ -722,9 +882,80 @@ impl BlipTuiApp {
                 };
             }
             if !self.testing {
-                st.status = format!("Server: {} ({})", self.server.name, self.server.country);
+                let dl_hint = if self.download_only || self.server.is_download_only() {
+                    " [download-only]"
+                } else {
+                    ""
+                };
+                st.status = format!(
+                    "Server: {} ({}){dl_hint}",
+                    self.server.name, self.server.country
+                );
             }
         }
+    }
+
+    fn filtered_servers_owned(&self) -> Vec<ServerSpec> {
+        filter_and_sort_servers(
+            &self.servers_catalog,
+            &self.server_filter,
+            &self.pinned_servers,
+            self.server_trusted_only,
+        )
+        .into_iter()
+        .cloned()
+        .collect()
+    }
+
+    fn stop_server_rtt_probes(&mut self) {
+        if let Some(cancel) = self.server_rtt_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.server_rtt_rx = None;
+    }
+
+    fn start_server_rtt_probes(&mut self, clear_existing: bool) {
+        self.stop_server_rtt_probes();
+        if clear_existing {
+            self.server_rtts.clear();
+        }
+        let batch: Vec<ServerSpec> = self
+            .filtered_servers_owned()
+            .into_iter()
+            .take(30)
+            .filter(|s| clear_existing || !self.server_rtts.contains_key(&s.id))
+            .collect();
+        if batch.is_empty() {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let rx = spawn_server_rtt_probes(batch, Duration::from_millis(1500), 6, cancel.clone());
+        self.server_rtt_cancel = Some(cancel);
+        self.server_rtt_rx = Some(rx);
+    }
+
+    fn set_server_modal_msg(&mut self, msg: impl Into<String>, is_err: bool) {
+        self.server_modal_msg = Some((msg.into(), is_err, Instant::now()));
+    }
+
+    fn rebuild_catalog_from_custom(&mut self) {
+        let mut rebuilt = custom_entries_to_specs(&self.custom_servers);
+        for existing in &self.servers_catalog {
+            if existing.trust != TrustTier::Custom && !rebuilt.iter().any(|s| s.id == existing.id) {
+                rebuilt.push(existing.clone());
+            }
+        }
+        self.servers_catalog = rebuilt;
+    }
+
+    fn find_custom_entry_for_id(&self, id: &str) -> Option<CustomServerEntry> {
+        for entry in &self.custom_servers {
+            let specs = custom_entries_to_specs(std::slice::from_ref(entry));
+            if specs.first().is_some_and(|s| s.id.eq_ignore_ascii_case(id)) {
+                return Some(entry.clone());
+            }
+        }
+        None
     }
 
     fn open_export_modal(&mut self, scope: ExportScope) {
@@ -979,6 +1210,7 @@ impl BlipTuiApp {
                 .map(|mb| mb * 1_000_000)
                 .unwrap_or(default_up_bytes),
             explicit_max_bytes: self.max_bytes_override.is_some(),
+            download_only: self.download_only || self.server.is_download_only(),
             bufferbloat_mode,
             plan_down_mbps: None,
             plan_up_mbps: None,
@@ -1053,7 +1285,7 @@ impl BlipTuiApp {
                         self.selected_idx = 0;
                         self.scroll_offset = 0;
 
-                        let done_status = if let Some(ref sc) = score {
+                        let mut done_status = if let Some(ref sc) = score {
                             let bloat_pair = match (sc.down_bloat_ms, sc.up_bloat_ms) {
                                 (Some(d), Some(u)) => format!(" (+{d:.0}/+{u:.0} ms)"),
                                 (Some(d), None) => format!(" (+{d:.0} ms)"),
@@ -1084,13 +1316,24 @@ impl BlipTuiApp {
                         } else {
                             to_ascii("Test complete · [Enter] Details · [R] Run again")
                         };
+                        if r.download_only {
+                            done_status.push_str(&to_ascii(" · DL-only"));
+                        }
+                        if let Some(cap_mb) = r.auto_stretched_cap_mb {
+                            done_status
+                                .push_str(&to_ascii(&format!(" · Cap {cap_mb} MB (--max-bytes)")));
+                        }
 
                         let mut st = self.runner.state.lock().unwrap();
                         st.phase = TestPhase::Done;
                         st.progress = 1.0;
                         st.ping_val = format!("{:.1}", r.ping_ms);
                         st.down_val = format!("{:.2}", r.down_mbps);
-                        st.up_val = format!("{:.2}", r.up_mbps);
+                        st.up_val = if r.download_only {
+                            "--".to_string()
+                        } else {
+                            format!("{:.2}", r.up_mbps)
+                        };
                         st.status = done_status;
                     }
                     Err(TestError::Cancelled) => {
@@ -1143,6 +1386,86 @@ impl BlipTuiApp {
                     }
                     self.pending_saved_server_id = None;
                 }
+                if self.modal == ModalKind::Servers {
+                    self.start_server_rtt_probes(true);
+                }
+            }
+        }
+
+        if let Some(ref rx) = self.server_rtt_rx {
+            let mut disconnected = false;
+            loop {
+                match rx.try_recv() {
+                    Ok((id, rtt)) => {
+                        self.server_rtts.insert(id, rtt);
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            if disconnected {
+                self.server_rtt_rx = None;
+                self.server_rtt_cancel = None;
+            }
+        }
+
+        if let Some(ref rx) = self.server_fastest_rx {
+            if let Ok((winner, ranked)) = rx.try_recv() {
+                self.server_fastest_rx = None;
+                for (id, ms) in &ranked {
+                    self.server_rtts.insert(id.clone(), Some(*ms));
+                }
+                let msg = if let Some((_, ms)) = ranked.first() {
+                    format!(
+                        "Fastest: {} ({ms:.1} ms across {} nodes)",
+                        winner.name,
+                        ranked.len()
+                    )
+                } else {
+                    format!("Fastest fallback: {} (probes unavailable)", winner.name)
+                };
+                self.apply_selected_server(winner.clone(), true);
+                let visible = self.filtered_servers_owned();
+                if let Some(pos) = visible.iter().position(|s| s.id == winner.id) {
+                    self.server_selected_idx = pos;
+                }
+                self.set_server_modal_msg(msg, false);
+            }
+        }
+
+        if let Some(ref rx) = self.server_form.probe_rx {
+            if let Ok((detected, rtt)) = rx.try_recv() {
+                self.server_form.probe_rx = None;
+                if self.server_form.kind_idx == 0 {
+                    self.server_form.kind_idx = match detected {
+                        ProviderKind::StaticHttp | ProviderKind::Cloudflare => 1,
+                        ProviderKind::LibreSpeed => 2,
+                        ProviderKind::Blip => 3,
+                    };
+                }
+                match rtt {
+                    Some(ms) => {
+                        self.server_form.probe_status = Some((
+                            format!("Reachable ({ms:.1} ms · {})", detected.label()),
+                            true,
+                        ));
+                    }
+                    None => {
+                        self.server_form.probe_status = Some((
+                            format!("Unreachable (detected kind: {})", detected.label()),
+                            false,
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some((_, _, at)) = self.server_modal_msg {
+            if at.elapsed() > Duration::from_secs(4) {
+                self.server_modal_msg = None;
             }
         }
 
@@ -1550,19 +1873,181 @@ impl BlipTuiApp {
             return false;
         }
 
-        if self.modal == ModalKind::Servers {
-            let filtered_len = filter_servers(&self.servers_catalog, &self.server_filter).len();
+        if self.modal == ModalKind::ServerForm {
             let is_ctrl = modifiers.contains(KeyModifiers::CONTROL);
             match code {
                 KeyCode::Esc => {
+                    self.server_form.probe_rx = None;
+                    self.modal = ModalKind::Servers;
+                }
+                KeyCode::Tab | KeyCode::Down => {
+                    self.server_form.field_idx = (self.server_form.field_idx + 1) % 6;
+                }
+                KeyCode::BackTab | KeyCode::Up => {
+                    self.server_form.field_idx = (self.server_form.field_idx + 5) % 6;
+                }
+                KeyCode::Left if self.server_form.field_idx == 2 => {
+                    self.server_form.kind_idx =
+                        (self.server_form.kind_idx + SERVER_FORM_KINDS.len() - 1)
+                            % SERVER_FORM_KINDS.len();
+                }
+                KeyCode::Right | KeyCode::Char(' ') if self.server_form.field_idx == 2 => {
+                    self.server_form.kind_idx =
+                        (self.server_form.kind_idx + 1) % SERVER_FORM_KINDS.len();
+                }
+                KeyCode::Char('t' | 'T') if is_ctrl => {
+                    let url = self.server_form.url.trim().to_string();
+                    if !(url.starts_with("https://") || url.starts_with("http://")) {
+                        self.server_form.error =
+                            Some("Enter an http:// or https:// URL before probing".to_string());
+                    } else if self.server_form.probe_rx.is_none() {
+                        self.server_form.error = None;
+                        self.server_form.probe_status =
+                            Some(("Probing server...".to_string(), true));
+                        let kind_str = self.server_form.kind_str().to_string();
+                        let token = {
+                            let t = self.server_form.token.trim();
+                            if t.is_empty() {
+                                None
+                            } else {
+                                Some(t.to_string())
+                            }
+                        };
+                        let up_url = {
+                            let u = self.server_form.up_url.trim();
+                            if u.is_empty() {
+                                None
+                            } else {
+                                Some(u.to_string())
+                            }
+                        };
+                        let (tx, rx) = mpsc::channel();
+                        self.server_form.probe_rx = Some(rx);
+                        std::thread::spawn(move || {
+                            let detected = match kind_str.as_str() {
+                                "http" => ProviderKind::StaticHttp,
+                                "librespeed" => ProviderKind::LibreSpeed,
+                                "blip" => ProviderKind::Blip,
+                                _ => detect_url_provider(
+                                    &url,
+                                    token.as_deref(),
+                                    Duration::from_secs(2),
+                                ),
+                            };
+                            let temp = CustomServerEntry {
+                                id: Some("probe".to_string()),
+                                name: "Probe".to_string(),
+                                country: "CUSTOM".to_string(),
+                                location: None,
+                                kind: Some(detected.label().to_string()),
+                                url: if detected == ProviderKind::StaticHttp {
+                                    None
+                                } else {
+                                    Some(url.clone())
+                                },
+                                down_url: if detected == ProviderKind::StaticHttp {
+                                    Some(url.clone())
+                                } else {
+                                    None
+                                },
+                                up_url,
+                                ping_url: None,
+                                token,
+                            };
+                            let rtt = custom_entries_to_specs(&[temp])
+                                .first()
+                                .and_then(|s| probe_server_rtt_ms(s, Duration::from_secs(2)));
+                            let _ = tx.send((detected, rtt));
+                        });
+                    }
+                }
+                KeyCode::Char('s' | 'S') if is_ctrl => {
+                    self.save_server_form();
+                }
+                KeyCode::Enter => {
+                    self.save_server_form();
+                }
+                KeyCode::Char('u' | 'U') if is_ctrl => {
+                    if let Some(buf) = self.server_form.active_text_mut() {
+                        buf.clear();
+                    }
+                }
+                KeyCode::Backspace => {
+                    if let Some(buf) = self.server_form.active_text_mut() {
+                        buf.pop();
+                    }
+                }
+                KeyCode::Char(c) if !c.is_control() && !is_ctrl => {
+                    if let Some(buf) = self.server_form.active_text_mut() {
+                        buf.push(c);
+                        self.server_form.error = None;
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        if self.modal == ModalKind::Servers {
+            let filtered = self.filtered_servers_owned();
+            let filtered_len = filtered.len();
+            let is_ctrl = modifiers.contains(KeyModifiers::CONTROL);
+
+            if self.server_filtering {
+                match code {
+                    KeyCode::Esc => {
+                        self.server_filter.clear();
+                        self.server_filtering = false;
+                        self.server_selected_idx = 0;
+                        self.server_scroll = 0;
+                    }
+                    KeyCode::Enter => {
+                        self.server_filtering = false;
+                    }
+                    KeyCode::Char('u' | 'U') if is_ctrl => {
+                        self.server_filter.clear();
+                        self.server_selected_idx = 0;
+                        self.server_scroll = 0;
+                    }
+                    KeyCode::Up => {
+                        if self.server_selected_idx > 0 {
+                            self.server_selected_idx -= 1;
+                        }
+                    }
+                    KeyCode::Down => {
+                        if self.server_selected_idx + 1 < filtered_len {
+                            self.server_selected_idx += 1;
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        self.server_filter.pop();
+                        self.server_selected_idx = 0;
+                        self.server_scroll = 0;
+                    }
+                    KeyCode::Char(c) if !c.is_control() && !is_ctrl => {
+                        self.server_filter.push(c);
+                        self.server_selected_idx = 0;
+                        self.server_scroll = 0;
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+
+            match code {
+                KeyCode::Esc => {
+                    self.stop_server_rtt_probes();
                     self.modal = ModalKind::None;
+                }
+                KeyCode::Char('/') => {
+                    self.server_filtering = true;
                 }
                 KeyCode::Char('u' | 'U') if is_ctrl => {
                     self.server_filter.clear();
                     self.server_selected_idx = 0;
                     self.server_scroll = 0;
                 }
-                KeyCode::Char('r' | 'R') if is_ctrl => {
+                KeyCode::Char('r' | 'R') => {
                     if self.servers_rx.is_none() {
                         let (srv_tx, srv_rx) = mpsc::channel();
                         let custom_bg = self.custom_servers.clone();
@@ -1574,14 +2059,17 @@ impl BlipTuiApp {
                             let _ = srv_tx.send(list);
                         });
                         self.servers_rx = Some(srv_rx);
+                        self.set_server_modal_msg("Refreshing catalog & RTT probes...", false);
+                    } else {
+                        self.start_server_rtt_probes(true);
                     }
                 }
-                KeyCode::Up => {
+                KeyCode::Up | KeyCode::Char('k') => {
                     if self.server_selected_idx > 0 {
                         self.server_selected_idx -= 1;
                     }
                 }
-                KeyCode::Down => {
+                KeyCode::Down | KeyCode::Char('j') => {
                     if self.server_selected_idx + 1 < filtered_len {
                         self.server_selected_idx += 1;
                     }
@@ -1604,24 +2092,130 @@ impl BlipTuiApp {
                         self.server_selected_idx = filtered_len - 1;
                     }
                 }
-                KeyCode::Backspace => {
-                    self.server_filter.pop();
-                    self.server_selected_idx = 0;
-                    self.server_scroll = 0;
-                }
-                KeyCode::Enter => {
-                    let picked = filter_servers(&self.servers_catalog, &self.server_filter)
-                        .get(self.server_selected_idx)
-                        .map(|s| (*s).clone());
-                    if let Some(srv) = picked {
-                        self.apply_selected_server(srv, true);
-                        self.modal = ModalKind::None;
+                KeyCode::Char('p' | 'P' | '*') => {
+                    if let Some(srv) = filtered.get(self.server_selected_idx) {
+                        let id = srv.id.clone();
+                        let name = srv.name.clone();
+                        let was_pinned = is_server_pinned(&self.pinned_servers, &id);
+                        if was_pinned {
+                            self.pinned_servers.retain(|p| !p.eq_ignore_ascii_case(&id));
+                        } else {
+                            self.pinned_servers.push(id.to_ascii_lowercase());
+                        }
+                        let _ = self.store.set_pref(
+                            "pinned_servers",
+                            &serialize_pinned_servers(&self.pinned_servers),
+                        );
+                        let new_list = self.filtered_servers_owned();
+                        if let Some(pos) = new_list.iter().position(|s| s.id == id) {
+                            self.server_selected_idx = pos;
+                        }
+                        let verb = if was_pinned { "Unpinned" } else { "Pinned" };
+                        self.set_server_modal_msg(format!("{verb} {name}"), false);
                     }
                 }
-                KeyCode::Char(c) if !c.is_control() && !is_ctrl => {
-                    self.server_filter.push(c);
+                KeyCode::Char('v' | 'V') => {
+                    self.server_trusted_only = !self.server_trusted_only;
                     self.server_selected_idx = 0;
                     self.server_scroll = 0;
+                    let label = if self.server_trusted_only {
+                        "View: Trusted only (verified + custom)"
+                    } else {
+                        "View: All servers (verified + custom + community)"
+                    };
+                    self.set_server_modal_msg(label, false);
+                    self.start_server_rtt_probes(false);
+                }
+                KeyCode::Char('f' | 'F') => {
+                    if self.server_fastest_rx.is_none() {
+                        let (tx, rx) = mpsc::channel();
+                        let catalog = self.servers_catalog.clone();
+                        let pinned = self.pinned_servers.clone();
+                        self.server_fastest_rx = Some(rx);
+                        self.set_server_modal_msg("Probing fastest verified servers...", false);
+                        std::thread::spawn(move || {
+                            let opts = FastestOptions {
+                                include_community: false,
+                                include_custom: false,
+                                pinned_ids: pinned,
+                            };
+                            let res = pick_fastest_server_with_options(&catalog, None, &opts);
+                            let _ = tx.send(res);
+                        });
+                    }
+                }
+                KeyCode::Char('a' | 'A') => {
+                    self.server_form.reset_new();
+                    self.modal = ModalKind::ServerForm;
+                }
+                KeyCode::Char('e' | 'E') => {
+                    if let Some(srv) = filtered.get(self.server_selected_idx) {
+                        if srv.trust == TrustTier::Custom {
+                            if let Some(entry) = self.find_custom_entry_for_id(&srv.id) {
+                                self.server_form.load_entry(&entry, srv.id.clone());
+                                self.modal = ModalKind::ServerForm;
+                            }
+                        } else {
+                            self.set_server_modal_msg(
+                                "Only custom servers can be edited (press [A] to add)",
+                                true,
+                            );
+                        }
+                    }
+                }
+                KeyCode::Char('d' | 'D') => {
+                    if let Some(srv) = filtered.get(self.server_selected_idx) {
+                        if srv.trust == TrustTier::Custom {
+                            let target_id = srv.id.clone();
+                            let target_name = srv.name.clone();
+                            match remove_custom_server(None, &target_id) {
+                                Ok((_, updated, true)) => {
+                                    self.custom_servers = updated;
+                                    self.rebuild_catalog_from_custom();
+                                    self.pinned_servers
+                                        .retain(|p| !p.eq_ignore_ascii_case(&target_id));
+                                    let _ = self.store.set_pref(
+                                        "pinned_servers",
+                                        &serialize_pinned_servers(&self.pinned_servers),
+                                    );
+                                    if self.server.id == target_id {
+                                        self.apply_selected_server(ServerSpec::cloudflare(), true);
+                                    }
+                                    self.server_selected_idx =
+                                        self.server_selected_idx.saturating_sub(1);
+                                    self.set_server_modal_msg(
+                                        format!("Removed custom server '{target_name}'"),
+                                        false,
+                                    );
+                                }
+                                Ok((_, _, false)) => {
+                                    self.set_server_modal_msg(
+                                        "Server not found in config.json",
+                                        true,
+                                    );
+                                }
+                                Err(e) => {
+                                    self.set_server_modal_msg(format!("Delete failed: {e}"), true);
+                                }
+                            }
+                        } else {
+                            self.set_server_modal_msg("Only custom servers can be deleted", true);
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    if !self.server_filter.is_empty() {
+                        self.server_filter.pop();
+                        self.server_selected_idx = 0;
+                        self.server_scroll = 0;
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(srv) = filtered.get(self.server_selected_idx).cloned() {
+                        self.apply_selected_server(srv, true);
+                        self.stop_server_rtt_probes();
+                        self.modal = ModalKind::None;
+                    }
                 }
                 _ => {}
             }
@@ -1753,13 +2347,15 @@ impl BlipTuiApp {
             KeyCode::Char('g' | 'G') => {
                 if !self.testing {
                     self.server_filter.clear();
+                    self.server_filtering = false;
                     self.server_scroll = 0;
-                    self.server_selected_idx = self
-                        .servers_catalog
+                    let visible = self.filtered_servers_owned();
+                    self.server_selected_idx = visible
                         .iter()
                         .position(|s| s.id == self.server.id)
                         .unwrap_or(0);
                     self.modal = ModalKind::Servers;
+                    self.start_server_rtt_probes(false);
                 }
             }
             KeyCode::Char('u' | 'U') => {
@@ -1986,6 +2582,7 @@ impl BlipTuiApp {
             ModalKind::Detail => self.render_detail_modal(f, area, &colors, border_type),
             ModalKind::Update => self.render_update_modal(f, area, &colors, border_type),
             ModalKind::Servers => self.render_servers_modal(f, area, &colors, border_type),
+            ModalKind::ServerForm => self.render_server_form_modal(f, area, &colors, border_type),
             ModalKind::Explain => self.render_explain_modal(f, area, &colors, border_type),
             ModalKind::Export => self.render_export_modal(f, area, &colors, border_type),
             ModalKind::ConfirmDelete => {
@@ -4847,7 +5444,12 @@ impl BlipTuiApp {
                         "o / O",
                         "Sort / reverse column",
                     ),
-                    pair("G", "Choose test server", "f / / / ^F", "Filter history"),
+                    pair(
+                        "G",
+                        "Server picker (RTT/pin/add)",
+                        "f / / / ^F",
+                        "Filter history",
+                    ),
                     pair("T", "Trends (Speed / Latency)", "E", "Export preview modal"),
                     pair("C", "Cycle color theme", "D", "Delete run (confirm)"),
                     pair(
@@ -5034,7 +5636,9 @@ impl BlipTuiApp {
                     Line::from(""),
                     Line::from(Span::styled("  CLI EQUIVALENTS", head_st)),
                     row("blip --bufferbloat", "Full bloat soak + gateway diagnosis (add --plan DOWN/UP)"),
-                    row("blip --fastest", "Probe up to 10 servers in parallel and pick lowest RTT"),
+                    row("blip --fastest", "Pick lowest-RTT verified server (opt-in --include-community)"),
+                    row("blip --list-servers", "List servers (--trusted-only, --ping, --server-add/--pin)"),
+                    row("blip --download-only", "Skip upload phase (auto on static HTTP without --up-url)"),
                     row("blip --history", "Print history table (--json, --privacy, --db <path>)"),
                     row("blip --ca-cert", "Trust custom PEM CA bundle (OS CAs trusted by default)"),
                     row("blip --doctor", "Check TLS, DNS, endpoints, SQLite, config & cache"),
@@ -5598,6 +6202,201 @@ impl BlipTuiApp {
         );
     }
 
+    fn save_server_form(&mut self) {
+        match self.server_form.build_entry(None) {
+            Ok(entry) => {
+                let saved_spec = custom_entries_to_specs(std::slice::from_ref(&entry))
+                    .into_iter()
+                    .next();
+                match upsert_custom_server(None, entry) {
+                    Ok((_, updated)) => {
+                        self.custom_servers = updated;
+                        self.rebuild_catalog_from_custom();
+                        self.server_form.probe_rx = None;
+                        self.modal = ModalKind::Servers;
+                        if let Some(spec) = saved_spec {
+                            let visible = self.filtered_servers_owned();
+                            if let Some(pos) = visible.iter().position(|s| s.id == spec.id) {
+                                self.server_selected_idx = pos;
+                            }
+                            self.server_rtts.remove(&spec.id);
+                            self.set_server_modal_msg(
+                                format!(
+                                    "Saved '{}' ({}) to ~/.blip/config.json",
+                                    spec.name,
+                                    spec.provider.label()
+                                ),
+                                false,
+                            );
+                        }
+                        self.start_server_rtt_probes(false);
+                    }
+                    Err(e) => {
+                        self.server_form.error = Some(e);
+                    }
+                }
+            }
+            Err(e) => {
+                self.server_form.error = Some(e);
+            }
+        }
+    }
+
+    fn render_server_form_modal(
+        &self,
+        f: &mut Frame,
+        area: Rect,
+        colors: &TuiColors,
+        border_type: BorderType,
+    ) {
+        let w = 74u16.min(area.width.saturating_sub(4));
+        let h = 17u16.min(area.height.saturating_sub(4));
+        let rect = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
+        f.render_widget(Clear, rect);
+
+        let title = if self.server_form.editing_id.is_some() {
+            " EDIT CUSTOM SERVER "
+        } else {
+            " ADD CUSTOM SERVER "
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(border_type)
+            .padding(Padding::new(2, 2, 1, 1))
+            .border_style(Style::default().fg(colors.accent))
+            .title(Span::styled(
+                title,
+                Style::default()
+                    .fg(colors.accent)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
+        if inner.height < 8 {
+            return;
+        }
+
+        let token_disp = if self.server_form.field_idx == 5 {
+            self.server_form.token.clone()
+        } else if self.server_form.token.is_empty() {
+            String::new()
+        } else {
+            "*".repeat(self.server_form.token.chars().count().min(16))
+        };
+
+        let fields: [(&str, String, &str); 6] = [
+            ("Name", self.server_form.name.clone(), "e.g. Home NAS"),
+            (
+                "URL",
+                self.server_form.url.clone(),
+                "https://... or http://10.0.0.5:8080",
+            ),
+            (
+                "Kind",
+                format!("< {} >", self.server_form.kind_str()),
+                "Space / Left / Right to cycle",
+            ),
+            (
+                "Country",
+                self.server_form.country.clone(),
+                "2-letter code or CUSTOM",
+            ),
+            (
+                "Upload URL",
+                self.server_form.up_url.clone(),
+                "optional (blank = download-only for http)",
+            ),
+            ("Auth Token", token_disp, "optional (Bearer / X-Blip-Token)"),
+        ];
+
+        for (idx, (label, val, hint)) in fields.iter().enumerate() {
+            let y = inner.y + idx as u16;
+            if y + 3 >= inner.y + inner.height {
+                break;
+            }
+            let focused = idx == self.server_form.field_idx;
+            let prefix = if focused {
+                to_ascii("▸ ")
+            } else {
+                "  ".to_string()
+            };
+            let label_st = if focused {
+                Style::default()
+                    .fg(colors.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(colors.muted)
+            };
+            let val_span = if val.is_empty() && !focused {
+                Span::styled(hint.to_string(), Style::default().fg(colors.muted))
+            } else if focused && idx != 2 {
+                Span::styled(
+                    format!("{val}_"),
+                    Style::default()
+                        .fg(colors.white)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::styled(
+                    val.clone(),
+                    Style::default().fg(if idx == 2 { colors.warn } else { colors.white }),
+                )
+            };
+            let mut spans = vec![
+                Span::styled(prefix, label_st),
+                Span::styled(format!("{label:<11}: "), label_st),
+                val_span,
+            ];
+            if focused && idx == 2 {
+                spans.push(Span::styled(
+                    format!("  ({hint})"),
+                    Style::default().fg(colors.muted),
+                ));
+            }
+            f.render_widget(
+                Paragraph::new(Line::from(spans)),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+        }
+
+        let status_y = inner.y + inner.height.saturating_sub(3);
+        if let Some(ref err) = self.server_form.error {
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    to_ascii(&format!("Error: {err}")),
+                    Style::default()
+                        .fg(colors.warn)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Rect::new(inner.x, status_y, inner.width, 1),
+            );
+        } else if let Some((ref msg, ok)) = self.server_form.probe_status {
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    to_ascii(&format!("Probe: {msg}")),
+                    Style::default().fg(if ok { colors.down } else { colors.warn }),
+                )),
+                Rect::new(inner.x, status_y, inner.width, 1),
+            );
+        } else {
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    "Saved atomically to ~/.blip/config.json (0600 perms)",
+                    Style::default().fg(colors.muted),
+                )),
+                Rect::new(inner.x, status_y, inner.width, 1),
+            );
+        }
+
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                to_ascii("Tab/↑↓ Field • Ctrl+T Test Probe • Enter/Ctrl+S Save • Esc Back"),
+                Style::default().fg(colors.muted),
+            )),
+            Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+        );
+    }
+
     fn render_servers_modal(
         &mut self,
         f: &mut Frame,
@@ -5605,18 +6404,23 @@ impl BlipTuiApp {
         colors: &TuiColors,
         border_type: BorderType,
     ) {
-        let w = 74u16.min(area.width.saturating_sub(4));
-        let h = 20u16.min(area.height.saturating_sub(4));
+        let w = 92u16.min(area.width.saturating_sub(4));
+        let h = 24u16.min(area.height.saturating_sub(4));
         let rect = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
         f.render_widget(Clear, rect);
 
+        let view_badge = if self.server_trusted_only {
+            " [TRUSTED] "
+        } else {
+            " [ALL] "
+        };
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(border_type)
             .padding(Padding::new(2, 2, 1, 1))
             .border_style(Style::default().fg(colors.accent))
             .title(Span::styled(
-                " SELECT SERVER / COUNTRY ",
+                format!(" SERVER PICKER{view_badge}"),
                 Style::default()
                     .fg(colors.accent)
                     .add_modifier(Modifier::BOLD),
@@ -5624,47 +6428,54 @@ impl BlipTuiApp {
         let inner = block.inner(rect);
         f.render_widget(block, rect);
 
-        if inner.height < 4 {
+        if inner.height < 6 {
             return;
         }
 
-        let filtered: Vec<ServerSpec> = filter_servers(&self.servers_catalog, &self.server_filter)
-            .into_iter()
-            .cloned()
-            .collect();
+        let filtered = self.filtered_servers_owned();
         if self.server_selected_idx >= filtered.len() && !filtered.is_empty() {
             self.server_selected_idx = filtered.len() - 1;
         }
 
-        let count_label = if self.servers_rx.is_some() {
-            format!("   ({} available · refreshing...)", filtered.len())
+        let activity = if self.server_fastest_rx.is_some() {
+            " · picking fastest..."
+        } else if self.servers_rx.is_some() {
+            " · refreshing..."
+        } else if self.server_rtt_rx.is_some() {
+            " · probing RTT..."
         } else {
-            format!("   ({} available)", filtered.len())
+            ""
+        };
+        let filter_disp = if self.server_filtering {
+            format!("{}_", self.server_filter)
+        } else if self.server_filter.is_empty() {
+            "press / to filter".to_string()
+        } else {
+            self.server_filter.clone()
         };
         let filter_line = Line::from(vec![
             Span::styled("Filter: ", Style::default().fg(colors.muted)),
             Span::styled(
-                format!("{}_", self.server_filter),
-                Style::default()
-                    .fg(colors.white)
-                    .add_modifier(Modifier::BOLD),
+                filter_disp,
+                if self.server_filtering || !self.server_filter.is_empty() {
+                    Style::default()
+                        .fg(colors.white)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(colors.muted)
+                },
             ),
-            Span::styled(to_ascii(&count_label), Style::default().fg(colors.muted)),
+            Span::styled(
+                to_ascii(&format!("   ({} shown{activity})", filtered.len())),
+                Style::default().fg(colors.muted),
+            ),
         ]);
         f.render_widget(
             Paragraph::new(filter_line),
             Rect::new(inner.x, inner.y, inner.width, 1),
         );
 
-        let selected_cross_up = filtered
-            .get(self.server_selected_idx)
-            .and_then(|s| s.cross_host_upload_host());
-        let reserved_bottom: u16 = if selected_cross_up.is_some() && inner.height >= 6 {
-            3
-        } else {
-            2
-        };
-        let list_h = inner.height.saturating_sub(reserved_bottom + 1) as usize;
+        let list_h = inner.height.saturating_sub(4) as usize;
         if self.server_selected_idx < self.server_scroll {
             self.server_scroll = self.server_selected_idx;
         } else if list_h > 0 && self.server_selected_idx >= self.server_scroll + list_h {
@@ -5674,7 +6485,7 @@ impl BlipTuiApp {
         if filtered.is_empty() && list_h > 0 {
             f.render_widget(
                 Paragraph::new(Span::styled(
-                    "No servers match that filter",
+                    "No servers match that filter (press [V] to toggle Trusted/All or Ctrl+U to clear)",
                     Style::default().fg(colors.muted),
                 )),
                 Rect::new(inner.x, inner.y + 2, inner.width, 1),
@@ -5689,6 +6500,7 @@ impl BlipTuiApp {
                 let actual_idx = self.server_scroll + vis_idx;
                 let selected = actual_idx == self.server_selected_idx;
                 let active = srv.id == self.server.id;
+                let pinned = is_server_pinned(&self.pinned_servers, &srv.id);
                 let prefix = if selected {
                     to_ascii("▸ ")
                 } else if active {
@@ -5696,6 +6508,7 @@ impl BlipTuiApp {
                 } else {
                     "  ".to_string()
                 };
+                let pin_col = if pinned { "* " } else { "  " };
 
                 let style_cell = |fg: ratatui::style::Color, bold: bool| -> Style {
                     let mut s = if selected {
@@ -5710,27 +6523,67 @@ impl BlipTuiApp {
                     s
                 };
 
-                let avail_w = (inner.width as usize).saturating_sub(20).max(12);
-                let name_col = if srv.name.chars().count() > avail_w {
-                    let ell = if use_unicode() { "…" } else { "." };
-                    let cut: String = srv.name.chars().take(avail_w.saturating_sub(1)).collect();
-                    format!("{cut}{ell}")
+                let trust_col = match srv.trust {
+                    TrustTier::Verified => colors.down,
+                    TrustTier::Custom => colors.accent,
+                    TrustTier::Community => colors.muted,
+                };
+
+                let (rtt_txt, rtt_fg) = match self.server_rtts.get(&srv.id) {
+                    Some(Some(ms)) => {
+                        let col = if *ms < 45.0 {
+                            colors.down
+                        } else if *ms < 150.0 {
+                            colors.warn
+                        } else {
+                            colors.muted
+                        };
+                        (format!("{ms:>5.1} ms  "), col)
+                    }
+                    Some(None) => (" offline  ".to_string(), colors.warn),
+                    None if self.server_rtt_rx.is_some() => {
+                        ("     ...  ".to_string(), colors.muted)
+                    }
+                    None => ("      --  ".to_string(), colors.muted),
+                };
+
+                let fixed_w = 2 + 2 + 8 + 11 + 10 + 10;
+                let avail_w = (inner.width as usize).saturating_sub(fixed_w).max(12);
+                let raw_name = if srv.is_download_only() {
+                    format!("{} [DL]", srv.name)
                 } else {
                     srv.name.clone()
                 };
+                let name_col = if raw_name.chars().count() > avail_w {
+                    let ell = if use_unicode() { "…" } else { "." };
+                    let cut: String = raw_name.chars().take(avail_w.saturating_sub(1)).collect();
+                    format!("{cut}{ell}")
+                } else {
+                    raw_name
+                };
+
                 let spans_data = [
                     (
                         prefix,
                         style_cell(if active { colors.down } else { colors.accent }, selected),
                     ),
+                    (pin_col.to_string(), style_cell(colors.warn, true)),
                     (
-                        format!("{:<4}  ", srv.country),
+                        format!("{:<6}  ", srv.country),
                         style_cell(colors.warn, true),
                     ),
                     (
-                        format!("{:<10}  ", srv.provider.label()),
+                        format!("{:<9}  ", srv.trust.label()),
+                        style_cell(trust_col, srv.trust == TrustTier::Custom),
+                    ),
+                    (
+                        format!(
+                            "{:<8}  ",
+                            srv.provider.label().chars().take(8).collect::<String>()
+                        ),
                         style_cell(colors.muted, false),
                     ),
+                    (rtt_txt, style_cell(rtt_fg, false)),
                     (name_col, style_cell(colors.white, selected)),
                 ];
                 let used: usize = spans_data.iter().map(|(s, _)| s.chars().count()).sum();
@@ -5751,21 +6604,49 @@ impl BlipTuiApp {
             }
         }
 
-        if let Some(ref up_host) = selected_cross_up {
-            if inner.height >= 6 {
-                f.render_widget(
-                    Paragraph::new(Span::styled(
-                        to_ascii(&format!("Note: static HTTP node — upload uses {up_host}")),
-                        Style::default().fg(colors.warn),
-                    )),
-                    Rect::new(inner.x, inner.y + inner.height - 2, inner.width, 1),
-                );
-            }
+        let note_y = inner.y + inner.height - 2;
+        if let Some((ref msg, is_err, _)) = self.server_modal_msg {
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    to_ascii(msg),
+                    Style::default().fg(if is_err { colors.warn } else { colors.down }),
+                )),
+                Rect::new(inner.x, note_y, inner.width, 1),
+            );
+        } else if let Some(sel) = filtered.get(self.server_selected_idx) {
+            let (note_txt, note_col) = if sel.is_download_only() {
+                (
+                    format!("{} · download-only (no upload URL configured)", sel.host),
+                    colors.warn,
+                )
+            } else if let Some(up_host) = sel.cross_host_upload_host() {
+                (
+                    format!("{} · upload uses cross-host fallback ({up_host})", sel.host),
+                    colors.warn,
+                )
+            } else {
+                (
+                    format!("{} · {} ({})", sel.id, sel.host, sel.location),
+                    colors.muted,
+                )
+            };
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    to_ascii(&note_txt),
+                    Style::default().fg(note_col),
+                )),
+                Rect::new(inner.x, note_y, inner.width, 1),
+            );
         }
 
+        let footer = if self.server_filtering {
+            "Type to filter • ↑/↓ Move • Enter Done filtering • Ctrl+U Clear • Esc Reset"
+        } else {
+            "/ Filter • Enter Apply • F Fastest • * Pin • V Trusted • A/E/D Custom • R Refresh • Esc"
+        };
         f.render_widget(
             Paragraph::new(Span::styled(
-                to_ascii("Type filter • ↑/↓/PgUp/Dn • Enter Apply • Ctrl+R Refresh • Esc"),
+                to_ascii(footer),
                 Style::default().fg(colors.muted),
             )),
             Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
@@ -5780,6 +6661,7 @@ pub fn run_tui(
     duration_override: Option<u64>,
     streams_override: Option<usize>,
     max_bytes_override: Option<u64>,
+    download_only: bool,
     privacy: bool,
     no_color: bool,
     theme: String,
@@ -5794,6 +6676,7 @@ pub fn run_tui(
         duration_override,
         streams_override,
         max_bytes_override,
+        download_only,
         privacy,
         no_color,
         theme,

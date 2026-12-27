@@ -7,6 +7,7 @@ use crate::theme::{normalize_theme_name, THEME_ORDER};
 
 pub const CONFIG_ENV: &str = "BLIP_CONFIG";
 pub const THEME_ENV: &str = "BLIP_THEME";
+pub const SERVER_TOKEN_ENV: &str = "BLIP_SERVER_TOKEN";
 pub const CONFIG_KEYS: [&str; 16] = [
     "size",
     "duration",
@@ -37,6 +38,7 @@ pub struct CustomServerEntry {
     pub ping_url: Option<String>,
     pub down_url: Option<String>,
     pub up_url: Option<String>,
+    pub token: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -456,9 +458,9 @@ fn parse_custom_server_entry(value: &Value, idx: usize) -> Result<CustomServerEn
     let location = opt_non_empty_str(obj, "location");
     let kind = opt_non_empty_str(obj, "type").map(|t| t.to_ascii_lowercase());
     if let Some(ref k) = kind {
-        if !matches!(k.as_str(), "http" | "statichttp" | "librespeed") {
+        if !matches!(k.as_str(), "http" | "statichttp" | "librespeed" | "blip") {
             return Err(format!(
-                "servers[{idx}].type must be 'librespeed' or 'http'"
+                "servers[{idx}].type must be 'librespeed', 'http', or 'blip'"
             ));
         }
     }
@@ -467,6 +469,7 @@ fn parse_custom_server_entry(value: &Value, idx: usize) -> Result<CustomServerEn
     let ping_url = opt_non_empty_str(obj, "ping_url");
     let down_url = opt_non_empty_str(obj, "down_url");
     let up_url = opt_non_empty_str(obj, "up_url");
+    let token = opt_non_empty_str(obj, "token");
 
     for (field, val) in [
         ("url", &url),
@@ -499,5 +502,186 @@ fn parse_custom_server_entry(value: &Value, idx: usize) -> Result<CustomServerEn
         ping_url,
         down_url,
         up_url,
+        token,
     })
+}
+
+fn custom_server_to_json(entry: &CustomServerEntry) -> Value {
+    let mut obj = serde_json::Map::new();
+    if let Some(ref id) = entry.id {
+        if !id.trim().is_empty() {
+            obj.insert("id".to_string(), Value::String(id.trim().to_string()));
+        }
+    }
+    obj.insert(
+        "name".to_string(),
+        Value::String(entry.name.trim().to_string()),
+    );
+    if !entry.country.trim().is_empty() {
+        obj.insert(
+            "country".to_string(),
+            Value::String(entry.country.trim().to_string()),
+        );
+    }
+    if let Some(ref loc) = entry.location {
+        if !loc.trim().is_empty() {
+            obj.insert(
+                "location".to_string(),
+                Value::String(loc.trim().to_string()),
+            );
+        }
+    }
+    if let Some(ref k) = entry.kind {
+        if !k.trim().is_empty() && !k.eq_ignore_ascii_case("auto") {
+            obj.insert(
+                "type".to_string(),
+                Value::String(k.trim().to_ascii_lowercase()),
+            );
+        }
+    }
+    if let Some(ref u) = entry.url {
+        obj.insert("url".to_string(), Value::String(u.trim().to_string()));
+    }
+    if let Some(ref p) = entry.ping_url {
+        obj.insert("ping_url".to_string(), Value::String(p.trim().to_string()));
+    }
+    if let Some(ref d) = entry.down_url {
+        obj.insert("down_url".to_string(), Value::String(d.trim().to_string()));
+    }
+    if let Some(ref up) = entry.up_url {
+        obj.insert("up_url".to_string(), Value::String(up.trim().to_string()));
+    }
+    if let Some(ref tok) = entry.token {
+        if !tok.trim().is_empty() {
+            obj.insert("token".to_string(), Value::String(tok.trim().to_string()));
+        }
+    }
+    Value::Object(obj)
+}
+
+/// Atomically persist the `servers` array inside `~/.blip/config.json` (preserving all other keys).
+pub fn save_custom_servers(
+    path: Option<&Path>,
+    servers: &[CustomServerEntry],
+) -> Result<PathBuf, String> {
+    let dest = path.map(Path::to_path_buf).unwrap_or_else(config_path);
+    let mut root = if dest.exists() {
+        let raw = std::fs::read_to_string(&dest)
+            .map_err(|e| format!("could not read {}: {e}", dest.display()))?;
+        if raw.trim().is_empty() {
+            serde_json::Map::new()
+        } else {
+            let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+                format!(
+                    "{} contains invalid JSON ({e}); refusing to overwrite",
+                    dest.display()
+                )
+            })?;
+            parsed
+                .as_object()
+                .cloned()
+                .ok_or_else(|| format!("{} must be a JSON object", dest.display()))?
+        }
+    } else {
+        serde_json::Map::new()
+    };
+
+    if servers.is_empty() {
+        root.remove("servers");
+    } else {
+        let arr: Vec<Value> = servers.iter().map(custom_server_to_json).collect();
+        root.insert("servers".to_string(), Value::Array(arr));
+    }
+
+    let pretty = serde_json::to_string_pretty(&Value::Object(root))
+        .map_err(|e| format!("failed to serialize config JSON: {e}"))?
+        + "\n";
+    crate::export::atomic_write_private_file(&dest, &pretty)
+        .map_err(|e| format!("could not write {}: {e}", dest.display()))?;
+    Ok(dest)
+}
+
+/// Add or update a custom server entry in `~/.blip/config.json` atomically.
+pub fn upsert_custom_server(
+    path: Option<&Path>,
+    entry: CustomServerEntry,
+) -> Result<(PathBuf, Vec<CustomServerEntry>), String> {
+    if entry.name.trim().is_empty() {
+        return Err("server name must not be empty".to_string());
+    }
+    let primary = entry
+        .down_url
+        .as_deref()
+        .or(entry.url.as_deref())
+        .unwrap_or("");
+    if !is_http_url(primary) {
+        return Err("server URL must start with https:// or http://".to_string());
+    }
+    for (field, val) in [
+        ("url", &entry.url),
+        ("ping_url", &entry.ping_url),
+        ("down_url", &entry.down_url),
+        ("up_url", &entry.up_url),
+    ] {
+        if let Some(u) = val {
+            if !is_http_url(u) {
+                return Err(format!("{field} must start with https:// or http://"));
+            }
+        }
+    }
+    let (cfg, _) = load_config(path);
+    let mut servers = cfg.servers;
+    let target_specs = crate::servers::custom_entries_to_specs(std::slice::from_ref(&entry));
+    let new_id = target_specs
+        .first()
+        .map(|s| s.id.clone())
+        .unwrap_or_default();
+
+    let mut replaced = false;
+    for existing in &mut servers {
+        let ex_id = crate::servers::custom_entries_to_specs(std::slice::from_ref(existing))
+            .first()
+            .map(|s| s.id.clone())
+            .unwrap_or_default();
+        if (!new_id.is_empty() && ex_id.eq_ignore_ascii_case(&new_id))
+            || existing.name.eq_ignore_ascii_case(&entry.name)
+        {
+            *existing = entry.clone();
+            replaced = true;
+            break;
+        }
+    }
+    if !replaced {
+        servers.push(entry);
+    }
+    let dest = save_custom_servers(path, &servers)?;
+    Ok((dest, servers))
+}
+
+/// Remove a custom server entry by ID or name from `~/.blip/config.json` atomically.
+pub fn remove_custom_server(
+    path: Option<&Path>,
+    id_or_name: &str,
+) -> Result<(PathBuf, Vec<CustomServerEntry>, bool), String> {
+    let q = id_or_name.trim();
+    if q.is_empty() {
+        return Err("server ID or name must not be empty".to_string());
+    }
+    let (cfg, _) = load_config(path);
+    let mut servers = cfg.servers;
+    let before = servers.len();
+    servers.retain(|existing| {
+        let ex_id = crate::servers::custom_entries_to_specs(std::slice::from_ref(existing))
+            .first()
+            .map(|s| s.id.clone())
+            .unwrap_or_default();
+        !(ex_id.eq_ignore_ascii_case(q) || existing.name.eq_ignore_ascii_case(q))
+    });
+    let removed = servers.len() < before;
+    let dest = if removed {
+        save_custom_servers(path, &servers)?
+    } else {
+        path.map(Path::to_path_buf).unwrap_or_else(config_path)
+    };
+    Ok((dest, servers, removed))
 }

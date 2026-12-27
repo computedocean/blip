@@ -21,6 +21,7 @@ pub enum ProviderKind {
     Cloudflare,
     LibreSpeed,
     StaticHttp,
+    Blip,
 }
 
 impl ProviderKind {
@@ -29,8 +30,91 @@ impl ProviderKind {
             ProviderKind::Cloudflare => "cloudflare",
             ProviderKind::LibreSpeed => "librespeed",
             ProviderKind::StaticHttp => "http",
+            ProviderKind::Blip => "blip",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TrustTier {
+    #[default]
+    Verified,
+    Community,
+    Custom,
+}
+
+impl TrustTier {
+    pub fn label(self) -> &'static str {
+        match self {
+            TrustTier::Verified => "verified",
+            TrustTier::Community => "community",
+            TrustTier::Custom => "custom",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServerKindHint {
+    #[default]
+    Auto,
+    Http,
+    LibreSpeed,
+    Blip,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ServerResolveOptions {
+    pub kind: ServerKindHint,
+    pub up_url: Option<String>,
+    pub ping_url: Option<String>,
+    pub token: Option<String>,
+    pub allow_network_probe: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FastestOptions {
+    pub include_community: bool,
+    pub include_custom: bool,
+    pub pinned_ids: Vec<String>,
+}
+
+pub fn apply_server_token(req: ureq::Request, token: Option<&str>) -> ureq::Request {
+    match token.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => req
+            .set("Authorization", &format!("Bearer {t}"))
+            .set("X-Blip-Token", t),
+        None => req,
+    }
+}
+
+pub fn parse_pinned_servers(raw: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(s) = raw else {
+        return out;
+    };
+    for part in s.split(',') {
+        let id = part.trim().to_ascii_lowercase();
+        if !id.is_empty() && !out.iter().any(|x| x == &id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+pub fn serialize_pinned_servers(ids: &[String]) -> String {
+    let mut dedup: Vec<String> = Vec::new();
+    for id in ids {
+        let norm = id.trim().to_ascii_lowercase();
+        if !norm.is_empty() && !dedup.iter().any(|x| x == &norm) {
+            dedup.push(norm);
+        }
+    }
+    dedup.join(",")
+}
+
+pub fn is_server_pinned(pinned_ids: &[String], id: &str) -> bool {
+    pinned_ids.iter().any(|p| p.eq_ignore_ascii_case(id))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,10 +124,14 @@ pub struct ServerSpec {
     pub country: String,
     pub location: String,
     pub provider: ProviderKind,
+    #[serde(default)]
+    pub trust: TrustTier,
     pub host: String,
     pub ping_url: String,
     pub down_url: String,
     pub up_url: String,
+    #[serde(skip_serializing, default)]
+    pub token: Option<String>,
 }
 
 impl ServerSpec {
@@ -54,15 +142,21 @@ impl ServerSpec {
             country: "AUTO".to_string(),
             location: "Nearest Edge (Anycast)".to_string(),
             provider: ProviderKind::Cloudflare,
+            trust: TrustTier::Verified,
             host: "speed.cloudflare.com".to_string(),
             ping_url: "https://speed.cloudflare.com/__down?bytes=0".to_string(),
             down_url: "https://speed.cloudflare.com/__down".to_string(),
             up_url: "https://speed.cloudflare.com/__up".to_string(),
+            token: None,
         }
     }
 
     pub fn is_cloudflare(&self) -> bool {
         self.provider == ProviderKind::Cloudflare
+    }
+
+    pub fn is_download_only(&self) -> bool {
+        self.up_url.trim().is_empty()
     }
 
     pub fn edge_label(&self) -> String {
@@ -82,6 +176,9 @@ impl ServerSpec {
     }
 
     pub fn cross_host_upload_host(&self) -> Option<String> {
+        if self.is_download_only() {
+            return None;
+        }
         let down_host = url_host(&self.down_url);
         let up_host = url_host(&self.up_url);
         if !down_host.is_empty() && !up_host.is_empty() && !down_host.eq_ignore_ascii_case(&up_host)
@@ -166,11 +263,13 @@ pub fn builtin_servers() -> Vec<ServerSpec> {
             country: country.to_string(),
             location: location.to_string(),
             provider: ProviderKind::StaticHttp,
+            trust: TrustTier::Verified,
             host: host.to_string(),
             // Root index has no nginx limit_req (unlike *.bin), keeping idle & loaded probes clean.
             ping_url: format!("https://{host}/"),
             down_url: format!("https://{host}/1GB.bin"),
             up_url: "https://speed.cloudflare.com/__up".to_string(),
+            token: None,
         });
     }
     out
@@ -437,10 +536,12 @@ pub fn parse_librespeed_json(raw: &str) -> Vec<ServerSpec> {
             country,
             location: name,
             provider: ProviderKind::LibreSpeed,
+            trust: TrustTier::Community,
             host,
             ping_url: format!("{base_trimmed}/{ping_rel}"),
             down_url: format!("{base_trimmed}/{dl_rel}"),
             up_url: format!("{base_trimmed}/{ul_rel}"),
+            token: None,
         });
     }
     out
@@ -629,7 +730,7 @@ pub(crate) fn url_host(url: &str) -> String {
     }
 }
 
-fn is_static_file_url(url: &str) -> bool {
+pub fn is_static_file_url(url: &str) -> bool {
     let path = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
@@ -637,10 +738,125 @@ fn is_static_file_url(url: &str) -> bool {
         .split_once('/')
         .map(|(_, p)| p)
         .unwrap_or("");
-    let clean = path.split('?').next().unwrap_or(path).to_ascii_lowercase();
-    [".bin", ".dat", ".img", ".iso", ".zip"]
-        .iter()
-        .any(|ext| clean.ends_with(ext))
+    let clean = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    if clean.is_empty() || clean.ends_with('/') {
+        return false;
+    }
+    [
+        ".bin", ".dat", ".img", ".iso", ".zip", ".whl", ".tar", ".gz", ".tgz", ".xz", ".zst",
+        ".bz2", ".dmg", ".pkg", ".deb", ".rpm", ".apk", ".exe", ".msi", ".7z", ".rar", ".mp4",
+        ".mkv", ".pdf", ".wasm", ".json", ".txt", ".csv", ".blob", ".test", ".zero",
+    ]
+    .iter()
+    .any(|ext| clean.ends_with(ext))
+}
+
+/// Smartly probe an ad-hoc URL to detect whether it hosts a `blip --serve` instance,
+/// a LibreSpeed backend, or a static HTTP file endpoint.
+pub fn detect_url_provider(url: &str, token: Option<&str>, timeout: Duration) -> ProviderKind {
+    if is_static_file_url(url) {
+        return ProviderKind::StaticHttp;
+    }
+    let base = url.trim().trim_end_matches('/');
+    let agent = crate::tls::agent_builder()
+        .timeout_connect(timeout)
+        .timeout_read(timeout)
+        .timeout_write(timeout)
+        .user_agent(&format!("blip/{VERSION}"))
+        .build();
+
+    // 1. Check native blip --serve capability handshake (GET /__blip)
+    let blip_url = format!("{base}/__blip");
+    if let Ok(resp) = apply_server_token(agent.get(&blip_url), token).call() {
+        if resp.status() == 200 {
+            if let Some(body) = read_bounded_string(resp.into_reader(), 4096) {
+                let lower = body.to_ascii_lowercase();
+                if lower.contains("\"blip\"") || lower.contains("service") && lower.contains("blip")
+                {
+                    return ProviderKind::Blip;
+                }
+            }
+        }
+    }
+
+    // 2. Check LibreSpeed empty.php probe (must be 200/204 with empty or tiny non-HTML body)
+    let ls_url = format!("{base}/empty.php");
+    if let Ok(resp) = apply_server_token(
+        agent.get(&ls_url).set("User-Agent", USER_AGENT_BROWSER),
+        token,
+    )
+    .call()
+    {
+        let status = resp.status();
+        if status == 200 || status == 204 {
+            let body = read_bounded_string(resp.into_reader(), 512).unwrap_or_default();
+            let trimmed = body.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            let looks_html = lower.contains("<html") || lower.contains("<!doctype");
+            if trimmed.len() <= 64 && !looks_html {
+                return ProviderKind::LibreSpeed;
+            }
+        }
+    }
+
+    // 3. Check direct static HTTP payload (Range: bytes=0-0 or HEAD)
+    let has_path = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url)
+        .split_once('/')
+        .map(|(_, p)| p.split(['?', '#']).next().unwrap_or("").trim_matches('/'))
+        .is_some_and(|p| !p.is_empty());
+
+    let range_resp = apply_server_token(
+        agent
+            .get(url)
+            .set("User-Agent", &format!("blip/{VERSION}"))
+            .set("Range", "bytes=0-0"),
+        token,
+    )
+    .call();
+    match range_resp {
+        Ok(resp) => {
+            let status = resp.status();
+            let ct = resp
+                .header("content-type")
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let _ = std::io::copy(&mut resp.into_reader().take(1024), &mut std::io::sink());
+            if status == 206 || has_path || (!ct.contains("text/html") && status == 200) {
+                return ProviderKind::StaticHttp;
+            }
+        }
+        Err(_) => {
+            if let Ok(resp) = apply_server_token(
+                agent
+                    .head(url)
+                    .set("User-Agent", &format!("blip/{VERSION}")),
+                token,
+            )
+            .call()
+            {
+                let ct = resp
+                    .header("content-type")
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if has_path || (!ct.contains("text/html") && resp.status() == 200) {
+                    return ProviderKind::StaticHttp;
+                }
+            }
+        }
+    }
+
+    if has_path {
+        ProviderKind::StaticHttp
+    } else {
+        ProviderKind::LibreSpeed
+    }
 }
 
 pub fn custom_entries_to_specs(entries: &[CustomServerEntry]) -> Vec<ServerSpec> {
@@ -674,47 +890,71 @@ pub fn custom_entries_to_specs(entries: &[CustomServerEntry]) -> Vec<ServerSpec>
         let provider = match entry.kind.as_deref() {
             Some("http") | Some("statichttp") => ProviderKind::StaticHttp,
             Some("librespeed") => ProviderKind::LibreSpeed,
+            Some("blip") => ProviderKind::Blip,
             _ if entry.down_url.is_some() => ProviderKind::StaticHttp,
             _ if is_static_file_url(primary_url) => ProviderKind::StaticHttp,
             _ => ProviderKind::LibreSpeed,
         };
 
-        let (ping_url, down_url, up_url) = if provider == ProviderKind::LibreSpeed {
-            let base = entry
-                .url
-                .as_deref()
-                .or(entry.down_url.as_deref())
-                .unwrap_or("")
-                .trim_end_matches('/');
-            (
-                entry
-                    .ping_url
-                    .clone()
-                    .unwrap_or_else(|| format!("{base}/empty.php")),
-                entry
+        let (ping_url, down_url, up_url) = match provider {
+            ProviderKind::Blip => {
+                let base = entry
+                    .url
+                    .as_deref()
+                    .or(entry.down_url.as_deref())
+                    .unwrap_or("")
+                    .trim_end_matches('/');
+                (
+                    entry
+                        .ping_url
+                        .clone()
+                        .unwrap_or_else(|| format!("{base}/__ping")),
+                    entry
+                        .down_url
+                        .clone()
+                        .unwrap_or_else(|| format!("{base}/__down")),
+                    entry
+                        .up_url
+                        .clone()
+                        .unwrap_or_else(|| format!("{base}/__up")),
+                )
+            }
+            ProviderKind::LibreSpeed => {
+                let base = entry
+                    .url
+                    .as_deref()
+                    .or(entry.down_url.as_deref())
+                    .unwrap_or("")
+                    .trim_end_matches('/');
+                (
+                    entry
+                        .ping_url
+                        .clone()
+                        .unwrap_or_else(|| format!("{base}/empty.php")),
+                    entry
+                        .down_url
+                        .clone()
+                        .unwrap_or_else(|| format!("{base}/garbage.php")),
+                    entry
+                        .up_url
+                        .clone()
+                        .unwrap_or_else(|| format!("{base}/empty.php")),
+                )
+            }
+            ProviderKind::StaticHttp | ProviderKind::Cloudflare => {
+                let dl = entry
                     .down_url
-                    .clone()
-                    .unwrap_or_else(|| format!("{base}/garbage.php")),
-                entry
-                    .up_url
-                    .clone()
-                    .unwrap_or_else(|| format!("{base}/empty.php")),
-            )
-        } else {
-            let dl = entry
-                .down_url
-                .as_deref()
-                .or(entry.url.as_deref())
-                .unwrap_or("")
-                .to_string();
-            (
-                entry.ping_url.clone().unwrap_or_else(|| dl.clone()),
-                dl,
-                entry
-                    .up_url
-                    .clone()
-                    .unwrap_or_else(|| "https://postman-echo.com/post".to_string()),
-            )
+                    .as_deref()
+                    .or(entry.url.as_deref())
+                    .unwrap_or("")
+                    .to_string();
+                (
+                    entry.ping_url.clone().unwrap_or_else(|| dl.clone()),
+                    dl,
+                    // Static HTTP servers without an explicit up_url cleanly run download-only.
+                    entry.up_url.clone().unwrap_or_default(),
+                )
+            }
         };
 
         out.push(ServerSpec {
@@ -723,10 +963,12 @@ pub fn custom_entries_to_specs(entries: &[CustomServerEntry]) -> Vec<ServerSpec>
             country,
             location,
             provider,
+            trust: TrustTier::Custom,
             host,
             ping_url,
             down_url,
             up_url,
+            token: entry.token.clone(),
         });
     }
     out
@@ -832,8 +1074,38 @@ pub fn filter_servers<'a>(catalog: &'a [ServerSpec], query: &str) -> Vec<&'a Ser
                     .is_some_and(|cc| s.country.eq_ignore_ascii_case(cc))
                 || s.location.to_ascii_lowercase().contains(&q)
                 || s.host.to_ascii_lowercase().contains(&q)
+                || s.trust.label().contains(&q)
+                || s.provider.label().contains(&q)
         })
         .collect()
+}
+
+/// Filter by text query and optional trusted-only mode, placing pinned servers first
+/// followed by verified + custom servers, then community servers.
+pub fn filter_and_sort_servers<'a>(
+    catalog: &'a [ServerSpec],
+    query: &str,
+    pinned_ids: &[String],
+    trusted_only: bool,
+) -> Vec<&'a ServerSpec> {
+    let mut list: Vec<&'a ServerSpec> = filter_servers(catalog, query)
+        .into_iter()
+        .filter(|s| !trusted_only || s.trust != TrustTier::Community)
+        .collect();
+    list.sort_by_key(|s| {
+        let pinned_rank = pinned_ids
+            .iter()
+            .position(|p| p.eq_ignore_ascii_case(&s.id))
+            .map(|idx| (0u8, idx))
+            .unwrap_or((1u8, usize::MAX));
+        let trust_rank = match s.trust {
+            TrustTier::Custom => 0u8,
+            TrustTier::Verified => 1u8,
+            TrustTier::Community => 2u8,
+        };
+        (pinned_rank, trust_rank)
+    });
+    list
 }
 
 pub fn resolve_server(
@@ -841,6 +1113,39 @@ pub fn resolve_server(
     country_arg: Option<&str>,
     catalog: &[ServerSpec],
 ) -> Result<ServerSpec, String> {
+    resolve_server_with_options(
+        server_arg,
+        country_arg,
+        catalog,
+        &ServerResolveOptions::default(),
+    )
+}
+
+pub fn resolve_server_with_options(
+    server_arg: Option<&str>,
+    country_arg: Option<&str>,
+    catalog: &[ServerSpec],
+    opts: &ServerResolveOptions,
+) -> Result<ServerSpec, String> {
+    let apply_overrides = |mut srv: ServerSpec| -> ServerSpec {
+        if let Some(ref up) = opts.up_url {
+            if !up.trim().is_empty() {
+                srv.up_url = up.trim().to_string();
+            }
+        }
+        if let Some(ref ping) = opts.ping_url {
+            if !ping.trim().is_empty() {
+                srv.ping_url = ping.trim().to_string();
+            }
+        }
+        if let Some(ref tok) = opts.token {
+            if !tok.trim().is_empty() {
+                srv.token = Some(tok.trim().to_string());
+            }
+        }
+        srv
+    };
+
     if let Some(raw) = server_arg {
         let q = raw.trim();
         if q.starts_with("https://") || q.starts_with("http://") {
@@ -849,30 +1154,67 @@ pub fn resolve_server(
                 .and_then(normalize_country_input)
                 .or_else(|| country_arg.map(|c| c.trim().to_ascii_uppercase()))
                 .unwrap_or_else(|| "CUSTOM".to_string());
-            if is_static_file_url(q) {
-                return Ok(ServerSpec {
-                    id: host.clone(),
-                    name: format!("Custom ({host})"),
-                    country,
-                    location: host.clone(),
-                    provider: ProviderKind::StaticHttp,
-                    host,
-                    ping_url: q.to_string(),
-                    down_url: q.to_string(),
-                    up_url: "https://postman-echo.com/post".to_string(),
-                });
-            }
+
+            let provider = match opts.kind {
+                ServerKindHint::Http => ProviderKind::StaticHttp,
+                ServerKindHint::LibreSpeed => ProviderKind::LibreSpeed,
+                ServerKindHint::Blip => ProviderKind::Blip,
+                ServerKindHint::Auto => {
+                    if is_static_file_url(q) {
+                        ProviderKind::StaticHttp
+                    } else if opts.allow_network_probe {
+                        detect_url_provider(q, opts.token.as_deref(), Duration::from_secs(2))
+                    } else {
+                        ProviderKind::LibreSpeed
+                    }
+                }
+            };
+
             let base = q.trim_end_matches('/');
+            let (ping_url, down_url, up_url) = match provider {
+                ProviderKind::Blip => (
+                    opts.ping_url
+                        .clone()
+                        .unwrap_or_else(|| format!("{base}/__ping")),
+                    format!("{base}/__down"),
+                    opts.up_url
+                        .clone()
+                        .unwrap_or_else(|| format!("{base}/__up")),
+                ),
+                ProviderKind::LibreSpeed => (
+                    opts.ping_url
+                        .clone()
+                        .unwrap_or_else(|| format!("{base}/empty.php")),
+                    format!("{base}/garbage.php"),
+                    opts.up_url
+                        .clone()
+                        .unwrap_or_else(|| format!("{base}/empty.php")),
+                ),
+                ProviderKind::StaticHttp | ProviderKind::Cloudflare => (
+                    opts.ping_url.clone().unwrap_or_else(|| q.to_string()),
+                    q.to_string(),
+                    // Static HTTP URLs without an explicit --up-url run clean download-only.
+                    opts.up_url.clone().unwrap_or_default(),
+                ),
+            };
+
             return Ok(ServerSpec {
                 id: host.clone(),
                 name: format!("Custom ({host})"),
                 country,
                 location: host.clone(),
-                provider: ProviderKind::LibreSpeed,
+                provider,
+                trust: TrustTier::Custom,
                 host,
-                ping_url: format!("{base}/empty.php"),
-                down_url: format!("{base}/garbage.php"),
-                up_url: format!("{base}/empty.php"),
+                ping_url,
+                down_url,
+                up_url,
+                token: opts
+                    .token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(ToString::to_string),
             });
         }
 
@@ -885,13 +1227,13 @@ pub fn resolve_server(
                 || s.host.to_ascii_lowercase() == q_lower
                 || s.name.to_ascii_lowercase() == q_lower
         }) {
-            return Ok(exact.clone());
+            return Ok(apply_overrides(exact.clone()));
         }
         if let Some(partial) = catalog.iter().find(|s| {
             s.name.to_ascii_lowercase().contains(&q_lower)
                 || s.host.to_ascii_lowercase().contains(&q_lower)
         }) {
-            return Ok(partial.clone());
+            return Ok(apply_overrides(partial.clone()));
         }
         return Err(format!(
             "unknown server '{q}' (run `blip --list-servers` to see available servers)"
@@ -904,14 +1246,14 @@ pub fn resolve_server(
             .iter()
             .find(|s| s.country.eq_ignore_ascii_case(&target))
         {
-            return Ok(matched.clone());
+            return Ok(apply_overrides(matched.clone()));
         }
         return Err(format!(
             "no server found for country '{cc}' (run `blip --list-servers` to see available countries)"
         ));
     }
 
-    Ok(ServerSpec::cloudflare())
+    Ok(apply_overrides(ServerSpec::cloudflare()))
 }
 
 /// Probe a single server's HTTP RTT (ms) with 1 warmup request (reusing keep-alive TLS)
@@ -935,6 +1277,9 @@ pub fn probe_server_rtt_ms(server: &ServerSpec, timeout: Duration) -> Option<f64
             ProviderKind::LibreSpeed => agent
                 .get(&server.ping_url)
                 .set("User-Agent", USER_AGENT_BROWSER),
+            ProviderKind::Blip => agent
+                .get(&server.ping_url)
+                .set("User-Agent", &format!("blip/{VERSION}")),
             ProviderKind::StaticHttp if use_head => agent
                 .head(&server.ping_url)
                 .set("User-Agent", &format!("blip/{VERSION}")),
@@ -943,7 +1288,9 @@ pub fn probe_server_rtt_ms(server: &ServerSpec, timeout: Duration) -> Option<f64
                 .set("User-Agent", &format!("blip/{VERSION}"))
                 .set("Range", "bytes=0-0"),
         };
-        req.call().map_err(Box::new)
+        apply_server_token(req, server.token.as_deref())
+            .call()
+            .map_err(Box::new)
     };
 
     let mut use_head = false;
@@ -971,41 +1318,153 @@ pub fn probe_server_rtt_ms(server: &ServerSpec, timeout: Duration) -> Option<f64
         Some(srv) if srv >= 0.0 && srv < raw_ms => (raw_ms - srv).max(0.1),
         _ => raw_ms,
     };
-    Some(ms)
+    Some((ms * 10.0).round() / 10.0)
 }
 
-/// Probe up to 10 candidate servers in parallel (optionally filtered by country)
-/// and return the lowest-RTT healthy server along with ranked `(id, rtt_ms)` probes.
+/// Probe a list of servers concurrently using a bounded worker pool and return `(id, Option<rtt_ms>)`.
+pub fn probe_servers_rtt_batch(
+    servers: &[ServerSpec],
+    timeout: Duration,
+    max_concurrency: usize,
+) -> std::collections::HashMap<String, Option<f64>> {
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::{Arc, Mutex};
+
+    let mut out = HashMap::new();
+    if servers.is_empty() {
+        return out;
+    }
+    let queue: Arc<Mutex<VecDeque<ServerSpec>>> =
+        Arc::new(Mutex::new(servers.iter().cloned().collect()));
+    let results: Arc<Mutex<HashMap<String, Option<f64>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let workers = max_concurrency.clamp(1, servers.len().min(12));
+
+    let mut handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let q = queue.clone();
+        let res = results.clone();
+        handles.push(std::thread::spawn(move || loop {
+            let next = { q.lock().unwrap().pop_front() };
+            let Some(srv) = next else {
+                break;
+            };
+            let rtt = probe_server_rtt_ms(&srv, timeout);
+            res.lock().unwrap().insert(srv.id, rtt);
+        }));
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+    std::mem::swap(&mut out, &mut *results.lock().unwrap());
+    out
+}
+
+/// Spawn a bounded worker pool that streams `(server_id, Option<rtt_ms>)` probes as they complete.
+pub fn spawn_server_rtt_probes(
+    servers: Vec<ServerSpec>,
+    timeout: Duration,
+    max_concurrency: usize,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::sync::mpsc::Receiver<(String, Option<f64>)> {
+    use std::collections::VecDeque;
+    use std::sync::atomic::Ordering;
+    use std::sync::{mpsc, Arc, Mutex};
+
+    let (tx, rx) = mpsc::channel();
+    if servers.is_empty() {
+        return rx;
+    }
+    let queue: Arc<Mutex<VecDeque<ServerSpec>>> = Arc::new(Mutex::new(servers.into()));
+    let workers = max_concurrency.clamp(1, 8);
+    for _ in 0..workers {
+        let q = queue.clone();
+        let tx_w = tx.clone();
+        let cancel_w = cancel.clone();
+        std::thread::spawn(move || loop {
+            if cancel_w.load(Ordering::Relaxed) {
+                break;
+            }
+            let next = { q.lock().unwrap().pop_front() };
+            let Some(srv) = next else {
+                break;
+            };
+            let rtt = probe_server_rtt_ms(&srv, timeout);
+            if cancel_w.load(Ordering::Relaxed) || tx_w.send((srv.id, rtt)).is_err() {
+                break;
+            }
+        });
+    }
+    rx
+}
+
+#[cfg(test)]
 pub fn pick_fastest_server(
     catalog: &[ServerSpec],
     country_filter: Option<&str>,
 ) -> (ServerSpec, Vec<(String, f64)>) {
-    const MAX_CANDIDATES: usize = 10;
+    pick_fastest_server_with_options(
+        catalog,
+        country_filter,
+        &FastestOptions {
+            include_community: true,
+            include_custom: true,
+            pinned_ids: Vec::new(),
+        },
+    )
+}
+
+/// Probe up to 12 candidate servers in parallel honoring trust tier & pin filters.
+/// Defaults to `verified`-only unless `include_community` / `include_custom` are enabled.
+pub fn pick_fastest_server_with_options(
+    catalog: &[ServerSpec],
+    country_filter: Option<&str>,
+    opts: &FastestOptions,
+) -> (ServerSpec, Vec<(String, f64)>) {
+    const MAX_CANDIDATES: usize = 12;
+
+    let eligible: Vec<&ServerSpec> = catalog
+        .iter()
+        .filter(|s| match s.trust {
+            TrustTier::Verified => true,
+            TrustTier::Custom => opts.include_custom,
+            TrustTier::Community => opts.include_community,
+        })
+        .collect();
 
     let mut candidates: Vec<ServerSpec> = Vec::new();
+    let push_unique = |list: &mut Vec<ServerSpec>, srv: &ServerSpec| {
+        if list.len() < MAX_CANDIDATES && !list.iter().any(|c| c.id == srv.id) {
+            list.push(srv.clone());
+        }
+    };
+
     if let Some(cc) = country_filter {
         let target = normalize_country_input(cc).unwrap_or_else(|| cc.trim().to_ascii_uppercase());
-        for s in catalog {
+        // Pinned matching-country servers first
+        for s in &eligible {
+            if s.country.eq_ignore_ascii_case(&target) && is_server_pinned(&opts.pinned_ids, &s.id)
+            {
+                push_unique(&mut candidates, s);
+            }
+        }
+        for s in &eligible {
             if s.country.eq_ignore_ascii_case(&target) {
-                candidates.push(s.clone());
-                if candidates.len() >= MAX_CANDIDATES {
-                    break;
-                }
+                push_unique(&mut candidates, s);
             }
         }
     }
     if candidates.is_empty() {
-        // Always include Cloudflare first when present, then diverse built-ins and LibreSpeed nodes.
-        if let Some(cf) = catalog.iter().find(|s| s.is_cloudflare()) {
-            candidates.push(cf.clone());
+        // Cloudflare first, then pinned eligible nodes, then remaining eligible nodes.
+        if let Some(cf) = eligible.iter().find(|s| s.is_cloudflare()) {
+            push_unique(&mut candidates, cf);
         }
-        for s in catalog {
-            if candidates.len() >= MAX_CANDIDATES {
-                break;
+        for s in &eligible {
+            if is_server_pinned(&opts.pinned_ids, &s.id) {
+                push_unique(&mut candidates, s);
             }
-            if !candidates.iter().any(|c| c.id == s.id) {
-                candidates.push(s.clone());
-            }
+        }
+        for s in &eligible {
+            push_unique(&mut candidates, s);
         }
     }
     if candidates.is_empty() {
