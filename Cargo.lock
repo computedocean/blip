@@ -114,6 +114,7 @@ dependencies = [
  "ctrlc",
  "dirs",
  "ratatui",
+ "ring",
  "rusqlite",
  "rustls",
  "rustls-native-certs",

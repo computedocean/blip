@@ -26,12 +26,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Stage Pages site
+      - name: Stage Pages site (benchmarks + signed registry)
         run: |
-          mkdir -p _site/benchmarks
+          mkdir -p _site/benchmarks _site/registry
           cp docs/benchmarks/index.html _site/benchmarks/index.html
           cp docs/benchmarks/index.html _site/index.html
           cp benchmarks/public/releases.json _site/benchmarks/releases.json
+          if curl -fsSL --max-time 10 "https://picogeeks.github.io/blip/registry/servers.json" -o _site/registry/servers.json \
+            && curl -fsSL --max-time 10 "https://picogeeks.github.io/blip/registry/servers.json.sig" -o _site/registry/servers.json.sig; then
+            echo "Preserved live signed server registry from GitHub Pages"
+          else
+            cp docs/registry/servers.json _site/registry/servers.json
+            cp docs/registry/servers.json.sig _site/registry/servers.json.sig
+            echo "Seeded Pages registry from checked-in docs/registry baseline"
+          fi
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

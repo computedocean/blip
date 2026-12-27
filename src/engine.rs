@@ -16,7 +16,9 @@ use crate::constants::{
     parse_colo_info, read_bounded_string, strip_terminal_escapes, USER_AGENT_BROWSER, VERSION,
     VPN_PREFIXES,
 };
-use crate::servers::{apply_server_token, ProviderKind, ServerSpec, TrustTier};
+use crate::servers::{
+    apply_server_token, validate_remote_server_ssrf, ProviderKind, ServerSpec, TrustTier,
+};
 
 const MAX_META_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_UPLOAD_RESP_DRAIN_BYTES: u64 = 256 * 1024;
@@ -105,6 +107,7 @@ pub struct RunnerState {
     pub isp: String,
     pub asn: String,
     pub location: String,
+    pub user_country: String,
     pub ip: String,
     pub colo_code: String,
     pub colo_display: String,
@@ -137,6 +140,7 @@ impl Default for RunnerState {
             isp: "Detecting ISP...".to_string(),
             asn: String::new(),
             location: "Detecting location...".to_string(),
+            user_country: String::new(),
             ip: "...".to_string(),
             colo_code: "--".to_string(),
             colo_display: "Detecting...".to_string(),
@@ -344,6 +348,12 @@ impl SpeedTestRunner {
                         } else {
                             loc_parts.join(", ")
                         };
+                        let country_cc = data
+                            .get("country")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_ascii_uppercase())
+                            .filter(|s| s.len() == 2 && s.chars().all(|c| c.is_ascii_alphabetic()))
+                            .unwrap_or_default();
                         let (colo_code, colo_disp) = parse_colo_info(data.get("colo"));
                         let ip = data
                             .get("clientIp")
@@ -355,6 +365,9 @@ impl SpeedTestRunner {
                         st.isp = strip_terminal_escapes(&isp, false).trim().to_string();
                         st.asn = strip_terminal_escapes(&asn_str, false).trim().to_string();
                         st.location = strip_terminal_escapes(&location, false).trim().to_string();
+                        if !country_cc.is_empty() {
+                            st.user_country = country_cc;
+                        }
                         st.ip = strip_terminal_escapes(&ip, false).trim().to_string();
                         let colo_code =
                             strip_terminal_escapes(&colo_code, false).trim().to_string();
@@ -411,10 +424,19 @@ impl SpeedTestRunner {
                             .unwrap_or("Unknown")
                             .to_string();
 
+                        let country_cc = data
+                            .get("country")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_ascii_uppercase())
+                            .filter(|s| s.len() == 2 && s.chars().all(|c| c.is_ascii_alphabetic()))
+                            .unwrap_or_default();
                         let mut st = self.state.lock().unwrap();
                         st.isp = strip_terminal_escapes(&isp, false).trim().to_string();
                         st.asn = strip_terminal_escapes(&asn_str, false).trim().to_string();
                         st.location = strip_terminal_escapes(&location, false).trim().to_string();
+                        if !country_cc.is_empty() {
+                            st.user_country = country_cc;
+                        }
                         st.ip = strip_terminal_escapes(&ip, false).trim().to_string();
                         st.cf_colo_code = colo_code.clone();
                         st.cf_colo_display = colo_disp.clone();
@@ -434,6 +456,23 @@ impl SpeedTestRunner {
             st.isp = "Unavailable".to_string();
             st.location = "Unknown".to_string();
         }
+    }
+
+    /// Lightweight country-code lookup via Cloudflare `/meta` for geo-aware `--fastest` shortlisting.
+    pub fn fetch_user_country_code() -> Option<String> {
+        let agent = Self::build_agent(3);
+        let resp = Self::apply_browser_headers(agent.get("https://speed.cloudflare.com/meta"))
+            .call()
+            .ok()?;
+        if resp.status() != 200 {
+            return None;
+        }
+        let raw = read_bounded_string(resp.into_reader(), MAX_META_RESPONSE_BYTES)?;
+        let data: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        data.get("country")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| s.len() == 2 && s.chars().all(|c| c.is_ascii_alphabetic()))
     }
 
     #[allow(dead_code)]
@@ -471,6 +510,7 @@ impl SpeedTestRunner {
                         id: "hetzner-nbg1".to_string(),
                         name: "Hetzner Nuremberg (Fallback)".to_string(),
                         country: "DE".to_string(),
+                        continent: Some("EU".to_string()),
                         location: "Nuremberg, DE".to_string(),
                         provider: ProviderKind::StaticHttp,
                         trust: TrustTier::Verified,
@@ -478,6 +518,7 @@ impl SpeedTestRunner {
                         ping_url: "https://nbg1-speed.hetzner.com/".to_string(),
                         down_url: "https://nbg1-speed.hetzner.com/1GB.bin".to_string(),
                         up_url: "https://postman-echo.com/post".to_string(),
+                        capacity: Some("10G".to_string()),
                         token: None,
                     };
                     self.run_server_test(&fallback, opts)
@@ -494,6 +535,9 @@ impl SpeedTestRunner {
         server: &ServerSpec,
         opts: TestOptions,
     ) -> Result<TestResult, TestError> {
+        if let Err(reason) = validate_remote_server_ssrf(server) {
+            return Err(TestError::Other(reason));
+        }
         let agent = Self::build_agent(8);
         {
             let mut st = self.state.lock().unwrap();

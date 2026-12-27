@@ -23,7 +23,7 @@ use crate::cli::{
 use crate::config::{load_config, resolve_settings, CliOverrides, SERVER_TOKEN_ENV, THEME_ENV};
 use crate::constants::{set_unicode, size_preset_for_mb};
 use crate::doctor::run_doctor;
-use crate::engine::parse_plan_speeds;
+use crate::engine::{parse_plan_speeds, SpeedTestRunner};
 use crate::export::ExportFormat;
 use crate::history::HistoryStore;
 use crate::servers::{
@@ -237,6 +237,7 @@ fn main() {
             args.up_url.as_deref(),
             args.ping_url.as_deref(),
             effective_server_token.as_deref(),
+            args.server_capacity.as_deref(),
             !args.offline,
             as_json,
             settings.no_color,
@@ -319,10 +320,16 @@ fn main() {
             let cache = default_servers_cache_path();
             let catalog = load_server_catalog_with_custom(&cache, !args.offline, &config.servers);
             let pinned_ids = load_pinned_ids();
+            let user_country = if settings.country.is_none() && !args.offline {
+                SpeedTestRunner::fetch_user_country_code()
+            } else {
+                None
+            };
             let opts = FastestOptions {
                 include_community: args.include_community,
                 include_custom: args.include_custom,
                 pinned_ids,
+                user_country,
             };
             let (winner, ranked) =
                 pick_fastest_server_with_options(&catalog, settings.country.as_deref(), &opts);

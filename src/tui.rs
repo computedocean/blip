@@ -96,6 +96,7 @@ const SERVER_FORM_KINDS: [&str; 4] = ["auto", "http", "librespeed", "blip"];
 #[derive(Default)]
 struct ServerFormState {
     editing_id: Option<String>,
+    editing_capacity: Option<String>,
     field_idx: usize,
     name: String,
     url: String,
@@ -116,6 +117,7 @@ impl ServerFormState {
     fn load_entry(&mut self, entry: &CustomServerEntry, resolved_id: String) {
         self.reset_new();
         self.editing_id = Some(resolved_id);
+        self.editing_capacity = entry.capacity.clone();
         self.name = entry.name.clone();
         self.url = entry
             .down_url
@@ -216,6 +218,7 @@ impl ServerFormState {
             },
             ping_url: None,
             token,
+            capacity: self.editing_capacity.clone(),
         })
     }
 }
@@ -2039,6 +2042,7 @@ impl BlipTuiApp {
                                 up_url,
                                 ping_url: None,
                                 token,
+                                capacity: None,
                             };
                             let rtt = custom_entries_to_specs(&[temp])
                                 .first()
@@ -2247,6 +2251,14 @@ impl BlipTuiApp {
                         let (tx, rx) = mpsc::channel();
                         let catalog = self.servers_catalog.clone();
                         let pinned = self.pinned_servers.clone();
+                        let user_cc = {
+                            let c = self.runner.snapshot().user_country;
+                            if c.is_empty() {
+                                None
+                            } else {
+                                Some(c)
+                            }
+                        };
                         self.server_fastest_rx = Some(rx);
                         self.set_server_modal_msg("Probing fastest verified servers...", false);
                         std::thread::spawn(move || {
@@ -2254,6 +2266,7 @@ impl BlipTuiApp {
                                 include_community: false,
                                 include_custom: false,
                                 pinned_ids: pinned,
+                                user_country: user_cc,
                             };
                             let res = pick_fastest_server_with_options(&catalog, None, &opts);
                             let _ = tx.send(res);
@@ -5752,7 +5765,7 @@ impl BlipTuiApp {
                     Line::from(""),
                     Line::from(Span::styled("  CLI EQUIVALENTS", head_st)),
                     row("blip --bufferbloat", "Full bloat soak + gateway diagnosis (add --plan DOWN/UP)"),
-                    row("blip --fastest", "Pick lowest-RTT verified server (opt-in --include-community)"),
+                    row("blip --fastest", "Geo-aware lowest-RTT verified server (opt-in --include-community)"),
                     row("blip --list-servers", "List servers (--trusted-only, --ping, --server-add/--pin)"),
                     row("blip --download-only", "Skip upload phase (auto on static HTTP without --up-url)"),
                     row("blip --history", "Print history table (--json, --privacy, --db <path>)"),
@@ -6669,6 +6682,7 @@ impl BlipTuiApp {
             Span::styled(cc_hdr.0, cc_hdr.1),
             Span::styled(format!("{:<9}  ", "Trust"), hdr_muted),
             Span::styled(format!("{:<8}  ", "Provider"), hdr_muted),
+            Span::styled(format!("{:<7}  ", "Link"), hdr_muted),
             Span::styled(rtt_hdr.0, rtt_hdr.1),
             Span::styled(name_hdr.0, name_hdr.1),
         ]);
@@ -6756,7 +6770,16 @@ impl BlipTuiApp {
                     None => ("      --  ".to_string(), colors.muted),
                 };
 
-                let fixed_w = 2 + 2 + 8 + 11 + 10 + 10;
+                let link_raw: String = srv.link_label().chars().take(7).collect();
+                let link_fg = if link_raw == "--" {
+                    colors.muted
+                } else if link_raw.eq_ignore_ascii_case("anycast") {
+                    colors.accent
+                } else {
+                    colors.down
+                };
+
+                let fixed_w = 2 + 2 + 8 + 11 + 10 + 9 + 10;
                 let avail_w = (inner.width as usize).saturating_sub(fixed_w).max(12);
                 let raw_name = if srv.is_download_only() {
                     format!("{} [DL]", srv.name)
@@ -6792,6 +6815,7 @@ impl BlipTuiApp {
                         ),
                         style_cell(colors.muted, false),
                     ),
+                    (format!("{link_raw:<7}  "), style_cell(link_fg, false)),
                     (rtt_txt, style_cell(rtt_fg, false)),
                     (name_col, style_cell(colors.white, selected)),
                 ];

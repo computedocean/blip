@@ -5,6 +5,7 @@ use serde_json::Value;
 use crate::constants::terminal_supports_unicode;
 use crate::theme::{normalize_theme_name, THEME_ORDER};
 
+pub const BLIP_HOME_ENV: &str = "BLIP_HOME";
 pub const CONFIG_ENV: &str = "BLIP_CONFIG";
 pub const THEME_ENV: &str = "BLIP_THEME";
 pub const SERVER_TOKEN_ENV: &str = "BLIP_SERVER_TOKEN";
@@ -39,6 +40,7 @@ pub struct CustomServerEntry {
     pub down_url: Option<String>,
     pub up_url: Option<String>,
     pub token: Option<String>,
+    pub capacity: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -98,6 +100,13 @@ pub struct CliOverrides {
 }
 
 pub fn blip_dir() -> PathBuf {
+    if let Some(raw) = std::env::var_os(BLIP_HOME_ENV) {
+        let s = raw.to_string_lossy();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return expand_tilde(trimmed);
+        }
+    }
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".blip")
@@ -470,6 +479,7 @@ fn parse_custom_server_entry(value: &Value, idx: usize) -> Result<CustomServerEn
     let down_url = opt_non_empty_str(obj, "down_url");
     let up_url = opt_non_empty_str(obj, "up_url");
     let token = opt_non_empty_str(obj, "token");
+    let capacity = opt_non_empty_str(obj, "capacity");
 
     for (field, val) in [
         ("url", &url),
@@ -503,6 +513,7 @@ fn parse_custom_server_entry(value: &Value, idx: usize) -> Result<CustomServerEn
         down_url,
         up_url,
         token,
+        capacity,
     })
 }
 
@@ -554,6 +565,14 @@ fn custom_server_to_json(entry: &CustomServerEntry) -> Value {
     if let Some(ref tok) = entry.token {
         if !tok.trim().is_empty() {
             obj.insert("token".to_string(), Value::String(tok.trim().to_string()));
+        }
+    }
+    if let Some(ref cap) = entry.capacity {
+        if !cap.trim().is_empty() {
+            obj.insert(
+                "capacity".to_string(),
+                Value::String(cap.trim().to_string()),
+            );
         }
     }
     Value::Object(obj)

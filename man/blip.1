@@ -223,9 +223,10 @@ endpoints (overrides
 .BR BLIP_SERVER_TOKEN ).
 .TP
 .B \-\-fastest
-Probe verified candidate servers in parallel (optionally scoped by
+Geo-aware parallel probe of up to 12 verified candidate servers (Cloudflare,
+pinned nodes, and same-country/same-continent mirrors, or scoped by
 .BR \-\-country )
-and automatically run against the lowest-RTT healthy node.
+that automatically runs against the lowest-RTT healthy node.
 Conflicts with
 .BR \-\-server .
 .TP
@@ -285,7 +286,7 @@ Atomically add or update a custom server in
 (preserving all other keys; use with
 .BR \-\-name ", " \-\-url ,
 and optional
-.BR \-\-id ", " \-\-country ", " \-\-server\-kind ", " \-\-up\-url ", " \-\-ping\-url ", " \-\-server\-token ).
+.BR \-\-id ", " \-\-country ", " \-\-capacity ", " \-\-server\-kind ", " \-\-up\-url ", " \-\-ping\-url ", " \-\-server\-token ).
 .TP
 .BI \-\-server\-remove " ID_OR_NAME"
 Remove a custom server from
@@ -503,8 +504,14 @@ SQLite database storing test results and saved TUI preferences.
 .I ~/.blip/config.json
 Optional JSON configuration file.
 .TP
+.I ~/.blip/verified_servers.json
+Cached Ed25519-signed verified global server registry (paired with
+.IR ~/.blip/verified_servers.json.sig ,
+verified on every load via bundled
+.BR ring ).
+.TP
 .I ~/.blip/servers.json
-Cached LibreSpeed public server directory.
+Cached LibreSpeed community server directory.
 .TP
 .I ~/.blip/update.json
 Cached GitHub Releases update-check state.

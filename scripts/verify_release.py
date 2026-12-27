@@ -114,6 +114,7 @@ def run_blip(
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["HOME"] = str(home_dir)
+    env["BLIP_HOME"] = str(home_dir / ".blip")
     env["XDG_CONFIG_HOME"] = str(home_dir / ".config")
     # Clean any ambient fake env vars unless explicitly set for this check.
     for key in (
@@ -339,26 +340,84 @@ class Verifier:
                     opened.stdout,
                 )
 
-            print("\n=== 3. Built-in Server Catalog & Local Mock Server Switching ===")
+            print("\n=== 3. Signed Verified Registry, Offline Fallback & Local Mock Server Switching ===")
+            # 3.0 Offline with NO cache must fall back to Cloudflare-only (no hardcoded Hetzner list)
             ls_res = run_blip(self.blip_bin, ["--list-servers", "--offline", "--json"], home)
             self.check("--list-servers --offline --json exits 0", ls_res.returncode == 0, ls_res.stderr)
             ls_data = json.loads(ls_res.stdout)
             servers = ls_data.get("servers", [])
             ids = {s["id"] for s in servers}
             self.check(
-                "built-in servers contain cloudflare + 6 hetzner and no ovh-rbx",
-                "cloudflare" in ids
-                and "ovh-rbx" not in ids
-                and len([i for i in ids if i.startswith("hetzner-")]) == 6,
+                "uncached offline built-in list contains only cloudflare (no hardcoded Hetzner/ovh)",
+                ids == {"cloudflare"},
                 str(sorted(ids)),
             )
-            hetzners = [s for s in servers if s["id"].startswith("hetzner-")]
+
+            # 3.1 Verify checked-in Ed25519 signed baseline & 2-strike hysteresis helper
+            reg_json = REPO_ROOT / "docs" / "registry" / "servers.json"
+            reg_sig = REPO_ROOT / "docs" / "registry" / "servers.json.sig"
+            verify_cmd = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "check_server_registry.py"), "--verify", str(reg_json), "--sig", str(reg_sig)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
             self.check(
-                "Hetzner nodes use root / ping, /1GB.bin down, speed.cloudflare.com/__up",
+                "docs/registry/servers.json passes Ed25519 signature verification",
+                verify_cmd.returncode == 0,
+                verify_cmd.stderr or verify_cmd.stdout,
+            )
+            # Test 2-strike failure hysteresis offline
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("check_server_registry", REPO_ROOT / "scripts" / "check_server_registry.py")
+            reg_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(reg_mod)
+            sample_sources = [
+                {"id": "ok-1", "name": "OK", "country": "DE", "continent": "EU", "location": "DE", "provider": "http", "host": "ok.example", "ping_url": "https://ok.example/", "down_url": "https://ok.example/1G.bin", "up_url": "", "capacity": "10G"},
+                {"id": "flake-1", "name": "Flake", "country": "DE", "continent": "EU", "location": "DE", "provider": "http", "host": "f.example", "ping_url": "https://f.example/", "down_url": "https://f.example/1G.bin", "up_url": "", "capacity": "10G"},
+                {"id": "dead-2", "name": "Dead", "country": "DE", "continent": "EU", "location": "DE", "provider": "http", "host": "d.example", "ping_url": "https://d.example/", "down_url": "https://d.example/1G.bin", "up_url": "", "capacity": "10G"},
+            ]
+            probes = {
+                "ok-1": (True, 10.0, None),
+                "flake-1": (False, None, "timeout"),
+                "dead-2": (False, None, "timeout"),
+            }
+            act, drp = reg_mod.apply_hysteresis(sample_sources, probes, {"flake-1": 0, "dead-2": 1}, max_strikes=2)
+            self.check(
+                "2-strike hysteresis keeps 1st-failure node (degraded) and drops 2nd-failure node",
+                [s["id"] for s in act] == ["ok-1", "flake-1"]
+                and act[1]["strikes"] == 1
+                and [d["id"] for d in drp] == ["dead-2"],
+                f"active={[s['id'] for s in act]} dropped={drp}",
+            )
+
+            # Seed signed registry cache in isolated HOME and verify blip loads all verified nodes offline
+            blip_home = home / ".blip"
+            blip_home.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(reg_json, blip_home / "verified_servers.json")
+            shutil.copy2(reg_sig, blip_home / "verified_servers.json.sig")
+            ls_signed = run_blip(self.blip_bin, ["--list-servers", "--offline", "--trusted-only", "--json"], home)
+            signed_servers = json.loads(ls_signed.stdout).get("servers", [])
+            signed_ids = {s["id"] for s in signed_servers}
+            hetzners = [s for s in signed_servers if s["id"].startswith("hetzner-")]
+            self.check(
+                "signed verified registry loads >=30 nodes (cloudflare + 6 hetzner + global 10G/25G, no ovh-rbx)",
+                ls_signed.returncode == 0
+                and len(signed_servers) >= 30
+                and "cloudflare" in signed_ids
+                and "init7-zrh" in signed_ids
+                and "vultr-bom" in signed_ids
+                and "ovh-rbx" not in signed_ids
+                and len(hetzners) == 6,
+                f"count={len(signed_servers)}",
+            )
+            self.check(
+                "Hetzner nodes in signed registry use root / ping, /1GB.bin down, 10G capacity & cloudflare upload",
                 all(
                     s["ping_url"].endswith("/")
                     and s["down_url"].endswith("/1GB.bin")
                     and s["up_url"] == "https://speed.cloudflare.com/__up"
+                    and s.get("capacity") == "10G"
                     for s in hetzners
                 ),
                 json.dumps(hetzners[:1]),
