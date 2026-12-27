@@ -193,6 +193,8 @@ impl ServerSpec {
     pub fn edge_label(&self) -> String {
         if self.is_cloudflare() {
             "speed.cloudflare.com (Anycast)".to_string()
+        } else if self.provider == ProviderKind::Blip {
+            format!("{} (blip --serve)", self.host)
         } else {
             format!("{} ({})", self.host, self.country)
         }
@@ -201,6 +203,17 @@ impl ServerSpec {
     pub fn colo_label(&self) -> String {
         if self.is_cloudflare() {
             "Detecting...".to_string()
+        } else if self.provider == ProviderKind::Blip {
+            if self.country.trim().is_empty() || self.country.eq_ignore_ascii_case("CUSTOM") {
+                match classify_server_scope(self) {
+                    ServerScope::Loopback => "Loopback (blip --serve)".to_string(),
+                    ServerScope::PrivateLan => "Private LAN (blip --serve)".to_string(),
+                    ServerScope::VpnOverlay => "VPN Peer (blip --serve)".to_string(),
+                    ServerScope::Public => format!("{} (blip --serve)", self.host),
+                }
+            } else {
+                format!("{} ({}, blip --serve)", self.country, self.location)
+            }
         } else {
             format!("{} ({})", self.country, self.location)
         }
@@ -579,9 +592,139 @@ pub fn country_to_continent(cc: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerScope {
+    Loopback,
+    PrivateLan,
+    VpnOverlay,
+    Public,
+}
+
+pub(crate) fn is_cgnat_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 100 && (octets[1] & 0b1100_0000) == 64
+}
+
+pub(crate) fn is_tailscale_ipv6(ip: Ipv6Addr) -> bool {
+    let segs = ip.segments();
+    segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0
+}
+
+fn extract_bare_host(authority_or_host: &str) -> String {
+    let trimmed = authority_or_host.trim();
+    let stripped = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let no_auth = stripped.rsplit('@').next().unwrap_or(stripped);
+    let host_only = if let Some(rest) = no_auth.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else if no_auth.parse::<IpAddr>().is_ok() {
+        no_auth
+    } else if let Some((h, port)) = no_auth.rsplit_once(':') {
+        if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+            h
+        } else {
+            no_auth
+        }
+    } else {
+        no_auth
+    };
+    host_only.trim_end_matches('.').to_ascii_lowercase()
+}
+
+pub fn classify_host_scope(host: &str, treat_single_label_as_lan: bool) -> ServerScope {
+    let bare = extract_bare_host(host);
+    if bare.is_empty() {
+        return ServerScope::Public;
+    }
+    if bare == "localhost" || bare.ends_with(".localhost") {
+        return ServerScope::Loopback;
+    }
+    if bare.ends_with(".ts.net") {
+        return ServerScope::VpnOverlay;
+    }
+    if bare.ends_with(".local")
+        || bare.ends_with(".lan")
+        || bare.ends_with(".home.arpa")
+        || bare.ends_with(".internal")
+    {
+        return ServerScope::PrivateLan;
+    }
+    if let Ok(ip) = Ipv4Addr::from_str(&bare) {
+        if ip.is_loopback() || ip.is_unspecified() {
+            return ServerScope::Loopback;
+        }
+        if is_cgnat_ipv4(ip) {
+            return ServerScope::VpnOverlay;
+        }
+        if ip.is_private() || ip.is_link_local() {
+            return ServerScope::PrivateLan;
+        }
+        return ServerScope::Public;
+    }
+    if let Ok(ip) = Ipv6Addr::from_str(&bare) {
+        if let Some(v4) = ip.to_ipv4_mapped() {
+            if v4.is_loopback() || v4.is_unspecified() {
+                return ServerScope::Loopback;
+            }
+            if is_cgnat_ipv4(v4) {
+                return ServerScope::VpnOverlay;
+            }
+            if v4.is_private() || v4.is_link_local() {
+                return ServerScope::PrivateLan;
+            }
+            return ServerScope::Public;
+        }
+        if ip.is_loopback() || ip.is_unspecified() {
+            return ServerScope::Loopback;
+        }
+        if is_tailscale_ipv6(ip) {
+            return ServerScope::VpnOverlay;
+        }
+        let seg0 = ip.segments()[0];
+        let is_ula = (seg0 & 0xfe00) == 0xfc00;
+        let is_ll = (seg0 & 0xffc0) == 0xfe80;
+        if is_ula || is_ll {
+            return ServerScope::PrivateLan;
+        }
+        return ServerScope::Public;
+    }
+    if treat_single_label_as_lan && !bare.contains('.') {
+        return ServerScope::PrivateLan;
+    }
+    ServerScope::Public
+}
+
+pub fn classify_server_scope(server: &ServerSpec) -> ServerScope {
+    if server.is_cloudflare() {
+        return ServerScope::Public;
+    }
+    let host = if !server.host.trim().is_empty() {
+        server.host.as_str()
+    } else {
+        server.down_url.as_str()
+    };
+    classify_host_scope(host, true)
+}
+
+/// True only for explicit local/LAN/Tailscale host literals or `.local`/`.ts.net` names
+/// (never matches plain server slugs like `"cloudflare"` or `"hetzner-nbg1"`).
+pub fn is_local_ip_or_localhost_host(host: &str) -> bool {
+    classify_host_scope(host, false) != ServerScope::Public
+}
+
+pub fn is_tailscale_specific_host(host: &str) -> bool {
+    let bare = extract_bare_host(host);
+    bare.ends_with(".ts.net") || Ipv6Addr::from_str(&bare).is_ok_and(is_tailscale_ipv6)
+}
+
 fn is_public_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
-    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+    let is_cgnat = is_cgnat_ipv4(ip);
     let is_benchmark = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
     let is_reserved = octets[0] == 0 || octets[0] >= 240;
     !(ip.is_private()

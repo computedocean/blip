@@ -306,7 +306,7 @@ pub struct CliArgs {
     #[arg(
         long = "server-token",
         value_name = "TOKEN",
-        help = "Bearer/auth token for protected custom or blip --serve endpoints (or BLIP_SERVER_TOKEN)"
+        help = "Auth token for protected custom or blip --serve endpoints (alias: --token, or BLIP_SERVER_TOKEN)"
     )]
     pub server_token: Option<String>,
 
@@ -469,18 +469,39 @@ pub struct CliArgs {
 
     #[arg(
         long = "bind",
-        value_name = "ADDR:PORT",
-        default_value = "127.0.0.1:8080",
-        help = "Bind address for --serve (default: 127.0.0.1:8080; use 0.0.0.0:8080 for LAN/VPS)"
+        value_name = "ADDR[:PORT]",
+        help = "Bind address for --serve (default: 127.0.0.1:5210; bare IP uses --port/5210)"
     )]
-    pub bind: String,
+    pub bind: Option<String>,
+
+    #[arg(
+        long = "port",
+        value_parser = clap::value_parser!(u16).range(1..=65535),
+        value_name = "PORT",
+        help = "Override listen port for --serve (default: 5210)"
+    )]
+    pub port: Option<u16>,
+
+    #[arg(
+        long = "lan",
+        conflicts_with = "bind",
+        help = "Bind --serve to 0.0.0.0:<port> for LAN and Tailscale/VPN access"
+    )]
+    pub lan: bool,
 
     #[arg(
         long = "token",
         value_name = "SECRET",
-        help = "Require Bearer / X-Blip-Token auth on --serve (overrides BLIP_SERVER_TOKEN)"
+        help = "Auth token for --serve (overrides auto 4-char code & BLIP_SERVER_TOKEN) or custom --server"
     )]
     pub serve_token: Option<String>,
+
+    #[arg(
+        long = "no-auth",
+        conflicts_with = "serve_token",
+        help = "Disable token authentication for --serve (for scripts or isolated CI)"
+    )]
+    pub no_auth: bool,
 
     #[arg(
         long = "max-connections",
@@ -913,7 +934,7 @@ pub fn run_cli_test(
         ));
     }
 
-    runner.fetch_network_meta();
+    runner.fetch_network_meta_for_server(server);
     if !server.is_cloudflare() {
         let mut st = runner.state.lock().unwrap();
         st.edge_server = server.edge_label();

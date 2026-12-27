@@ -4886,10 +4886,408 @@ fn test_cli_serve_flags_parse() {
     ])
     .unwrap();
     assert!(args.serve);
-    assert_eq!(args.bind, "0.0.0.0:9090");
+    assert_eq!(args.bind.as_deref(), Some("0.0.0.0:9090"));
     assert_eq!(args.serve_token.as_deref(), Some("mysecret"));
     assert_eq!(args.max_connections, 64);
     assert_eq!(args.max_request_mb, 1000);
     assert!(args.cli);
     assert!(args.json);
+
+    let lan_args =
+        CliArgs::try_parse_from(["blip", "--serve", "--lan", "--port", "6210", "--no-auth"])
+            .unwrap();
+    assert!(lan_args.serve);
+    assert!(lan_args.lan);
+    assert_eq!(lan_args.port, Some(6210));
+    assert!(lan_args.no_auth);
+    assert!(lan_args.bind.is_none());
+
+    // --lan conflicts with --bind; --no-auth conflicts with --token
+    assert!(CliArgs::try_parse_from(["blip", "--serve", "--lan", "--bind", "0.0.0.0"]).is_err());
+    assert!(CliArgs::try_parse_from(["blip", "--serve", "--no-auth", "--token", "abc"]).is_err());
+}
+
+#[test]
+fn test_resolve_serve_bind_variants() {
+    use crate::serve::resolve_serve_bind;
+
+    assert_eq!(
+        resolve_serve_bind(None, false, None).unwrap(),
+        "127.0.0.1:5210"
+    );
+    assert_eq!(
+        resolve_serve_bind(None, false, Some(9000)).unwrap(),
+        "127.0.0.1:9000"
+    );
+    assert_eq!(
+        resolve_serve_bind(None, true, None).unwrap(),
+        "0.0.0.0:5210"
+    );
+    assert_eq!(
+        resolve_serve_bind(None, true, Some(9000)).unwrap(),
+        "0.0.0.0:9000"
+    );
+    assert_eq!(
+        resolve_serve_bind(Some("0.0.0.0"), false, None).unwrap(),
+        "0.0.0.0:5210"
+    );
+    assert_eq!(
+        resolve_serve_bind(Some("100.84.12.5"), false, None).unwrap(),
+        "100.84.12.5:5210"
+    );
+    assert_eq!(
+        resolve_serve_bind(Some("100.84.12.5"), false, Some(6000)).unwrap(),
+        "100.84.12.5:6000"
+    );
+    assert_eq!(
+        resolve_serve_bind(Some("::1"), false, None).unwrap(),
+        "[::1]:5210"
+    );
+    assert_eq!(
+        resolve_serve_bind(Some("0.0.0.0:8080"), false, Some(9000)).unwrap(),
+        "0.0.0.0:9000"
+    );
+    assert!(resolve_serve_bind(Some("127.0.0.1"), true, None).is_err());
+    assert!(resolve_serve_bind(None, false, Some(0)).is_err());
+}
+
+#[test]
+fn test_pairing_code_generation_and_case_insensitive_auth() {
+    use crate::serve::{
+        constant_time_eq_ascii_icase, generate_pairing_code, BlipServer, ServeConfig,
+        PAIRING_CODE_CHARSET,
+    };
+    use std::time::Duration;
+
+    for _ in 0..32 {
+        let code = generate_pairing_code();
+        assert_eq!(code.len(), 4);
+        for b in code.bytes() {
+            assert!(
+                PAIRING_CODE_CHARSET.contains(&b),
+                "unexpected char {} in pairing code {code}",
+                b as char
+            );
+            assert!(!b"0O1I".contains(&b));
+        }
+    }
+    assert!(constant_time_eq_ascii_icase(b"k7m4", b"K7M4"));
+    assert!(!constant_time_eq_ascii_icase(b"k7m4", b"K7M5"));
+    assert!(!constant_time_eq_ascii_icase(b"k7m", b"K7M4"));
+
+    // Auto-generated pairing code accepts lowercase client tokens; wrong tokens fail with 401
+    let code = generate_pairing_code();
+    let mut srv = BlipServer::start(ServeConfig {
+        bind: "127.0.0.1:0".to_string(),
+        token: Some(code.clone()),
+        token_case_insensitive: true,
+        auto_generated_token: true,
+        auth_fail_delay_ms: 0,
+        ..ServeConfig::default()
+    })
+    .unwrap();
+    let base = format!("http://{}", srv.addr());
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(3))
+        .build();
+
+    let ok_lower = agent
+        .get(&format!("{base}/__blip"))
+        .set("X-Blip-Token", &code.to_ascii_lowercase())
+        .call()
+        .expect("lowercase pairing code should succeed");
+    assert_eq!(ok_lower.status(), 200);
+    let body = ok_lower.into_string().unwrap();
+    assert!(body.contains("\"auth_mode\":\"auto\""));
+
+    let bad = agent
+        .get(&format!("{base}/__ping"))
+        .set("X-Blip-Token", "ZZZZ")
+        .call()
+        .unwrap_err();
+    assert!(matches!(bad, ureq::Error::Status(401, _)));
+    srv.stop();
+
+    // Explicit --token remains case-sensitive
+    let mut strict_srv = BlipServer::start(ServeConfig {
+        bind: "127.0.0.1:0".to_string(),
+        token: Some("SecretPass".to_string()),
+        token_case_insensitive: false,
+        auto_generated_token: false,
+        auth_fail_delay_ms: 0,
+        ..ServeConfig::default()
+    })
+    .unwrap();
+    let strict_base = format!("http://{}", strict_srv.addr());
+    let wrong_case = agent
+        .get(&format!("{strict_base}/__ping"))
+        .set("X-Blip-Token", "secretpass")
+        .call()
+        .unwrap_err();
+    assert!(matches!(wrong_case, ureq::Error::Status(401, _)));
+    let exact_case = agent
+        .get(&format!("{strict_base}/__ping"))
+        .set("X-Blip-Token", "SecretPass")
+        .call()
+        .unwrap();
+    assert_eq!(exact_case.status(), 200);
+    strict_srv.stop();
+}
+
+#[test]
+fn test_classify_server_scope_and_local_meta_restore() {
+    use crate::engine::SpeedTestRunner;
+    use crate::servers::{
+        classify_host_scope, is_local_ip_or_localhost_host, ProviderKind, ServerScope, ServerSpec,
+        TrustTier,
+    };
+
+    assert_eq!(
+        classify_host_scope("127.0.0.1:5210", true),
+        ServerScope::Loopback
+    );
+    assert_eq!(
+        classify_host_scope("localhost:5210", true),
+        ServerScope::Loopback
+    );
+    assert_eq!(
+        classify_host_scope("[::1]:5210", true),
+        ServerScope::Loopback
+    );
+    assert_eq!(
+        classify_host_scope("192.168.1.42:5210", true),
+        ServerScope::PrivateLan
+    );
+    assert_eq!(
+        classify_host_scope("10.0.0.5:5210", true),
+        ServerScope::PrivateLan
+    );
+    assert_eq!(
+        classify_host_scope("172.16.4.8:5210", true),
+        ServerScope::PrivateLan
+    );
+    assert_eq!(
+        classify_host_scope("mac-mini.local:5210", true),
+        ServerScope::PrivateLan
+    );
+    assert_eq!(
+        classify_host_scope("100.84.12.5:5210", true),
+        ServerScope::VpnOverlay
+    );
+    assert_eq!(
+        classify_host_scope("[fd7a:115c:a1e0::1]:5210", true),
+        ServerScope::VpnOverlay
+    );
+    assert_eq!(
+        classify_host_scope("homelab.tailnet-abc.ts.net:5210", true),
+        ServerScope::VpnOverlay
+    );
+    assert_eq!(
+        classify_host_scope("speed.example.com:5210", true),
+        ServerScope::Public
+    );
+    assert_eq!(
+        classify_host_scope("203.0.113.9:5210", true),
+        ServerScope::Public
+    );
+
+    // Strict history helper must NOT misclassify plain server IDs like "cloudflare"
+    assert!(!is_local_ip_or_localhost_host("cloudflare"));
+    assert!(!is_local_ip_or_localhost_host("hetzner-nbg1"));
+    assert!(is_local_ip_or_localhost_host("127.0.0.1:8080"));
+    assert!(is_local_ip_or_localhost_host("192.168.1.42:5210"));
+    assert!(is_local_ip_or_localhost_host("100.84.12.5:5210"));
+    assert!(is_local_ip_or_localhost_host("homelab.ts.net:5210"));
+
+    // Runner applies offline local/LAN/Tailscale labels and restores cached public meta on switch-back
+    let runner = SpeedTestRunner::new();
+    {
+        let mut st = runner.state.lock().unwrap();
+        st.public_isp = "Example Fiber".to_string();
+        st.public_asn = "AS64500".to_string();
+        st.public_location = "Bengaluru, IN".to_string();
+        st.public_ip = "203.0.113.10".to_string();
+    }
+
+    let make_blip = |host: &str| ServerSpec {
+        id: host.to_string(),
+        name: format!("Custom ({host})"),
+        continent: None,
+        country: "CUSTOM".to_string(),
+        location: host.to_string(),
+        provider: ProviderKind::Blip,
+        trust: TrustTier::Custom,
+        host: host.to_string(),
+        ping_url: format!("http://{host}/__ping"),
+        down_url: format!("http://{host}/__down"),
+        up_url: format!("http://{host}/__up"),
+        capacity: None,
+        token: None,
+    };
+
+    assert!(runner.apply_local_scope_meta(&make_blip("127.0.0.1:5210")));
+    {
+        let st = runner.state.lock().unwrap();
+        assert_eq!(st.isp, "Loopback (blip --serve)");
+        assert_eq!(st.location, "Localhost");
+        assert_eq!(st.ip, "N/A (local)");
+    }
+
+    assert!(runner.apply_local_scope_meta(&make_blip("192.168.1.42:5210")));
+    {
+        let st = runner.state.lock().unwrap();
+        assert_eq!(st.isp, "Private LAN (blip --serve)");
+        assert_eq!(st.location, "Local Network");
+        assert_eq!(st.ip, "N/A (LAN)");
+    }
+
+    assert!(runner.apply_local_scope_meta(&make_blip("homelab.tail123.ts.net:5210")));
+    {
+        let st = runner.state.lock().unwrap();
+        assert_eq!(st.isp, "Tailscale / VPN (blip --serve)");
+        assert_eq!(st.location, "VPN Peer");
+        assert_eq!(st.ip, "N/A (VPN)");
+    }
+
+    assert!(runner.apply_local_scope_meta(&make_blip("100.84.12.5:5210")));
+    {
+        let st = runner.state.lock().unwrap();
+        assert_eq!(st.isp, "VPN Tunnel (blip --serve)");
+        assert_eq!(st.location, "VPN Peer");
+        assert_eq!(st.ip, "N/A (VPN)");
+    }
+
+    // Public VPS blip --serve keeps real ISP/Location/Public IP
+    assert!(!runner.apply_local_scope_meta(&make_blip("vps.example.com:5210")));
+    {
+        let st = runner.state.lock().unwrap();
+        assert_eq!(st.isp, "Example Fiber");
+        assert_eq!(st.location, "Bengaluru, IN");
+        assert_eq!(st.ip, "203.0.113.10");
+    }
+}
+
+#[test]
+fn test_tui_history_scoping_serve_vs_regular() {
+    use crate::history::HistoryRow;
+    use crate::servers::{ProviderKind, ServerSpec, TrustTier};
+    use crate::tui::{filter_history_rows_for_server, is_serve_history_row};
+
+    let make_row = |id: i64, server: &str, edge: &str, isp: &str| HistoryRow {
+        id,
+        tested_at: "2026-12-28 01:00".to_string(),
+        ping_ms: 10.0,
+        download_mbps: 500.0,
+        upload_mbps: 200.0,
+        isp: isp.to_string(),
+        location: "Local".to_string(),
+        ip: "N/A".to_string(),
+        iface: "Wi-Fi".to_string(),
+        vpn: String::new(),
+        down_mb: 50.0,
+        up_mb: 25.0,
+        edge: edge.to_string(),
+        server: server.to_string(),
+        jitter_ms: Some(1.0),
+        packet_loss_pct: Some(0.0),
+        ping_min_ms: Some(9.0),
+        ping_max_ms: Some(12.0),
+        loss_source: None,
+        down_latency_ms: None,
+        up_latency_ms: None,
+        bufferbloat_grade: None,
+        down_lat_mean_ms: None,
+        down_lat_p95_ms: None,
+        down_lat_max_ms: None,
+        down_lat_jitter_ms: None,
+        up_lat_mean_ms: None,
+        up_lat_p95_ms: None,
+        up_lat_max_ms: None,
+        up_lat_jitter_ms: None,
+        gw_idle_ms: None,
+        gw_down_ms: None,
+        gw_up_ms: None,
+        diagnosis: None,
+    };
+
+    let rows = vec![
+        make_row(1, "cloudflare", "BLR (Bengaluru)", "Example ISP"),
+        make_row(2, "hetzner-nbg1", "DE (Nuremberg)", "Example ISP"),
+        make_row(
+            3,
+            "127.0.0.1:5210",
+            "Loopback (blip --serve)",
+            "Loopback (blip --serve)",
+        ),
+        make_row(
+            4,
+            "192.168.1.42:5210",
+            "Private LAN (blip --serve)",
+            "Private LAN (blip --serve)",
+        ),
+        make_row(5, "127.0.0.1:8080", "CUSTOM (127.0.0.1:8080)", "Old ISP"),
+        make_row(6, "my-vps", "DE (Frankfurt, blip --serve)", "Example ISP"),
+    ];
+    let blip_ids = vec!["my-vps".to_string()];
+
+    assert!(!is_serve_history_row(&rows[0], &blip_ids));
+    assert!(!is_serve_history_row(&rows[1], &blip_ids));
+    assert!(is_serve_history_row(&rows[2], &blip_ids));
+    assert!(is_serve_history_row(&rows[3], &blip_ids));
+    assert!(is_serve_history_row(&rows[4], &blip_ids));
+    assert!(is_serve_history_row(&rows[5], &blip_ids));
+
+    // Regular internet mode keeps only Cloudflare + Hetzner runs
+    let reg = filter_history_rows_for_server(rows.clone(), &ServerSpec::cloudflare(), &blip_ids);
+    let reg_ids: Vec<i64> = reg.iter().map(|r| r.id).collect();
+    assert_eq!(reg_ids, vec![1, 2]);
+
+    // blip --serve mode keeps ONLY runs for that specific server
+    let lan_srv = ServerSpec {
+        id: "192.168.1.42:5210".to_string(),
+        name: "Custom (192.168.1.42:5210)".to_string(),
+        continent: None,
+        country: "CUSTOM".to_string(),
+        location: "192.168.1.42:5210".to_string(),
+        provider: ProviderKind::Blip,
+        trust: TrustTier::Custom,
+        host: "192.168.1.42:5210".to_string(),
+        ping_url: "http://192.168.1.42:5210/__ping".to_string(),
+        down_url: "http://192.168.1.42:5210/__down".to_string(),
+        up_url: "http://192.168.1.42:5210/__up".to_string(),
+        capacity: None,
+        token: None,
+    };
+    let scoped = filter_history_rows_for_server(rows, &lan_srv, &blip_ids);
+    let scoped_ids: Vec<i64> = scoped.iter().map(|r| r.id).collect();
+    assert_eq!(scoped_ids, vec![4]);
+}
+
+#[test]
+fn test_serve_advertised_ip_parsers() {
+    use crate::engine::{
+        parse_linux_ip_addr_entries, parse_macos_ifconfig_ipv4_entries,
+        parse_windows_netsh_ipv4_entries,
+    };
+
+    let mac_out = "en0: flags=8863<UP>\n\tinet 192.168.1.42 netmask 0xffffff00\nutun4: flags=8051<UP>\n\tinet 100.84.12.5 --> 100.84.12.5 netmask 0xffffffff\n";
+    let mac = parse_macos_ifconfig_ipv4_entries(mac_out);
+    assert_eq!(mac.len(), 2);
+    assert_eq!(mac[0].0, "en0");
+    assert_eq!(mac[0].1.to_string(), "192.168.1.42");
+    assert_eq!(mac[1].0, "utun4");
+    assert_eq!(mac[1].1.to_string(), "100.84.12.5");
+
+    let lin_out =
+        "2: eth0    inet 10.0.0.15/24 brd 10.0.0.255 scope global eth0\n4: tailscale0    inet 100.90.1.7/32 scope global tailscale0\n";
+    let lin = parse_linux_ip_addr_entries(lin_out);
+    assert_eq!(lin.len(), 2);
+    assert_eq!(lin[1].0, "tailscale0");
+    assert_eq!(lin[1].1.to_string(), "100.90.1.7");
+
+    let win_out = "Configuration for interface \"Wi-Fi\"\n    IP Address: 192.168.1.20\n\nConfiguration for interface \"Tailscale\"\n    IP Address: 100.101.5.9\n";
+    let win = parse_windows_netsh_ipv4_entries(win_out);
+    assert_eq!(win.len(), 2);
+    assert_eq!(win[1].0, "Tailscale");
+    assert_eq!(win[1].1.to_string(), "100.101.5.9");
 }

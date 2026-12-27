@@ -34,9 +34,10 @@ use crate::export::{
 use crate::history::{DelayMetrics, HistoryRow, HistoryStore};
 use crate::servers::{
     custom_entries_to_specs, default_servers_cache_path, detect_url_provider,
-    filter_and_sort_servers, force_refresh_server_catalog_with_custom, is_server_pinned,
-    is_static_file_url, load_server_catalog_with_custom, normalize_country_input,
-    parse_pinned_servers, pick_fastest_server_with_options, probe_server_rtt_ms, resolve_server,
+    filter_and_sort_servers, force_refresh_server_catalog_with_custom,
+    is_local_ip_or_localhost_host, is_server_pinned, is_static_file_url,
+    load_server_catalog_with_custom, normalize_country_input, parse_pinned_servers,
+    pick_fastest_server_with_options, probe_server_rtt_ms, resolve_server,
     serialize_pinned_servers, spawn_server_rtt_probes, FastestOptions, ProviderKind, ServerSpec,
     TrustTier,
 };
@@ -702,6 +703,38 @@ fn render_bottom_sep_with_scroll(
     }
 }
 
+/// True when a saved history row came from a `blip --serve` run (or a local/LAN/Tailscale target)
+/// so regular internet TUI mode excludes private/loopback speeds from internet charts and averages.
+pub(crate) fn is_serve_history_row(row: &HistoryRow, blip_server_ids: &[String]) -> bool {
+    row.edge.to_ascii_lowercase().contains("blip --serve")
+        || row.isp.to_ascii_lowercase().contains("blip --serve")
+        || blip_server_ids
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(&row.server))
+        || is_local_ip_or_localhost_host(&row.server)
+}
+
+/// Scope TUI history rows to the active mode:
+/// - In `blip --serve` mode: show only runs for the active server.
+/// - In regular internet mode: exclude `blip --serve` / loopback / LAN / VPN-peer runs.
+pub(crate) fn filter_history_rows_for_server(
+    all_rows: Vec<HistoryRow>,
+    active_server: &ServerSpec,
+    blip_server_ids: &[String],
+) -> Vec<HistoryRow> {
+    if active_server.provider == ProviderKind::Blip {
+        all_rows
+            .into_iter()
+            .filter(|r| r.server.eq_ignore_ascii_case(&active_server.id))
+            .collect()
+    } else {
+        all_rows
+            .into_iter()
+            .filter(|r| !is_serve_history_row(r, blip_server_ids))
+            .collect()
+    }
+}
+
 impl BlipTuiApp {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -720,7 +753,7 @@ impl BlipTuiApp {
         custom_servers: Vec<CustomServerEntry>,
     ) -> rusqlite::Result<Self> {
         let store = HistoryStore::open(&db_path)?;
-        let rows = store.fetch_all().unwrap_or_default();
+        let all_rows = store.fetch_all().unwrap_or_default();
         let runner = SpeedTestRunner::new();
         let pinned_servers = parse_pinned_servers(store.get_pref("pinned_servers").as_deref());
         let servers_catalog =
@@ -793,6 +826,20 @@ impl BlipTuiApp {
         } else {
             server
         };
+        let mut blip_ids: Vec<String> = servers_catalog
+            .iter()
+            .filter(|s| s.provider == ProviderKind::Blip)
+            .map(|s| s.id.clone())
+            .collect();
+        if server.provider == ProviderKind::Blip
+            && !blip_ids
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(&server.id))
+        {
+            blip_ids.push(server.id.clone());
+        }
+        let rows = filter_history_rows_for_server(all_rows, &server, &blip_ids);
+
         if !server.is_cloudflare() {
             let mut st = runner.state.lock().unwrap();
             st.edge_server = server.edge_label();
@@ -804,6 +851,7 @@ impl BlipTuiApp {
                 "TLS (rustls)".to_string()
             };
         }
+        let _ = runner.apply_local_scope_meta(&server);
 
         // Refresh LibreSpeed server catalog in background
         let (srv_tx, srv_rx) = mpsc::channel();
@@ -814,10 +862,11 @@ impl BlipTuiApp {
             let _ = srv_tx.send(list);
         });
 
-        // Spawn background metadata fetch
+        // Spawn background metadata fetch (skips external /meta for local/LAN/VPN targets)
         let meta_runner = runner.clone();
+        let meta_server = server.clone();
         std::thread::spawn(move || {
-            meta_runner.fetch_network_meta();
+            meta_runner.fetch_network_meta_for_server(&meta_server);
         });
 
         // Spawn background update check if enabled
@@ -896,12 +945,43 @@ impl BlipTuiApp {
         })
     }
 
+    fn blip_server_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .servers_catalog
+            .iter()
+            .filter(|s| s.provider == ProviderKind::Blip)
+            .map(|s| s.id.clone())
+            .collect();
+        if self.server.provider == ProviderKind::Blip
+            && !ids
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(&self.server.id))
+        {
+            ids.push(self.server.id.clone());
+        }
+        ids
+    }
+
+    fn reload_scoped_rows(&mut self) {
+        let all = self.store.fetch_all().unwrap_or_default();
+        let ids = self.blip_server_ids();
+        self.rows = filter_history_rows_for_server(all, &self.server, &ids);
+    }
+
     fn apply_selected_server(&mut self, srv: ServerSpec, save_pref: bool) {
         self.server = srv;
         self.pending_saved_server_id = None;
         if save_pref {
             let _ = self.store.set_pref("server", &self.server.id);
         }
+        let is_local = self.runner.apply_local_scope_meta(&self.server);
+        let need_public_fetch = !is_local
+            && self
+                .runner
+                .state
+                .lock()
+                .map(|st| st.public_isp.is_empty())
+                .unwrap_or(false);
         if let Ok(mut st) = self.runner.state.lock() {
             st.edge_server = self.server.edge_label();
             if self.server.is_cloudflare() {
@@ -929,6 +1009,16 @@ impl BlipTuiApp {
                 );
             }
         }
+        if need_public_fetch {
+            let meta_runner = self.runner.clone();
+            let meta_server = self.server.clone();
+            std::thread::spawn(move || {
+                meta_runner.fetch_network_meta_for_server(&meta_server);
+            });
+        }
+        self.reload_scoped_rows();
+        self.selected_idx = 0;
+        self.scroll_offset = 0;
     }
 
     fn filtered_servers_owned(&self) -> Vec<ServerSpec> {
@@ -1367,7 +1457,7 @@ impl BlipTuiApp {
                             &r.server_id,
                             &metrics,
                         );
-                        self.rows = self.store.fetch_all().unwrap_or_default();
+                        self.reload_scoped_rows();
                         self.live_row = None;
                         self.hist_sort = HistorySort::Id;
                         self.hist_desc = true;
@@ -1663,7 +1753,7 @@ impl BlipTuiApp {
                 KeyCode::Enter | KeyCode::Char('y' | 'Y') => {
                     if let Some(id) = self.pending_delete_id.take() {
                         let _ = self.store.delete(id);
-                        self.rows = self.store.fetch_all().unwrap_or_default();
+                        self.reload_scoped_rows();
                         let new_len = self.visible_row_indices().len();
                         if self.selected_idx >= new_len && new_len > 0 {
                             self.selected_idx = new_len - 1;
@@ -3814,9 +3904,20 @@ impl BlipTuiApp {
             None
         };
         let title_sep = if use_unicode() { " · " } else { " | " };
+        let hist_heading = if self.server.provider == ProviderKind::Blip {
+            let lbl = if self.server.name.starts_with("Custom (") {
+                self.server.host.clone()
+            } else {
+                self.server.name.clone()
+            };
+            let short: String = lbl.chars().take(24).collect();
+            format!(" HISTORY{title_sep}{short} ")
+        } else {
+            " HISTORY ".to_string()
+        };
         let mut title_spans = vec![
             Span::styled(
-                " HISTORY ",
+                to_ascii(&hist_heading),
                 Style::default()
                     .fg(colors.white)
                     .add_modifier(Modifier::BOLD),
@@ -4734,7 +4835,11 @@ impl BlipTuiApp {
         if visible.is_empty() && !has_live_row && list_h > 0 {
             let empty_y = inner.y + 1 + (list_h as u16 / 2);
             let empty_msg = if self.rows.is_empty() {
-                "No speed tests recorded yet — press [R] to start"
+                if self.server.provider == ProviderKind::Blip {
+                    "No runs recorded for this blip --serve server yet — press [R] to start"
+                } else {
+                    "No speed tests recorded yet — press [R] to start"
+                }
             } else {
                 "No runs match filter — press [F] to edit or [Esc] to clear"
             };
@@ -5768,7 +5873,7 @@ impl BlipTuiApp {
                     row("blip --fastest", "Geo-aware lowest-RTT verified server (opt-in --include-community)"),
                     row("blip --list-servers", "List servers (--trusted-only, --ping, --server-add/--pin)"),
                     row("blip --download-only", "Skip upload phase (auto on static HTTP without --up-url)"),
-                    row("blip --serve", "Run built-in LAN/VPS server (--bind, --token, --cli, --json)"),
+                    row("blip --serve", "Built-in server (port 5210, auto code; --lan, --port, --no-auth)"),
                     row("blip --history", "Print history table (--json, --privacy, --db <path>)"),
                     row("blip --ca-cert", "Trust custom PEM CA bundle (OS CAs trusted by default)"),
                     row("blip --doctor", "Check TLS, DNS, endpoints, SQLite, config & cache"),
@@ -6424,7 +6529,7 @@ impl BlipTuiApp {
             (
                 "URL",
                 self.server_form.url.clone(),
-                "https://... or http://10.0.0.5:8080",
+                "https://... or http://10.0.0.5:5210",
             ),
             (
                 "Kind",

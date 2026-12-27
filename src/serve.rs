@@ -1,10 +1,10 @@
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::Local;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
@@ -18,6 +18,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph};
 use ratatui::{Frame, Terminal};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::Serialize;
 
 use crate::cli::CliPrinter;
@@ -25,11 +26,17 @@ use crate::constants::{
     build_logo_lines, format_speed_parts, render_sparkline_live, to_ascii, use_unicode, SpeedUnit,
     MASK_ASCII, MASK_VISUAL, VERSION,
 };
+use crate::engine::detect_serve_advertised_ips;
 use crate::theme::{next_theme, TuiColors};
 
-pub const DEFAULT_SERVE_BIND: &str = "127.0.0.1:8080";
+pub const DEFAULT_SERVE_PORT: u16 = 5210;
+pub const DEFAULT_SERVE_BIND: &str = "127.0.0.1:5210";
 pub const DEFAULT_MAX_CONNECTIONS: usize = 32;
 pub const DEFAULT_MAX_REQUEST_MB: u64 = 500;
+pub const DEFAULT_AUTH_FAIL_DELAY_MS: u64 = 150;
+/// 32 unambiguous alphanumeric characters (skips 0/O/1/I) for 4-char pairing codes.
+/// Length 32 = 2^5 gives uniform unbiased sampling with `byte & 0x1f`.
+pub const PAIRING_CODE_CHARSET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const IDLE_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADER_LINES: usize = 64;
@@ -68,10 +75,104 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Constant-time ASCII case-insensitive equality (used for auto-generated 4-char pairing codes).
+pub fn constant_time_eq_ascii_icase(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff: u8 = if a.len() == b.len() { 0 } else { 1 };
+    for i in 0..max_len {
+        let ba = a.get(i).copied().unwrap_or(0).to_ascii_uppercase();
+        let bb = b.get(i).copied().unwrap_or(0).to_ascii_uppercase();
+        diff |= ba ^ bb;
+    }
+    diff == 0
+}
+
+/// Generate a 4-character unambiguous alphanumeric pairing code using OS randomness.
+pub fn generate_pairing_code() -> String {
+    let mut raw = [0u8; 4];
+    let rng = SystemRandom::new();
+    if rng.fill(&mut raw).is_err() {
+        let mut seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x5A17_9E37_79B9_7F4A)
+            ^ (std::process::id() as u64).rotate_left(17);
+        for slot in &mut raw {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *slot = (seed & 0xff) as u8;
+        }
+    }
+    raw.iter()
+        .map(|&b| PAIRING_CODE_CHARSET[(b & 0x1f) as usize] as char)
+        .collect()
+}
+
+/// Resolve effective bind address from `--bind`, `--lan`, and `--port`.
+pub fn resolve_serve_bind(
+    bind_arg: Option<&str>,
+    lan: bool,
+    port_override: Option<u16>,
+) -> Result<String, String> {
+    if lan && bind_arg.is_some() {
+        return Err(
+            "--lan cannot be combined with --bind; use --lan [--port PORT] or --bind ADDR[:PORT]"
+                .to_string(),
+        );
+    }
+    let port = port_override.unwrap_or(DEFAULT_SERVE_PORT);
+    if port == 0 {
+        return Err("--port must be between 1 and 65535".to_string());
+    }
+    if lan {
+        return Ok(format!("0.0.0.0:{port}"));
+    }
+    let Some(raw) = bind_arg.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(format!("127.0.0.1:{port}"));
+    };
+
+    if let Ok(mut sa) = raw.parse::<SocketAddr>() {
+        if let Some(p) = port_override {
+            sa.set_port(p);
+        }
+        return Ok(sa.to_string());
+    }
+    if let Ok(ip) = raw.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, port).to_string());
+    }
+    if raw.starts_with('[') && raw.ends_with(']') {
+        return Ok(format!("{raw}:{port}"));
+    }
+    if let Some((host_part, port_part)) = raw.rsplit_once(':') {
+        if !host_part.is_empty()
+            && !port_part.is_empty()
+            && port_part.chars().all(|c| c.is_ascii_digit())
+        {
+            let eff_port = match port_override {
+                Some(p) => p,
+                None => port_part
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid port in --bind '{raw}'"))?,
+            };
+            return Ok(format!("{host_part}:{eff_port}"));
+        }
+    }
+    if !raw.contains(':') {
+        return Ok(format!("{raw}:{port}"));
+    }
+    Err(format!(
+        "invalid --bind value '{raw}' (expected ADDR or ADDR:PORT, e.g. 0.0.0.0:{DEFAULT_SERVE_PORT})"
+    ))
+}
+
 #[derive(Debug, Clone)]
 pub struct ServeConfig {
     pub bind: String,
     pub token: Option<String>,
+    pub token_case_insensitive: bool,
+    pub auto_generated_token: bool,
+    pub auth_fail_delay_ms: u64,
     pub max_connections: usize,
     pub max_request_mb: u64,
     pub privacy: bool,
@@ -85,12 +186,29 @@ impl Default for ServeConfig {
         Self {
             bind: DEFAULT_SERVE_BIND.to_string(),
             token: None,
+            token_case_insensitive: false,
+            auto_generated_token: false,
+            auth_fail_delay_ms: DEFAULT_AUTH_FAIL_DELAY_MS,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_request_mb: DEFAULT_MAX_REQUEST_MB,
             privacy: false,
             no_color: false,
             theme: "default".to_string(),
             as_json: false,
+        }
+    }
+}
+
+impl ServeConfig {
+    pub fn auth_mode_label(&self) -> &'static str {
+        if self.token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            if self.auto_generated_token {
+                "auto"
+            } else {
+                "token"
+            }
+        } else {
+            "none"
         }
     }
 }
@@ -436,13 +554,24 @@ fn read_http_request(reader: &mut BufReader<TcpStream>) -> ReadReqResult {
     })
 }
 
-fn check_request_auth(req: &ParsedRequest, expected_token: Option<&str>) -> bool {
+fn check_request_auth(
+    req: &ParsedRequest,
+    expected_token: Option<&str>,
+    case_insensitive: bool,
+) -> bool {
     let Some(expected) = expected_token.map(str::trim).filter(|t| !t.is_empty()) else {
         return true;
     };
     let expected_bytes = expected.as_bytes();
+    let eq = |a: &[u8], b: &[u8]| -> bool {
+        if case_insensitive {
+            constant_time_eq_ascii_icase(a, b)
+        } else {
+            constant_time_eq(a, b)
+        }
+    };
     if let Some(ref x_tok) = req.blip_token_header {
-        if constant_time_eq(x_tok.trim().as_bytes(), expected_bytes) {
+        if eq(x_tok.trim().as_bytes(), expected_bytes) {
             return true;
         }
     }
@@ -452,7 +581,7 @@ fn check_request_auth(req: &ParsedRequest, expected_token: Option<&str>) -> bool
             .strip_prefix("Bearer ")
             .or_else(|| trimmed.strip_prefix("bearer "))
         {
-            if constant_time_eq(bearer.trim().as_bytes(), expected_bytes) {
+            if eq(bearer.trim().as_bytes(), expected_bytes) {
                 return true;
             }
         }
@@ -613,8 +742,11 @@ fn handle_connection(
             None => (req.target.as_str(), None),
         };
 
-        if !check_request_auth(&req, cfg.token.as_deref()) {
+        if !check_request_auth(&req, cfg.token.as_deref(), cfg.token_case_insensitive) {
             stats.rejected_auth.fetch_add(1, Ordering::Relaxed);
+            if cfg.auth_fail_delay_ms > 0 {
+                thread::sleep(Duration::from_millis(cfg.auth_fail_delay_ms));
+            }
             let _ = write_simple_response(
                 &mut writer,
                 401,
@@ -658,6 +790,7 @@ fn handle_connection(
                     "protocol": "http/1.1",
                     "max_request_mb": cfg.max_request_mb,
                     "auth_required": cfg.token.as_deref().is_some_and(|t| !t.trim().is_empty()),
+                    "auth_mode": cfg.auth_mode_label(),
                     "endpoints": {
                         "ping": "/__ping",
                         "down": "/__down",
@@ -962,6 +1095,61 @@ fn format_uptime(d: Duration) -> String {
     }
 }
 
+fn build_serve_client_hints(
+    addr: SocketAddr,
+    cfg: &ServeConfig,
+    lan_ip: Option<&str>,
+    tailscale_ip: Option<&str>,
+    masked: bool,
+) -> Vec<(String, String)> {
+    let tok_suffix = match cfg.token.as_deref().filter(|t| !t.trim().is_empty()) {
+        Some(tok) if cfg.auto_generated_token => {
+            if masked {
+                format!(" --token {MASK_ASCII}")
+            } else {
+                format!(" --token {tok}")
+            }
+        }
+        Some(_) => " --token <TOKEN>".to_string(),
+        None => String::new(),
+    };
+    let port = addr.port();
+    let mut hints = Vec::new();
+    if addr.ip().is_unspecified() {
+        if let Some(ip) = lan_ip {
+            let disp = if masked { MASK_ASCII } else { ip };
+            hints.push((
+                "LAN".to_string(),
+                format!("blip --server http://{disp}:{port}{tok_suffix}"),
+            ));
+        }
+        if let Some(ts) = tailscale_ip {
+            let disp = if masked { MASK_ASCII } else { ts };
+            hints.push((
+                "Tailscale".to_string(),
+                format!("blip --server http://{disp}:{port}{tok_suffix}"),
+            ));
+        }
+        if hints.is_empty() {
+            hints.push((
+                "Client".to_string(),
+                format!("blip --server http://<host-ip>:{port}{tok_suffix}"),
+            ));
+        }
+    } else {
+        let host_port = if masked {
+            format!("{MASK_ASCII}:{port}")
+        } else {
+            addr.to_string()
+        };
+        hints.push((
+            "Client".to_string(),
+            format!("blip --server http://{host_port}{tok_suffix}"),
+        ));
+    }
+    hints
+}
+
 pub fn run_serve(cfg: ServeConfig, headless_cli: bool) -> i32 {
     if headless_cli || cfg.as_json || !io::stdout().is_terminal() {
         run_serve_cli(cfg)
@@ -996,43 +1184,91 @@ pub fn run_serve_cli(cfg: ServeConfig) -> i32 {
     let exposed = server.is_exposed();
     let stats = server.stats();
     let rx = server.take_event_rx();
+    let (lan_ip, tailscale_ip) = if addr.ip().is_unspecified() {
+        detect_serve_advertised_ips()
+    } else {
+        (None, None)
+    };
 
     let is_tty = io::stdout().is_terminal();
     let use_color = is_tty && !cfg.no_color && std::env::var("NO_COLOR").is_err() && !cfg.as_json;
     let out = CliPrinter::new(use_color, is_tty, &cfg.theme);
 
     if cfg.as_json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "event": "listening",
-                "version": VERSION,
-                "bind": addr.to_string(),
-                "auth": has_auth,
-                "exposed": exposed,
-                "max_connections": cfg.max_connections,
-                "max_request_mb": cfg.max_request_mb,
-            })
-        );
+        let mut obj = serde_json::json!({
+            "event": "listening",
+            "version": VERSION,
+            "bind": addr.to_string(),
+            "auth": has_auth,
+            "auth_mode": cfg.auth_mode_label(),
+            "exposed": exposed,
+            "max_connections": cfg.max_connections,
+            "max_request_mb": cfg.max_request_mb,
+        });
+        if let Some(map) = obj.as_object_mut() {
+            if cfg.auto_generated_token && !cfg.privacy {
+                if let Some(ref code) = cfg.token {
+                    map.insert(
+                        "pairing_code".to_string(),
+                        serde_json::Value::String(code.clone()),
+                    );
+                }
+            }
+            if !cfg.privacy {
+                if let Some(ref ip) = lan_ip {
+                    map.insert("lan_ip".to_string(), serde_json::Value::String(ip.clone()));
+                }
+                if let Some(ref ts) = tailscale_ip {
+                    map.insert(
+                        "tailscale_ip".to_string(),
+                        serde_json::Value::String(ts.clone()),
+                    );
+                }
+            }
+        }
+        println!("{obj}");
         let _ = io::stdout().flush();
     } else {
+        let listen_disp = if cfg.privacy {
+            format!("http://{}:{}", MASK_ASCII, addr.port())
+        } else {
+            format!("http://{addr}")
+        };
         println!(
             "{}",
             out.style(
-                &format!("blip v{VERSION} server listening on http://{addr}"),
+                &format!("blip v{VERSION} server listening on {listen_disp}"),
                 &["accent", "bold"]
             )
         );
-        let auth_str = if has_auth {
-            "Token required (Authorization: Bearer / X-Blip-Token)"
+        if cfg.auto_generated_token {
+            let code_disp = if cfg.privacy {
+                MASK_ASCII.to_string()
+            } else {
+                cfg.token.clone().unwrap_or_default()
+            };
+            println!(
+                "  {} {} {}",
+                out.style("Token    :", &["muted"]),
+                out.style(&code_disp, &["accent", "bold"]),
+                out.style("(auto-generated · case-insensitive)", &["muted"])
+            );
+        } else if has_auth {
+            println!(
+                "  {} {}",
+                out.style("Auth     :", &["muted"]),
+                out.style(
+                    "Token required (Authorization: Bearer / X-Blip-Token)",
+                    &["down"]
+                )
+            );
         } else {
-            "Open (no --token set)"
-        };
-        println!(
-            "  {} {}",
-            out.style("Auth     :", &["muted"]),
-            out.style(auth_str, if has_auth { &["down"] } else { &["warn"] })
-        );
+            println!(
+                "  {} {}",
+                out.style("Auth     :", &["muted"]),
+                out.style("Open (--no-auth)", &["warn"])
+            );
+        }
         println!(
             "  {} max {} connections · max {} MB/request · endpoints: /__blip /__ping /__down /__up",
             out.style("Limits   :", &["muted"]),
@@ -1043,26 +1279,32 @@ pub fn run_serve_cli(cfg: ServeConfig) -> i32 {
             println!(
                 "  {}",
                 out.style(
-                    "WARNING: Listening on non-loopback address without --token (pass --token or BLIP_SERVER_TOKEN to restrict access)",
+                    "WARNING: Listening on non-loopback address with --no-auth (pass --token or omit --no-auth to restrict access)",
                     &["warn", "bold"]
                 )
             );
+        } else if exposed && cfg.auto_generated_token {
+            println!(
+                "  {}",
+                out.style(
+                    "Tip: For public internet exposure, pass a longer --token <SECRET> (4-char code is ideal for LAN/VPN).",
+                    &["muted"]
+                )
+            );
         }
-        println!(
-            "  {} {}",
-            out.style("Client   :", &["muted"]),
-            out.style(
-                &format!(
-                    "blip --server http://{addr}{}",
-                    if has_auth {
-                        " --server-token <TOKEN>"
-                    } else {
-                        ""
-                    }
-                ),
-                &["white"]
-            )
-        );
+        for (lbl, cmd) in build_serve_client_hints(
+            addr,
+            &cfg,
+            lan_ip.as_deref(),
+            tailscale_ip.as_deref(),
+            cfg.privacy,
+        ) {
+            println!(
+                "  {} {}",
+                out.style(&format!("{lbl:<9}:"), &["muted"]),
+                out.style(&cmd, &["white"])
+            );
+        }
         println!("{}", out.style("Press Ctrl-C to stop.", &["muted"]));
         let _ = io::stdout().flush();
     }
@@ -1221,12 +1463,17 @@ fn run_serve_tui(cfg: ServeConfig) -> i32 {
     let addr = server.addr();
     let exposed = server.is_exposed();
     let has_auth = cfg.token.as_deref().is_some_and(|t| !t.trim().is_empty());
+    let (lan_ip, tailscale_ip) = if addr.ip().is_unspecified() {
+        detect_serve_advertised_ips()
+    } else {
+        (None, None)
+    };
 
     let res = (|| -> io::Result<()> {
         while !stop_check.load(Ordering::Relaxed) {
             let now = Instant::now();
             let dt = now.duration_since(ui.last_sample_at).as_secs_f64();
-            if dt >= 0.25 {
+            if dt >= 0.10 {
                 let s_now = stats.bytes_sent.load(Ordering::Relaxed);
                 let r_now = stats.bytes_received.load(Ordering::Relaxed);
                 let ds = s_now.saturating_sub(ui.last_sent);
@@ -1240,11 +1487,11 @@ fn run_serve_tui(cfg: ServeConfig) -> i32 {
                     ui.peak_up_mbps = ui.cur_up_mbps;
                 }
                 ui.down_samples.push(ui.cur_down_mbps);
-                if ui.down_samples.len() > 64 {
+                if ui.down_samples.len() > 96 {
                     ui.down_samples.remove(0);
                 }
                 ui.up_samples.push(ui.cur_up_mbps);
-                if ui.up_samples.len() > 64 {
+                if ui.up_samples.len() > 96 {
                     ui.up_samples.remove(0);
                 }
                 ui.last_sent = s_now;
@@ -1253,10 +1500,20 @@ fn run_serve_tui(cfg: ServeConfig) -> i32 {
             }
 
             terminal.draw(|f| {
-                render_serve_tui(f, &ui, &cfg, &stats, addr, exposed, has_auth);
+                render_serve_tui(
+                    f,
+                    &ui,
+                    &cfg,
+                    &stats,
+                    addr,
+                    exposed,
+                    has_auth,
+                    lan_ip.as_deref(),
+                    tailscale_ip.as_deref(),
+                );
             })?;
 
-            if event::poll(Duration::from_millis(80))? {
+            if event::poll(Duration::from_millis(40))? {
                 if let Event::Key(key) = event::read()? {
                     if key.kind == KeyEventKind::Press {
                         match key.code {
@@ -1303,6 +1560,8 @@ fn render_serve_tui(
     addr: SocketAddr,
     exposed: bool,
     has_auth: bool,
+    lan_ip: Option<&str>,
+    tailscale_ip: Option<&str>,
 ) {
     let area = f.area();
     let colors = TuiColors::from_theme(&ui.theme, ui.no_color);
@@ -1368,22 +1627,50 @@ fn render_serve_tui(
     let auth_rej = stats.rejected_auth.load(Ordering::Relaxed);
     let uptime = format_uptime(stats.started_at.elapsed());
 
-    let auth_badge = if has_auth {
-        Span::styled(
-            "Protected (token)",
-            Style::default()
-                .fg(colors.down)
-                .add_modifier(Modifier::BOLD),
-        )
+    let auth_line = if cfg.auto_generated_token {
+        let code_disp = if ui.privacy {
+            MASK_VISUAL.to_string()
+        } else {
+            cfg.token.clone().unwrap_or_default()
+        };
+        Line::from(vec![
+            Span::styled("Token    ", Style::default().fg(colors.muted)),
+            Span::styled(
+                code_disp,
+                Style::default()
+                    .fg(colors.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                to_ascii("  (auto · case-insensitive)"),
+                Style::default().fg(colors.muted),
+            ),
+        ])
+    } else if has_auth {
+        Line::from(vec![
+            Span::styled("Auth     ", Style::default().fg(colors.muted)),
+            Span::styled(
+                "Protected (--token)",
+                Style::default()
+                    .fg(colors.down)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ])
     } else if exposed {
-        Span::styled(
-            "OPEN on non-loopback (consider --token)",
-            Style::default()
-                .fg(colors.warn)
-                .add_modifier(Modifier::BOLD),
-        )
+        Line::from(vec![
+            Span::styled("Auth     ", Style::default().fg(colors.muted)),
+            Span::styled(
+                "OPEN on non-loopback (--no-auth)",
+                Style::default()
+                    .fg(colors.warn)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ])
     } else {
-        Span::styled("Open (loopback only)", Style::default().fg(colors.muted))
+        Line::from(vec![
+            Span::styled("Auth     ", Style::default().fg(colors.muted)),
+            Span::styled("Open (--no-auth)", Style::default().fg(colors.muted)),
+        ])
     };
 
     let bind_disp = if ui.privacy {
@@ -1391,6 +1678,11 @@ fn render_serve_tui(
     } else {
         format!("http://{addr}")
     };
+    let client_hints = build_serve_client_hints(addr, cfg, lan_ip, tailscale_ip, ui.privacy);
+    let primary_cmd = client_hints
+        .first()
+        .map(|(_, c)| c.clone())
+        .unwrap_or_else(|| format!("blip --server http://{addr}"));
     let profile_lines = vec![
         Line::from(vec![
             Span::styled("Listen   ", Style::default().fg(colors.muted)),
@@ -1405,9 +1697,10 @@ fn render_serve_tui(
                 Style::default().fg(colors.muted),
             ),
         ]),
+        auth_line,
         Line::from(vec![
-            Span::styled("Auth     ", Style::default().fg(colors.muted)),
-            auth_badge,
+            Span::styled("Connect  ", Style::default().fg(colors.muted)),
+            Span::styled(primary_cmd, Style::default().fg(colors.white)),
         ]),
         Line::from(vec![
             Span::styled("Streams  ", Style::default().fg(colors.muted)),
@@ -1573,14 +1866,26 @@ fn render_serve_tui(
             .unwrap_or_default();
         let vis_h = log_inner.height.saturating_sub(1) as usize;
         if events.is_empty() {
-            f.render_widget(
-                Paragraph::new(Span::styled(
-                    format!(
-                        "Waiting for clients... run `blip --server http://{addr}` from another terminal or host"
+            let mut wait_lines: Vec<Line<'static>> = Vec::new();
+            for (lbl, cmd) in &client_hints {
+                wait_lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("Waiting ({lbl}): "),
+                        Style::default().fg(colors.muted),
                     ),
+                    Span::styled(cmd.clone(), Style::default().fg(colors.white)),
+                ]));
+            }
+            if wait_lines.is_empty() {
+                wait_lines.push(Line::from(Span::styled(
+                    format!("Waiting for clients... run `blip --server http://{addr}`"),
                     Style::default().fg(colors.muted),
-                )),
-                Rect::new(log_inner.x, log_inner.y + 1, log_inner.width, 1),
+                )));
+            }
+            let avail_h = (vis_h as u16).min(wait_lines.len() as u16);
+            f.render_widget(
+                Paragraph::new(wait_lines),
+                Rect::new(log_inner.x, log_inner.y + 1, log_inner.width, avail_h),
             );
         } else {
             for (idx, ev) in events.iter().take(vis_h).enumerate() {

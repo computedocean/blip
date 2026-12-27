@@ -19,7 +19,7 @@
   - `src/export.rs` — CSV/JSON/Markdown export formatters, privacy masking, and atomic writes
   - `src/config.rs` — `~/.blip/config.json` (`BLIP_CONFIG`) loader, atomic `save_custom_servers` / `upsert_custom_server` / `remove_custom_server`, and `CLI > env > config > default` precedence
   - `src/history.rs` — Thread-safe SQLite `HistoryStore` with idempotent migrations (stores `pinned_servers` and UI prefs)
-  - `src/serve.rs` — Built-in pure-Rust HTTP/1.1 keep-alive `--serve` server (`/__blip`, `/__ping`, `/__down`, `/__up`), constant-time `--token` auth, connection/size caps, interactive TUI monitor, and headless `--cli`/`--json` mode
+  - `src/serve.rs` — Built-in pure-Rust HTTP/1.1 keep-alive `--serve` server (default `127.0.0.1:5210`, `--lan`, `--port`, auto 4-char pairing code / `--token` / `--no-auth`, connection/size caps, `100 ms` TUI monitor, and headless `--cli`/`--json`)
   - `src/servers.rs` — Offline Cloudflare fallback, Ed25519-signed verified registry (`~/.blip/verified_servers.json` + `.sig` via `ring`), cached community LibreSpeed catalog (`~/.blip/servers.json`), custom `config.json` servers, DNS Anti-SSRF guard, curated `Link` capacity tiers, smart `auto` URL probing, parallel RTT probes, and geo-aware `--fastest`
   - `src/engine.rs` — `SpeedTestRunner`, Cloudflare/LibreSpeed/StaticHttp/Blip speed test pipeline, clean `download-only` mode, auto-stretch data-usage tracking, RFC 5389 UDP STUN + loaded packet loss, native Windows `IcmpSendEcho`, saturation guard, macOS/Linux/Windows interface & VPN detection
   - `src/update.rs` — GitHub Releases update checker, release notes/embedded `CHANGELOG.md` extraction, `~/.blip/update.json` cache, cross-platform install channel detection, clipboard/browser helpers
