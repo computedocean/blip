@@ -396,7 +396,7 @@ blip --history --db /path/to.db     # Use a custom SQLite database
 | `-s`, `--size {25,50,100}` | `50` | Test preset (legacy MB alias: `25` = Quick 4s, `50` = Standard 8s, `100` = Extended 12s) |
 | `--duration SECS` | preset | Target duration per transfer phase in seconds (`2`–`60`) |
 | `--streams N` | `auto` | Parallel TCP streams per phase (`1`–`16`; default: adaptive auto up to 16 streams) |
-| `--max-bytes MB` | preset | Maximum transfer ceiling per phase in MB (`10`–`10000`; auto-stretches on `>=1 Gbps` unless explicit) |
+| `--max-bytes MB` | preset | Hard transfer ceiling per phase in MB (`10`–`10000`; without it, `>=1 Gbps` links auto-stretch up to `10000 MB` with an inline notice) |
 | `-p`, `--privacy` | `false` | Enable Privacy Mode (redact ISP, location, IPs, device, VPN, edge) |
 | `--no-privacy` | — | Disable Privacy Mode even when the config file enables it |
 | `--no-save` | `false` | Do not save the CLI test result to SQLite history (CLI mode only) |
@@ -405,10 +405,23 @@ blip --history --db /path/to.db     # Use a custom SQLite database
 | `--unit mbps\|auto` | saved pref / `mbps` | Speed display unit for `--history` (overrides the saved TUI `[M]` preference) |
 | `--no-color` / `--color` | auto | Force ANSI colors off or on |
 | `--no-unicode` / `--unicode` | auto | Force ASCII or Unicode boxes, bars, and glyphs |
-| `--server VALUE` | `cloudflare` | Test server name, hostname, ID, or URL (`https://...`) |
-| `--fastest` | `false` | Probe up to 10 candidate servers in parallel and pick the lowest-RTT healthy node (conflicts with `--server`) |
+| `--server VALUE` | `cloudflare` | Test server name, hostname, ID, or HTTP(S) URL |
+| `--server-kind KIND` | `auto` | Protocol for ad-hoc/custom `--server` URLs (`auto`, `http`, `librespeed`, `blip`; `auto` probes `/__blip`, `/empty.php`, then static HTTP) |
+| `--up-url URL` | — | Explicit upload endpoint URL for custom or static HTTP servers |
+| `--ping-url URL` | — | Explicit latency probe URL for custom servers |
+| `--download-only` | `false` | Skip the upload phase (automatic for static HTTP URLs without `--up-url`, emitting `upload_mbps: null` in JSON) |
+| `--server-token TOKEN` | — | Bearer / `X-Blip-Token` auth token for protected custom or `blip --serve` endpoints (overrides `BLIP_SERVER_TOKEN`) |
+| `--fastest` | `false` | Probe verified candidate servers in parallel and pick the lowest-RTT healthy node (conflicts with `--server`) |
+| `--include-community` | `false` | Include community LibreSpeed nodes in `--fastest` auto-selection |
+| `--include-custom` | `false` | Include user-defined custom servers in `--fastest` auto-selection |
 | `--country COUNTRY` | — | Select a test server by country code or name (e.g., `BE`, `DE`, `Germany`) |
-| `--list-servers` | `false` | List available test servers (filter with `--country`, supports `--json`) and exit |
+| `--list-servers` | `false` | List available test servers (supports `--trusted-only`, `--all`, `--ping`, `--sort`, `--country`, `--json`) and exit |
+| `--trusted-only` / `--all` | `--all` | Show only `verified` + `custom` servers or all servers (including `community`) in `--list-servers` |
+| `--ping` | `false` | Probe live RTT latency for listed servers in `--list-servers` |
+| `--sort FIELD` | `default` | Sort order for `--list-servers` (`default`, `rtt`, `country`, `name`; `rtt` implies `--ping`) |
+| `--server-add` | `false` | Atomically add or update a custom server in `~/.blip/config.json` (use with `--name`, `--url`, optional `--id`, `--country`, `--server-kind`, `--up-url`, `--ping-url`, `--server-token`) |
+| `--server-remove ID` | — | Remove a custom server from `~/.blip/config.json` by ID or name |
+| `--server-pin ID` / `--server-unpin ID` | — | Pin or unpin a favorite server ID to the top of `[G]` and `--list-servers` (stored in SQLite preferences) |
 | `--ca-cert PATH` | — | Path to a custom PEM CA certificate bundle (overrides `BLIP_CA_CERT` / `SSL_CERT_FILE`; OS system CAs are trusted by default) |
 | `--expect-edge IATA` | — | Warn on `stderr` and set `"edge_matched"` in JSON if Cloudflare edge IATA differs (e.g., `BOM`) |
 | `--install-desktop` | `false` | Install a Linux `.desktop` launcher (`~/.local/share/applications/blip.desktop`) and exit |
@@ -425,17 +438,22 @@ blip --history --db /path/to.db     # Use a custom SQLite database
 By default, `blip` tests against `speed.cloudflare.com` (Anycast). You can also pick built-in regional nodes, the cached LibreSpeed directory (`~/.blip/servers.json`, 24h TTL), or self-hosted endpoints:
 
 ```bash
+blip --list-servers --trusted-only --ping # Live RTT across verified + custom nodes
 blip --list-servers --country Germany
-blip --fastest                         # Probe up to 10 nodes in parallel and pick lowest RTT
-blip --fastest --country DE            # Fastest node in Germany
-blip --bufferbloat --plan 300/100      # Bufferbloat soak + >=75% plan saturation guard
+blip --fastest                            # Probe verified nodes in parallel and pick lowest RTT
+blip --fastest --include-community        # Also include community LibreSpeed nodes
+blip --fastest --country DE               # Fastest verified node in Germany
+blip --bufferbloat --plan 300/100         # Bufferbloat soak + >=75% plan saturation guard
 blip --country BE
 blip --server nuremberg
-blip --server https://speed.example.org/           # LibreSpeed base URL
-blip --server https://mirror.example.org/100MB.bin # Static file (streaming GET)
+blip --server https://speed.example.org/              # Auto-probed (/ __blip -> /empty.php -> static HTTP)
+blip --server https://mirror.example.org/100MB.bin    # Static HTTP file (clean download-only unless --up-url set)
+blip --server https://files.example.org/pkg.whl --server-kind http --download-only
+blip --server-add --name "Home NAS" --url http://192.168.1.50:8080 --server-kind blip
+blip --server-pin hetzner-nbg1
 ```
 
-In the TUI, press `G` to open the **Server / Country Picker**.
+In the TUI, press `G` to open the **Server Picker**: view live background RTTs and trust badges (`verified`, `custom`, `community`), press `/` to filter, `o`/`O` to sort (starting with RTT asc, then Country, Name, Default), `F` to auto-pick the fastest verified node, `*` or `P` to pin favorites, `V` to toggle Trusted-Only vs All, and `A` / `E` / `D` to add, edit (with `Ctrl+T` live probe), or delete custom servers saved atomically to `~/.blip/config.json`.
 
 **Cron & Anycast consistency:** Because Cloudflare Anycast routes via BGP, pin a non-Anycast server (`--server nuremberg`) or pass `--expect-edge BOM` to warn on `stderr` and set `"edge_matched": false` in `--json` if the edge shifts. Filter history with `blip --history --server nuremberg` (or `BOM`).
 

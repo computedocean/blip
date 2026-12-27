@@ -127,7 +127,10 @@ Target duration per transfer phase in seconds (2\-60; overrides preset).
 Parallel TCP streams per phase (1\-16; default: adaptive auto-scaling from 2 to 16 streams).
 .TP
 .BI \-\-max\-bytes " MB"
-Maximum transfer ceiling per phase in megabytes (10\-10000; safety cap, auto-stretches on >=1 Gbps links unless explicitly set).
+Hard transfer ceiling per phase in megabytes (10\-10000). Without this flag,
+links >=1 Gbps auto-stretch up to 10000 MB per phase and display an inline
+notice pointing to
+.BR \-\-max\-bytes .
 .TP
 .BI \-\-plan " DOWN[/UP]"
 Expected ISP plan speed in Mbps (e.g.,
@@ -184,19 +187,57 @@ Force ANSI colors off or on, overriding terminal auto-detection and
 Force ASCII or Unicode box-drawing, bars, sparklines, and glyphs.
 .TP
 .BI \-\-server " VALUE"
-Select a test server by name, hostname, ID, or URL (default:
+Select a test server by name, hostname, ID, or HTTP(S) URL (default:
 .BR cloudflare ).
 When combined with
 .BR \-\-history ,
 filters saved runs and summary stats by server ID or edge node IATA
 (case-insensitive).
 .TP
+.BI \-\-server\-kind " KIND"
+Protocol for ad-hoc or custom
+.B \-\-server
+URLs:
+.BR auto " (default: probes " /__blip ", " /empty.php ", then static HTTP),"
+.BR http ", " librespeed ", or " blip .
+.TP
+.BI \-\-up\-url " URL"
+Explicit upload endpoint URL for custom or static HTTP servers.
+.TP
+.BI \-\-ping\-url " URL"
+Explicit ping/latency probe URL for custom servers.
+.TP
+.B \-\-download\-only
+Skip the upload phase (automatic for static HTTP URLs without
+.BR \-\-up\-url ;
+emits
+.B upload_mbps: null
+in JSON output).
+.TP
+.BI \-\-server\-token " TOKEN"
+Bearer /
+.B X\-Blip\-Token
+authentication token for protected custom or
+.B blip \-\-serve
+endpoints (overrides
+.BR BLIP_SERVER_TOKEN ).
+.TP
 .B \-\-fastest
-Probe up to 10 candidate servers in parallel (optionally scoped by
+Probe verified candidate servers in parallel (optionally scoped by
 .BR \-\-country )
 and automatically run against the lowest-RTT healthy node.
 Conflicts with
 .BR \-\-server .
+.TP
+.B \-\-include\-community
+Include community LibreSpeed nodes in
+.B \-\-fastest
+auto-selection.
+.TP
+.B \-\-include\-custom
+Include user-defined custom servers in
+.B \-\-fastest
+auto-selection.
 .TP
 .BI \-\-expect\-edge " IATA"
 Warn on standard error and set
@@ -215,11 +256,48 @@ Select a test server by country code or name (e.g.,
 .BR BE ", " DE ", " Germany ).
 .TP
 .B \-\-list\-servers
-List available test servers (filterable with
-.BR \-\-country ,
-supports
-.BR \-\-json )
+List available test servers (supports
+.BR \-\-trusted\-only ", " \-\-all ", " \-\-ping ", " \-\-country ", and " \-\-json )
 and exit.
+.TP
+.BR \-\-trusted\-only " / " \-\-all
+Show only
+.B verified
+and
+.B custom
+servers or all servers (including
+.B community
+LibreSpeed nodes) in
+.BR \-\-list\-servers .
+.TP
+.B \-\-ping
+Probe live RTT latency for listed servers in
+.BR \-\-list\-servers .
+.TP
+.BI \-\-sort " FIELD"
+Sort order for
+.BR \-\-list\-servers :
+.BR default ", " rtt " (ascending, implies " \-\-ping "), " country ", or " name .
+.TP
+.B \-\-server\-add
+Atomically add or update a custom server in
+.I ~/.blip/config.json
+(preserving all other keys; use with
+.BR \-\-name ", " \-\-url ,
+and optional
+.BR \-\-id ", " \-\-country ", " \-\-server\-kind ", " \-\-up\-url ", " \-\-ping\-url ", " \-\-server\-token ).
+.TP
+.BI \-\-server\-remove " ID_OR_NAME"
+Remove a custom server from
+.I ~/.blip/config.json
+by ID or name.
+.TP
+.BR \-\-server\-pin " / " \-\-server\-unpin " " \fIID\fR
+Pin or unpin a favorite server ID to the top of
+.B [G]
+and
+.B \-\-list\-servers
+(stored in SQLite preferences).
 .TP
 .BI \-\-ca\-cert " PATH"
 Path to a custom PEM CA certificate bundle added alongside the OS system trust store and bundled
@@ -314,7 +392,22 @@ persisted in history preferences and respected by
 .BR \-\-history ).
 .TP
 .B G
-Open the Server / Country picker modal.
+Open the Server Picker modal with live background RTT probes, trust badges
+.RB ( verified / custom / community ),
+.B /
+filter mode,
+.B o / O
+sorting (starts with RTT asc, then Country, Name, Default),
+.B F
+fastest auto-pick,
+.B * / P
+pin favorites,
+.B V
+Trusted-Only vs All view, and
+.B A / E / D
+inline custom server editor (with
+.B Ctrl+T
+live probe).
 .TP
 .B P
 Toggle Privacy Mode.
@@ -371,6 +464,15 @@ Standard path to a custom PEM CA certificate bundle (used when
 and
 .B BLIP_CA_CERT
 are unset).
+.TP
+.B BLIP_SERVER_TOKEN
+Default bearer /
+.B X\-Blip\-Token
+auth token for protected custom or
+.B blip \-\-serve
+endpoints when
+.B \-\-server\-token
+is not passed.
 .TP
 .B BLIP_THEME
 Override the color theme name.

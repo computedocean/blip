@@ -1017,10 +1017,12 @@ fn test_multistream_mock_server_and_cancel() {
         country: "US".to_string(),
         location: "Localhost".to_string(),
         provider: ProviderKind::LibreSpeed,
+        trust: crate::servers::TrustTier::Custom,
         host: format!("127.0.0.1:{}", addr.port()),
         ping_url: format!("http://127.0.0.1:{}/empty", addr.port()),
         down_url: format!("http://127.0.0.1:{}/down", addr.port()),
         up_url: format!("http://127.0.0.1:{}/up", addr.port()),
+        token: None,
     };
 
     let runner = SpeedTestRunner::new();
@@ -1481,10 +1483,12 @@ fn test_idle_ping_reuses_warm_keepalive_and_server_timing() {
         country: "US".to_string(),
         location: "Localhost".to_string(),
         provider: ProviderKind::LibreSpeed,
+        trust: crate::servers::TrustTier::Custom,
         host: format!("127.0.0.1:{}", addr.port()),
         ping_url: format!("http://127.0.0.1:{}/empty", addr.port()),
         down_url: format!("http://127.0.0.1:{}/down", addr.port()),
         up_url: format!("http://127.0.0.1:{}/up", addr.port()),
+        token: None,
     };
 
     let opts = TestOptions {
@@ -2096,10 +2100,12 @@ fn test_static_http_ping_handles_servers_that_drop_head() {
         country: "DE".to_string(),
         location: "Nuremberg, DE".to_string(),
         provider: ProviderKind::StaticHttp,
+        trust: crate::servers::TrustTier::Custom,
         host: format!("127.0.0.1:{}", addr.port()),
         ping_url: format!("http://127.0.0.1:{}/100MB.bin", addr.port()),
         down_url: format!("http://127.0.0.1:{}/100MB.bin", addr.port()),
         up_url: format!("http://127.0.0.1:{}/up", addr.port()),
+        token: None,
     };
 
     let runner = SpeedTestRunner::new();
@@ -2383,6 +2389,7 @@ fn test_hetzner_builtin_endpoints_and_custom_id_fallback() {
         down_url: Some("https://mirror.example.org/100MB.bin".to_string()),
         up_url: None,
         ping_url: None,
+        token: None,
     }]);
     assert_eq!(custom.len(), 1);
     assert!(!custom[0].id.is_empty());
@@ -2496,10 +2503,12 @@ fn test_static_http_six_stream_download_avoids_range_416() {
         country: "DE".to_string(),
         location: "Nuremberg, DE".to_string(),
         provider: ProviderKind::StaticHttp,
+        trust: crate::servers::TrustTier::Custom,
         host: format!("127.0.0.1:{}", addr.port()),
         ping_url: format!("http://127.0.0.1:{}/", addr.port()),
         down_url: format!("http://127.0.0.1:{}/1GB.bin", addr.port()),
         up_url: format!("http://127.0.0.1:{}/up", addr.port()),
+        token: None,
     };
 
     let runner = SpeedTestRunner::new();
@@ -3474,10 +3483,12 @@ fn test_pick_fastest_server_mock_offline() {
             country: "DE".to_string(),
             location: "Slow, DE".to_string(),
             provider: ProviderKind::LibreSpeed,
+            trust: crate::servers::TrustTier::Verified,
             host: format!("127.0.0.1:{}", slow_addr.port()),
             ping_url: format!("http://127.0.0.1:{}/empty", slow_addr.port()),
             down_url: format!("http://127.0.0.1:{}/garbage", slow_addr.port()),
             up_url: format!("http://127.0.0.1:{}/empty", slow_addr.port()),
+            token: None,
         },
         ServerSpec {
             id: "mock-fast".to_string(),
@@ -3485,10 +3496,12 @@ fn test_pick_fastest_server_mock_offline() {
             country: "DE".to_string(),
             location: "Fast, DE".to_string(),
             provider: ProviderKind::LibreSpeed,
+            trust: crate::servers::TrustTier::Verified,
             host: format!("127.0.0.1:{}", fast_addr.port()),
             ping_url: format!("http://127.0.0.1:{}/empty", fast_addr.port()),
             down_url: format!("http://127.0.0.1:{}/garbage", fast_addr.port()),
             up_url: format!("http://127.0.0.1:{}/empty", fast_addr.port()),
+            token: None,
         },
     ];
 
@@ -3760,4 +3773,575 @@ nT/LfCqcPyqb5FAQc6ACxIeYkEi+3wSfFA==\n\
         "expected default client to reject private CA, got {err_def:?}"
     );
     let _ = h_def.join();
+}
+
+#[test]
+fn test_static_file_url_detection_and_download_only_default() {
+    use crate::servers::{
+        is_static_file_url, resolve_server_with_options, ProviderKind, ServerKindHint,
+        ServerResolveOptions, TrustTier,
+    };
+
+    for url in [
+        "https://files.pythonhosted.org/packages/foo-1.0-py3-none-any.whl",
+        "https://releases.example.com/archive.tar.gz?dl=1",
+        "https://mirror.example.org/ubuntu.iso",
+        "https://cdn.example.net/installer.dmg#hash",
+        "https://nas.local/100MB.bin",
+    ] {
+        assert!(is_static_file_url(url), "expected static file URL: {url}");
+        let srv =
+            resolve_server_with_options(Some(url), None, &[], &ServerResolveOptions::default())
+                .unwrap();
+        assert_eq!(srv.provider, ProviderKind::StaticHttp);
+        assert_eq!(srv.trust, TrustTier::Custom);
+        assert!(
+            srv.is_download_only(),
+            "static URL without --up-url must default to download-only (no postman-echo)"
+        );
+        assert!(srv.up_url.is_empty());
+        assert!(srv.cross_host_upload_host().is_none());
+    }
+
+    assert!(!is_static_file_url("https://speed.example.org/"));
+    assert!(!is_static_file_url(
+        "https://speed.example.org/backend/garbage.php"
+    ));
+
+    // Explicit --up-url disables download-only on static HTTP URL
+    let with_up = resolve_server_with_options(
+        Some("https://mirror.example.org/test.whl"),
+        None,
+        &[],
+        &ServerResolveOptions {
+            kind: ServerKindHint::Auto,
+            up_url: Some("https://upload.example.org/sink".to_string()),
+            ping_url: Some("https://mirror.example.org/ping".to_string()),
+            token: Some("secret-123".to_string()),
+            allow_network_probe: false,
+        },
+    )
+    .unwrap();
+    assert!(!with_up.is_download_only());
+    assert_eq!(with_up.up_url, "https://upload.example.org/sink");
+    assert_eq!(with_up.ping_url, "https://mirror.example.org/ping");
+    assert_eq!(with_up.token.as_deref(), Some("secret-123"));
+
+    // Explicit --server-kind blip builds /__ping, /__down, /__up
+    let blip_srv = resolve_server_with_options(
+        Some("http://10.0.0.5:8080/"),
+        None,
+        &[],
+        &ServerResolveOptions {
+            kind: ServerKindHint::Blip,
+            ..ServerResolveOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(blip_srv.provider, ProviderKind::Blip);
+    assert_eq!(blip_srv.ping_url, "http://10.0.0.5:8080/__ping");
+    assert_eq!(blip_srv.down_url, "http://10.0.0.5:8080/__down");
+    assert_eq!(blip_srv.up_url, "http://10.0.0.5:8080/__up");
+}
+
+#[test]
+fn test_detect_url_provider_mock_http_offline() {
+    use crate::servers::{detect_url_provider, ProviderKind};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn spawn_responder(
+        handler: impl Fn(&str) -> &'static [u8] + Send + Sync + 'static,
+    ) -> (u16, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let handler = Arc::new(handler);
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let h = handler.clone();
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        if let Ok(n) = stream.read(&mut buf) {
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let first = req.lines().next().unwrap_or("");
+                            let _ = stream.write_all(h(first));
+                            let _ = stream.flush();
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (port, stop, handle)
+    }
+
+    // 1. Native blip --serve responds on /__blip
+    let (p_blip, s_blip, h_blip) = spawn_responder(|req| {
+        if req.starts_with("GET /__blip") {
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 37\r\nConnection: close\r\n\r\n{\"service\":\"blip\",\"version\":\"0.12.0\"}"
+        } else {
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        }
+    });
+    let kind_blip = detect_url_provider(
+        &format!("http://127.0.0.1:{p_blip}"),
+        None,
+        Duration::from_secs(2),
+    );
+    s_blip.store(true, Ordering::Relaxed);
+    let _ = h_blip.join();
+    assert_eq!(kind_blip, ProviderKind::Blip);
+
+    // 2. LibreSpeed responds 200 empty on /empty.php
+    let (p_ls, s_ls, h_ls) = spawn_responder(|req| {
+        if req.starts_with("GET /empty.php") {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        } else {
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        }
+    });
+    let kind_ls = detect_url_provider(
+        &format!("http://127.0.0.1:{p_ls}"),
+        None,
+        Duration::from_secs(2),
+    );
+    s_ls.store(true, Ordering::Relaxed);
+    let _ = h_ls.join();
+    assert_eq!(kind_ls, ProviderKind::LibreSpeed);
+
+    // 3. Static binary endpoint with no extension responds 206 Partial Content
+    let (p_http, s_http, h_http) = spawn_responder(|req| {
+        if req.starts_with("GET /download/blob") {
+            b"HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Length: 1\r\nConnection: close\r\n\r\nX"
+        } else {
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        }
+    });
+    let kind_http = detect_url_provider(
+        &format!("http://127.0.0.1:{p_http}/download/blob"),
+        None,
+        Duration::from_secs(2),
+    );
+    s_http.store(true, Ordering::Relaxed);
+    let _ = h_http.join();
+    assert_eq!(kind_http, ProviderKind::StaticHttp);
+}
+
+#[test]
+fn test_download_only_engine_run_skips_upload_offline() {
+    use crate::cli::{format_csv_result_ext, format_simple_result_ext, ProfileFields};
+    use crate::engine::{SpeedTestRunner, TestOptions};
+    use crate::servers::{ProviderKind, ServerSpec, TrustTier};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let post_hits = Arc::new(AtomicUsize::new(0));
+    let post_bg = post_hits.clone();
+    let token_seen = Arc::new(AtomicBool::new(false));
+    let token_bg = token_seen.clone();
+
+    let handle = std::thread::spawn(move || {
+        let payload = vec![0x5Au8; 256 * 1024];
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let posts = post_bg.clone();
+                    let tok = token_bg.clone();
+                    let data = payload.clone();
+                    std::thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        if let Ok(n) = stream.read(&mut buf) {
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            if req.contains("X-Blip-Token: test-secret")
+                                && req.contains("Authorization: Bearer test-secret")
+                            {
+                                tok.store(true, Ordering::Relaxed);
+                            }
+                            if req.starts_with("POST ") {
+                                posts.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if req.contains("Range: bytes=0-0") {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nConnection: close\r\n\r\nZ",
+                                );
+                            } else {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    data.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes());
+                                let _ = stream.write_all(&data);
+                            }
+                            let _ = stream.flush();
+                        }
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let server = ServerSpec {
+        id: "mock-dl-only".to_string(),
+        name: "Mock Wheel".to_string(),
+        country: "CUSTOM".to_string(),
+        location: "127.0.0.1".to_string(),
+        provider: ProviderKind::StaticHttp,
+        trust: TrustTier::Custom,
+        host: format!("127.0.0.1:{port}"),
+        ping_url: format!("http://127.0.0.1:{port}/pkg.whl"),
+        down_url: format!("http://127.0.0.1:{port}/pkg.whl"),
+        up_url: String::new(),
+        token: Some("test-secret".to_string()),
+    };
+    assert!(server.is_download_only());
+
+    let runner = SpeedTestRunner::new();
+    let opts = TestOptions {
+        duration_secs: 2,
+        streams: Some(2),
+        max_down_bytes: 2_000_000,
+        max_up_bytes: 2_000_000,
+        explicit_max_bytes: true,
+        download_only: false, // server.is_download_only() alone triggers download-only
+        ..TestOptions::default()
+    };
+    let res = runner.run_test_with_options(&server, opts).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+
+    assert!(res.download_only);
+    assert!(res.down_mbps > 0.0);
+    assert_eq!(res.up_mbps, 0.0);
+    assert_eq!(res.actual_up_mb, 0.0);
+    assert!(res.upload_skipped_reason.is_some());
+    assert_eq!(post_hits.load(Ordering::Relaxed), 0);
+    assert!(
+        token_seen.load(Ordering::Relaxed),
+        "expected Bearer & X-Blip-Token auth headers on custom server requests"
+    );
+
+    let simple = format_simple_result_ext(res.ping_ms, res.down_mbps, res.up_mbps, true);
+    assert!(simple.contains("Upload: skipped (download-only)"));
+
+    let profile = ProfileFields {
+        isp: "Local".into(),
+        location: "Lab".into(),
+        ip: "127.0.0.1".into(),
+        lan_ip: "127.0.0.1".into(),
+        iface: "lo0".into(),
+        vpn: String::new(),
+        edge: "CUSTOM".into(),
+        server: server.host.clone(),
+        protocol: "HTTP/1.1".into(),
+    };
+    let csv = format_csv_result_ext(
+        "2026-12-27 10:00",
+        1.2,
+        500.0,
+        0.0,
+        2.0,
+        0.0,
+        &profile,
+        true,
+    );
+    let data_row = csv.lines().nth(1).unwrap();
+    let cols: Vec<&str> = data_row.split(',').collect();
+    assert_eq!(
+        cols[3], "",
+        "upload_mbps CSV cell should be blank when skipped"
+    );
+    assert_eq!(cols[5], "", "up_mb CSV cell should be blank when skipped");
+}
+
+#[test]
+fn test_atomic_custom_servers_config_preservation_and_token_redaction() {
+    use crate::config::{
+        load_config, remove_custom_server, upsert_custom_server, CustomServerEntry,
+    };
+    use crate::servers::custom_entries_to_specs;
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    std::fs::write(
+        &cfg_path,
+        r#"{
+  "theme": "nord",
+  "privacy": true,
+  "duration": 10,
+  "ca_cert": "/tmp/corp-ca.pem"
+}"#,
+    )
+    .unwrap();
+
+    let entry1 = CustomServerEntry {
+        id: Some("home-nas".to_string()),
+        name: "Home NAS".to_string(),
+        country: "US".to_string(),
+        location: Some("LAN".to_string()),
+        kind: Some("blip".to_string()),
+        url: Some("http://192.168.1.50:8080".to_string()),
+        ping_url: None,
+        down_url: None,
+        up_url: None,
+        token: Some("super-secret-token".to_string()),
+    };
+    let (_, list1) = upsert_custom_server(Some(&cfg_path), entry1).unwrap();
+    assert_eq!(list1.len(), 1);
+
+    // Update existing entry by same ID and verify non-server keys remain intact
+    let entry1_updated = CustomServerEntry {
+        id: Some("home-nas".to_string()),
+        name: "Home NAS 10G".to_string(),
+        country: "US".to_string(),
+        location: Some("LAN".to_string()),
+        kind: Some("blip".to_string()),
+        url: Some("http://192.168.1.50:9090".to_string()),
+        ping_url: None,
+        down_url: None,
+        up_url: None,
+        token: Some("rotated-token".to_string()),
+    };
+    let (_, list2) = upsert_custom_server(Some(&cfg_path), entry1_updated).unwrap();
+    assert_eq!(list2.len(), 1);
+
+    let (loaded, issues) = load_config(Some(&cfg_path));
+    assert!(issues.is_empty(), "unexpected config issues: {issues:?}");
+    assert_eq!(loaded.theme.as_deref(), Some("nord"));
+    assert_eq!(loaded.privacy, Some(true));
+    assert_eq!(loaded.duration, Some(10));
+    assert_eq!(loaded.ca_cert.as_deref(), Some("/tmp/corp-ca.pem"));
+    assert_eq!(loaded.servers.len(), 1);
+    assert_eq!(loaded.servers[0].name, "Home NAS 10G");
+    assert_eq!(loaded.servers[0].token.as_deref(), Some("rotated-token"));
+
+    // ServerSpec JSON serialization must never leak token secrets
+    let specs = custom_entries_to_specs(&loaded.servers);
+    assert_eq!(specs[0].token.as_deref(), Some("rotated-token"));
+    let serialized = serde_json::to_string(&specs[0]).unwrap();
+    assert!(
+        !serialized.contains("rotated-token"),
+        "ServerSpec JSON must never serialize auth tokens"
+    );
+
+    // Removing the server keeps all other config keys intact
+    let (_, after_rm, removed) = remove_custom_server(Some(&cfg_path), "home-nas").unwrap();
+    assert!(removed);
+    assert!(after_rm.is_empty());
+    let (loaded_after, _) = load_config(Some(&cfg_path));
+    assert_eq!(loaded_after.theme.as_deref(), Some("nord"));
+    assert_eq!(loaded_after.privacy, Some(true));
+    assert!(loaded_after.servers.is_empty());
+}
+
+#[test]
+fn test_pinned_servers_trusted_filter_and_fastest_trust_scope() {
+    use crate::servers::{
+        filter_and_sort_servers, parse_pinned_servers, pick_fastest_server_with_options,
+        serialize_pinned_servers, FastestOptions, ProviderKind, ServerSpec, TrustTier,
+    };
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let pins = parse_pinned_servers(Some(" Hetzner-NBG1, ls-42 , hetzner-nbg1 ,, "));
+    assert_eq!(pins, vec!["hetzner-nbg1", "ls-42"]);
+    assert_eq!(serialize_pinned_servers(&pins), "hetzner-nbg1,ls-42");
+
+    let mk = |id: &str, trust: TrustTier, port: u16| ServerSpec {
+        id: id.to_string(),
+        name: id.to_string(),
+        country: "DE".to_string(),
+        location: "DE".to_string(),
+        provider: ProviderKind::LibreSpeed,
+        trust,
+        host: format!("127.0.0.1:{port}"),
+        ping_url: format!("http://127.0.0.1:{port}/empty"),
+        down_url: format!("http://127.0.0.1:{port}/garbage"),
+        up_url: format!("http://127.0.0.1:{port}/empty"),
+        token: None,
+    };
+
+    let catalog_sort = vec![
+        mk("ver-a", TrustTier::Verified, 1),
+        mk("comm-b", TrustTier::Community, 2),
+        mk("cust-c", TrustTier::Custom, 3),
+    ];
+    let sorted = filter_and_sort_servers(&catalog_sort, "", &["comm-b".to_string()], false);
+    let ids: Vec<&str> = sorted.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, vec!["comm-b", "cust-c", "ver-a"]);
+
+    let trusted_only = filter_and_sort_servers(&catalog_sort, "", &[], true);
+    let trusted_ids: Vec<&str> = trusted_only.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(trusted_ids, vec!["cust-c", "ver-a"]);
+
+    // Verify --fastest defaults strictly to verified even if a community server has lower RTT
+    let spawn_delay = |delay_ms: u64| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        std::thread::spawn(move || {
+                            let mut buf = [0u8; 512];
+                            let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
+                            while let Ok(n) = s.read(&mut buf) {
+                                if n == 0 {
+                                    break;
+                                }
+                                if delay_ms > 0 {
+                                    std::thread::sleep(Duration::from_millis(delay_ms));
+                                }
+                                if s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (port, stop, handle)
+    };
+
+    let (p_ver, s_ver, h_ver) = spawn_delay(60);
+    let (p_comm, s_comm, h_comm) = spawn_delay(2);
+    let live_cat = vec![
+        mk("ver-de", TrustTier::Verified, p_ver),
+        mk("comm-de", TrustTier::Community, p_comm),
+    ];
+
+    let (default_win, _) =
+        pick_fastest_server_with_options(&live_cat, Some("DE"), &FastestOptions::default());
+    assert_eq!(default_win.id, "ver-de");
+
+    let (opt_in_win, _) = pick_fastest_server_with_options(
+        &live_cat,
+        Some("DE"),
+        &FastestOptions {
+            include_community: true,
+            include_custom: false,
+            pinned_ids: Vec::new(),
+        },
+    );
+    assert_eq!(opt_in_win.id, "comm-de");
+
+    s_ver.store(true, Ordering::Relaxed);
+    s_comm.store(true, Ordering::Relaxed);
+    let _ = h_ver.join();
+    let _ = h_comm.join();
+}
+
+#[test]
+fn test_cli_v0120_server_management_flags_parse() {
+    use crate::cli::{CliArgs, ServerKindArg};
+    use clap::Parser;
+
+    let add_args = CliArgs::try_parse_from([
+        "blip",
+        "--server-add",
+        "--name",
+        "Home NAS",
+        "--url",
+        "http://192.168.1.50:8080",
+        "--id",
+        "home-nas",
+        "--country",
+        "US",
+        "--server-kind",
+        "blip",
+        "--server-token",
+        "tok123",
+        "--json",
+    ])
+    .unwrap();
+    assert!(add_args.server_add);
+    assert_eq!(add_args.server_name.as_deref(), Some("Home NAS"));
+    assert_eq!(
+        add_args.server_url.as_deref(),
+        Some("http://192.168.1.50:8080")
+    );
+    assert_eq!(add_args.server_id.as_deref(), Some("home-nas"));
+    assert_eq!(add_args.server_kind, ServerKindArg::Blip);
+    assert_eq!(add_args.server_token.as_deref(), Some("tok123"));
+
+    let list_args = CliArgs::try_parse_from([
+        "blip",
+        "--list-servers",
+        "--trusted-only",
+        "--ping",
+        "--sort",
+        "rtt",
+        "--json",
+    ])
+    .unwrap();
+    assert!(list_args.list_servers);
+    assert!(list_args.trusted_only);
+    assert!(list_args.ping_servers);
+    assert_eq!(list_args.server_sort, crate::cli::ServerSortArg::Rtt);
+
+    let dl_args = CliArgs::try_parse_from([
+        "blip",
+        "--cli",
+        "--server",
+        "https://mirror.example.org/file.whl",
+        "--server-kind",
+        "http",
+        "--download-only",
+    ])
+    .unwrap();
+    assert!(dl_args.download_only);
+    assert_eq!(dl_args.server_kind, ServerKindArg::Http);
+
+    let fastest_args = CliArgs::try_parse_from([
+        "blip",
+        "--cli",
+        "--fastest",
+        "--include-community",
+        "--include-custom",
+    ])
+    .unwrap();
+    assert!(fastest_args.fastest);
+    assert!(fastest_args.include_community);
+    assert!(fastest_args.include_custom);
+
+    let pin_args = CliArgs::try_parse_from(["blip", "--server-pin", "hetzner-nbg1"]).unwrap();
+    assert_eq!(pin_args.server_pin.as_deref(), Some("hetzner-nbg1"));
 }

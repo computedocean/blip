@@ -16,7 +16,7 @@ use crate::constants::{
     parse_colo_info, read_bounded_string, strip_terminal_escapes, USER_AGENT_BROWSER, VERSION,
     VPN_PREFIXES,
 };
-use crate::servers::{ProviderKind, ServerSpec};
+use crate::servers::{apply_server_token, ProviderKind, ServerSpec, TrustTier};
 
 const MAX_META_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_UPLOAD_RESP_DRAIN_BYTES: u64 = 256 * 1024;
@@ -31,6 +31,7 @@ pub struct TestOptions {
     pub max_down_bytes: u64,
     pub max_up_bytes: u64,
     pub explicit_max_bytes: bool,
+    pub download_only: bool,
     pub bufferbloat_mode: bool,
     pub plan_down_mbps: Option<f64>,
     pub plan_up_mbps: Option<f64>,
@@ -44,6 +45,7 @@ impl Default for TestOptions {
             max_down_bytes: 1_000_000_000,
             max_up_bytes: 500_000_000,
             explicit_max_bytes: false,
+            download_only: false,
             bufferbloat_mode: false,
             plan_down_mbps: None,
             plan_up_mbps: None,
@@ -182,6 +184,9 @@ pub struct TestResult {
     pub up_streams: Option<usize>,
     pub server_id: String,
     pub upload_server: Option<String>,
+    pub download_only: bool,
+    pub upload_skipped_reason: Option<String>,
+    pub auto_stretched_cap_mb: Option<u64>,
     pub timings: PhaseTimings,
 }
 
@@ -444,6 +449,7 @@ impl SpeedTestRunner {
             max_down_bytes: down_bytes,
             max_up_bytes: up_bytes,
             explicit_max_bytes: true,
+            download_only: server.is_download_only(),
             bufferbloat_mode: false,
             plan_down_mbps: None,
             plan_up_mbps: None,
@@ -467,10 +473,12 @@ impl SpeedTestRunner {
                         country: "DE".to_string(),
                         location: "Nuremberg, DE".to_string(),
                         provider: ProviderKind::StaticHttp,
+                        trust: TrustTier::Verified,
                         host: "nbg1-speed.hetzner.com".to_string(),
                         ping_url: "https://nbg1-speed.hetzner.com/".to_string(),
                         down_url: "https://nbg1-speed.hetzner.com/1GB.bin".to_string(),
                         up_url: "https://postman-echo.com/post".to_string(),
+                        token: None,
                     };
                     self.run_server_test(&fallback, opts)
                 } else {
@@ -521,6 +529,9 @@ impl SpeedTestRunner {
                     ProviderKind::LibreSpeed => ag
                         .get(&server.ping_url)
                         .set("User-Agent", USER_AGENT_BROWSER),
+                    ProviderKind::Blip => ag
+                        .get(&server.ping_url)
+                        .set("User-Agent", &format!("blip/{VERSION}")),
                     ProviderKind::StaticHttp if use_head => ag
                         .head(&server.ping_url)
                         .set("User-Agent", &format!("blip/{VERSION}")),
@@ -529,6 +540,7 @@ impl SpeedTestRunner {
                         .set("User-Agent", &format!("blip/{VERSION}"))
                         .set("Range", "bytes=0-0"),
                 };
+                req = apply_server_token(req, server.token.as_deref());
                 if let Some(t) = req_timeout {
                     req = req.timeout(t);
                 }
@@ -833,86 +845,143 @@ impl SpeedTestRunner {
             st.down_latency_val = format!("{ms:.1}");
         }
 
-        // Upload phase
+        // Upload phase (skipped cleanly in --download-only mode or when a static HTTP URL has no upload endpoint)
         if self.is_cancelled() {
             return Err(TestError::Cancelled);
         }
-        {
-            let mut st = self.state.lock().unwrap();
-            st.phase = TestPhase::Upload;
-            st.status = if opts.bufferbloat_mode {
-                format!("Bufferbloat upload soak ({duration_secs}s)...")
-            } else {
-                format!("Testing upload throughput ({duration_secs}s)...")
-            };
-        }
-
-        let up_t0 = Instant::now();
-        let up_phase_t0 = Arc::new(Mutex::new(None));
-        let up_warmup_ms = Arc::new(AtomicU64::new(1200));
-        let up_probe = LoadedLatencyProbe::start(
-            server,
-            self.clone(),
-            false,
-            probe_interval_ms,
-            up_phase_t0.clone(),
-            up_warmup_ms.clone(),
-        );
-        let up_loss_probe = if use_loaded_udp_loss {
-            Some(LoadedLossProbe::start(
-                CLOUDFLARE_STUN_ADDR,
-                25,
-                self.cancel_flag.clone(),
-                up_phase_t0.clone(),
-                up_warmup_ms.clone(),
-            ))
+        let skip_upload_reason = if opts.download_only {
+            Some("download-only (--download-only)".to_string())
+        } else if server.is_download_only() {
+            Some("static HTTP endpoint has no upload URL (pass --up-url to enable)".to_string())
         } else {
             None
         };
-        let gw_up_probe = gw_ip.as_deref().map(|ip| {
-            GatewayProbe::start(ip, self.clone(), up_phase_t0.clone(), up_warmup_ms.clone())
-        });
-        let mut effective_up_url = server.up_url.clone();
-        let up_res = match self.run_upload_phase(
-            server,
-            opts,
-            down_mbps,
-            up_phase_t0.clone(),
-            up_warmup_ms.clone(),
-        ) {
-            Ok(ok) => Ok(ok),
-            Err(TestError::Cancelled) => Err(TestError::Cancelled),
-            Err(e)
-                if server.provider == ProviderKind::StaticHttp
-                    && server.up_url.contains("speed.cloudflare.com")
-                    && (matches!(e, TestError::Permission(_)) || e.to_string().contains("403")) =>
+
+        let (
+            up_mbps,
+            actual_up_mb,
+            up_streams,
+            up_latency_ms,
+            up_latency_stats,
+            up_loss_pct,
+            gw_up_ms,
+            up_ms,
+            up_steady_secs,
+            up_ramp_ratio,
+            up_stretched_cap_mb,
+            effective_up_url,
+        ) = if skip_upload_reason.is_some() {
             {
-                let mut fb_srv = server.clone();
-                fb_srv.up_url = "https://postman-echo.com/post".to_string();
-                effective_up_url = fb_srv.up_url.clone();
-                self.run_upload_phase(&fb_srv, opts, down_mbps, up_phase_t0, up_warmup_ms)
+                let mut st = self.state.lock().unwrap();
+                st.up_val = "--".to_string();
+                st.progress = 1.0;
+                st.phase = TestPhase::Done;
             }
-            Err(e) => Err(e),
+            (
+                0.0,
+                0.0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                0,
+                0.0,
+                None,
+                None,
+                String::new(),
+            )
+        } else {
+            {
+                let mut st = self.state.lock().unwrap();
+                st.phase = TestPhase::Upload;
+                st.status = if opts.bufferbloat_mode {
+                    format!("Bufferbloat upload soak ({duration_secs}s)...")
+                } else {
+                    format!("Testing upload throughput ({duration_secs}s)...")
+                };
+            }
+
+            let up_t0 = Instant::now();
+            let up_phase_t0 = Arc::new(Mutex::new(None));
+            let up_warmup_ms = Arc::new(AtomicU64::new(1200));
+            let up_probe = LoadedLatencyProbe::start(
+                server,
+                self.clone(),
+                false,
+                probe_interval_ms,
+                up_phase_t0.clone(),
+                up_warmup_ms.clone(),
+            );
+            let up_loss_probe = if use_loaded_udp_loss {
+                Some(LoadedLossProbe::start(
+                    CLOUDFLARE_STUN_ADDR,
+                    25,
+                    self.cancel_flag.clone(),
+                    up_phase_t0.clone(),
+                    up_warmup_ms.clone(),
+                ))
+            } else {
+                None
+            };
+            let gw_up_probe = gw_ip.as_deref().map(|ip| {
+                GatewayProbe::start(ip, self.clone(), up_phase_t0.clone(), up_warmup_ms.clone())
+            });
+            let mut eff_up_url = server.up_url.clone();
+            let up_res = match self.run_upload_phase(
+                server,
+                opts,
+                down_mbps,
+                up_phase_t0.clone(),
+                up_warmup_ms.clone(),
+            ) {
+                Ok(ok) => Ok(ok),
+                Err(TestError::Cancelled) => Err(TestError::Cancelled),
+                Err(e)
+                    if server.provider == ProviderKind::StaticHttp
+                        && server.up_url.contains("speed.cloudflare.com")
+                        && (matches!(e, TestError::Permission(_))
+                            || e.to_string().contains("403")) =>
+                {
+                    let mut fb_srv = server.clone();
+                    fb_srv.up_url = "https://postman-echo.com/post".to_string();
+                    eff_up_url = fb_srv.up_url.clone();
+                    self.run_upload_phase(&fb_srv, opts, down_mbps, up_phase_t0, up_warmup_ms)
+                }
+                Err(e) => Err(e),
+            };
+            up_probe.signal_stop();
+            if let Some(ref p) = up_loss_probe {
+                p.signal_stop();
+            }
+            if let Some(ref p) = gw_up_probe {
+                p.signal_stop();
+            }
+            let up_latency_stats = up_probe.stop_and_stats();
+            let up_loss_pct = up_loss_probe.and_then(|p| p.stop_and_loss());
+            let gw_up_ms = gw_up_probe.and_then(|p| p.stop_and_median());
+            let up_latency_ms = up_latency_stats.as_ref().map(|s| s.median_ms);
+            let up_ms = up_t0.elapsed().as_millis() as u64;
+            let up_phase = up_res?;
+            if let Some(ms) = up_latency_ms {
+                let mut st = self.state.lock().unwrap();
+                st.up_latency_val = format!("{ms:.1}");
+            }
+            (
+                up_phase.mbps,
+                up_phase.actual_mb,
+                Some(up_phase.streams),
+                up_latency_ms,
+                up_latency_stats,
+                up_loss_pct,
+                gw_up_ms,
+                up_ms,
+                up_phase.steady_secs,
+                up_phase.ramp_ratio,
+                up_phase.auto_stretched_cap_mb,
+                eff_up_url,
+            )
         };
-        up_probe.signal_stop();
-        if let Some(ref p) = up_loss_probe {
-            p.signal_stop();
-        }
-        if let Some(ref p) = gw_up_probe {
-            p.signal_stop();
-        }
-        let up_latency_stats = up_probe.stop_and_stats();
-        let up_loss_pct = up_loss_probe.and_then(|p| p.stop_and_loss());
-        let gw_up_ms = gw_up_probe.and_then(|p| p.stop_and_median());
-        let up_latency_ms = up_latency_stats.as_ref().map(|s| s.median_ms);
-        let up_ms = up_t0.elapsed().as_millis() as u64;
-        let up_phase = up_res?;
-        let (up_mbps, actual_up_mb, up_streams) =
-            (up_phase.mbps, up_phase.actual_mb, up_phase.streams);
-        if let Some(ms) = up_latency_ms {
-            let mut st = self.state.lock().unwrap();
-            st.up_latency_val = format!("{ms:.1}");
-        }
 
         let gateway = if let Some(ip) = gw_ip {
             let is_wifi = self
@@ -947,18 +1016,33 @@ impl SpeedTestRunner {
             None
         };
 
+        let download_only = skip_upload_reason.is_some();
         let saturation = evaluate_saturation(
             down_mbps,
             up_mbps,
             opts.plan_down_mbps,
-            opts.plan_up_mbps,
+            if download_only {
+                None
+            } else {
+                opts.plan_up_mbps
+            },
             down_phase.steady_secs,
-            up_phase.steady_secs,
+            if download_only { 10.0 } else { up_steady_secs },
             down_phase.ramp_ratio,
-            up_phase.ramp_ratio,
+            if download_only { None } else { up_ramp_ratio },
         );
+        let saturation = if download_only {
+            SaturationReport {
+                up_steady_secs: 0.0,
+                ..saturation
+            }
+        } else {
+            saturation
+        };
 
-        let upload_server = {
+        let upload_server = if effective_up_url.is_empty() {
+            None
+        } else {
             let dh = extract_ping_host(&server.down_url);
             let uh = extract_ping_host(&effective_up_url);
             if dh != uh {
@@ -966,6 +1050,12 @@ impl SpeedTestRunner {
             } else {
                 None
             }
+        };
+        let auto_stretched_cap_mb = match (down_phase.auto_stretched_cap_mb, up_stretched_cap_mb) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
         };
 
         Ok(TestResult {
@@ -988,9 +1078,12 @@ impl SpeedTestRunner {
             gateway,
             saturation,
             down_streams: Some(down_streams),
-            up_streams: Some(up_streams),
+            up_streams,
             server_id: server.id.clone(),
             upload_server,
+            download_only,
+            upload_skipped_reason: skip_upload_reason,
+            auto_stretched_cap_mb,
             timings: PhaseTimings {
                 ping_http_ms,
                 icmp_ms,
@@ -1044,6 +1137,11 @@ impl SpeedTestRunner {
                         ProviderKind::Cloudflare => SpeedTestRunner::apply_browser_headers(
                             ag.get(&format!("{}?bytes={cf_bytes}", srv.down_url)),
                         ),
+                        ProviderKind::Blip => {
+                            let sep = if srv.down_url.contains('?') { '&' } else { '?' };
+                            ag.get(&format!("{}{}bytes={cf_bytes}", srv.down_url, sep))
+                                .set("User-Agent", &format!("blip/{VERSION}"))
+                        }
                         ProviderKind::LibreSpeed => {
                             let sep = if srv.down_url.contains('?') { '&' } else { '?' };
                             ag.get(&format!("{}{}ckSize=50", srv.down_url, sep))
@@ -1055,6 +1153,7 @@ impl SpeedTestRunner {
                             .get(&srv.down_url)
                             .set("User-Agent", &format!("blip/{VERSION}")),
                     };
+                    let req = apply_server_token(req, srv.token.as_deref());
 
                     match req.call() {
                         Ok(resp) => {
@@ -1272,12 +1371,19 @@ impl SpeedTestRunner {
         let actual_down_mb = final_bytes as f64 / 1_000_000.0;
         let steady_secs = (active_secs - warmup_secs).max(0.0);
         let ramp_ratio = compute_ramp_ratio(&slices, warmup_secs);
+        let stretched = effective_max_bytes.load(Ordering::Relaxed);
+        let auto_stretched_cap_mb = if !opts.explicit_max_bytes && stretched > max_bytes {
+            Some(stretched / 1_000_000)
+        } else {
+            None
+        };
         Ok(PhaseTransferResult {
             mbps: down_mbps,
             actual_mb: actual_down_mb,
             streams: used_streams,
             steady_secs,
             ramp_ratio,
+            auto_stretched_cap_mb,
         })
     }
 
@@ -1374,7 +1480,7 @@ impl SpeedTestRunner {
                     } else {
                         ag.post(&srv.up_url).set("User-Agent", USER_AGENT_BROWSER)
                     };
-                    req = req
+                    req = apply_server_token(req, srv.token.as_deref())
                         .set("Content-Type", "application/octet-stream")
                         .set("Content-Length", &this_chunk.to_string());
 
@@ -1690,12 +1796,19 @@ impl SpeedTestRunner {
         let steady_secs = (active_secs - warmup_target_secs).max(0.0);
         let ramp_ratio = compute_upload_ramp_ratio(&ack_events_snapshot, warmup_target_secs)
             .or_else(|| compute_ramp_ratio(&slices, warmup_target_secs));
+        let stretched = effective_max_bytes.load(Ordering::Relaxed);
+        let auto_stretched_cap_mb = if !opts.explicit_max_bytes && stretched > max_bytes {
+            Some(stretched / 1_000_000)
+        } else {
+            None
+        };
         Ok(PhaseTransferResult {
             mbps: up_mbps,
             actual_mb: actual_up_mb,
             streams: used_streams,
             steady_secs,
             ramp_ratio,
+            auto_stretched_cap_mb,
         })
     }
 }
@@ -1706,6 +1819,7 @@ struct PhaseTransferResult {
     streams: usize,
     steady_secs: f64,
     ramp_ratio: Option<f64>,
+    auto_stretched_cap_mb: Option<u64>,
 }
 
 /// Wait briefly for worker threads to exit after `stop_flag` is set, then detach any
@@ -3287,31 +3401,34 @@ impl LoadedLatencyProbe {
             let runner_bg = runner.clone();
             let ping_url = server.ping_url.clone();
             let provider = server.provider;
+            let token = server.token.clone();
 
             active_bg.fetch_add(1, Ordering::Relaxed);
             handles.push(std::thread::spawn(move || {
                 // 5s timeout captures severe Grade-F spikes (2-4.5s) instead of silently dropping them.
                 let ag = SpeedTestRunner::build_agent(5);
                 let call_probe = |use_head: bool| -> Result<ureq::Response, Box<ureq::Error>> {
-                    match provider {
+                    let req = match provider {
                         ProviderKind::Cloudflare => {
-                            SpeedTestRunner::apply_browser_headers(ag.get(&ping_url)).call()
+                            SpeedTestRunner::apply_browser_headers(ag.get(&ping_url))
                         }
-                        ProviderKind::LibreSpeed => ag
+                        ProviderKind::LibreSpeed => {
+                            ag.get(&ping_url).set("User-Agent", USER_AGENT_BROWSER)
+                        }
+                        ProviderKind::Blip => ag
                             .get(&ping_url)
-                            .set("User-Agent", USER_AGENT_BROWSER)
-                            .call(),
+                            .set("User-Agent", &format!("blip/{VERSION}")),
                         ProviderKind::StaticHttp if use_head => ag
                             .head(&ping_url)
-                            .set("User-Agent", &format!("blip/{VERSION}"))
-                            .call(),
+                            .set("User-Agent", &format!("blip/{VERSION}")),
                         ProviderKind::StaticHttp => ag
                             .get(&ping_url)
                             .set("User-Agent", &format!("blip/{VERSION}"))
-                            .set("Range", "bytes=0-0")
-                            .call(),
-                    }
-                    .map_err(Box::new)
+                            .set("Range", "bytes=0-0"),
+                    };
+                    apply_server_token(req, token.as_deref())
+                        .call()
+                        .map_err(Box::new)
                 };
                 let mut static_use_head = false;
                 let warmed = match call_probe(false) {
