@@ -249,6 +249,130 @@ pub(crate) fn save_note_draft(
     }
 }
 
+fn note_char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}
+
+pub(crate) fn note_editor_insert(buf: &mut String, cursor: &mut usize, ch: char) -> bool {
+    let len = buf.chars().count();
+    if len >= MAX_RUN_NOTE_LEN {
+        return false;
+    }
+    let pos = (*cursor).min(len);
+    let byte_idx = note_char_to_byte_idx(buf, pos);
+    buf.insert(byte_idx, ch);
+    *cursor = pos + 1;
+    true
+}
+
+pub(crate) fn note_editor_backspace(buf: &mut String, cursor: &mut usize) -> bool {
+    let len = buf.chars().count();
+    let pos = (*cursor).min(len);
+    if pos == 0 {
+        return false;
+    }
+    let start = note_char_to_byte_idx(buf, pos - 1);
+    let end = note_char_to_byte_idx(buf, pos);
+    buf.drain(start..end);
+    *cursor = pos - 1;
+    true
+}
+
+pub(crate) fn note_editor_delete(buf: &mut String, cursor: usize) -> bool {
+    let len = buf.chars().count();
+    if cursor >= len {
+        return false;
+    }
+    let start = note_char_to_byte_idx(buf, cursor);
+    let end = note_char_to_byte_idx(buf, cursor + 1);
+    buf.drain(start..end);
+    true
+}
+
+/// Soft-wrap note text preserving every character 1:1 so mid-line cursor
+/// navigation across spaces and wrapped lines stays exact.
+/// Returns `(wrapped_lines, cursor_line, cursor_col)`.
+pub(crate) fn layout_note_editor_lines(
+    buf: &str,
+    cursor: usize,
+    max_w: usize,
+) -> (Vec<Vec<char>>, usize, usize) {
+    let w = max_w.max(8);
+    let chars: Vec<char> = buf.chars().collect();
+    let cur = cursor.min(chars.len());
+    let mut lines: Vec<Vec<char>> = Vec::new();
+    let mut start = 0usize;
+    while start < chars.len() {
+        let rem = chars.len() - start;
+        if rem <= w {
+            lines.push(chars[start..].to_vec());
+            break;
+        }
+        let slice = &chars[start..start + w];
+        if let Some(sp) = slice.iter().rposition(|&c| c == ' ') {
+            let end = start + sp + 1;
+            lines.push(chars[start..end].to_vec());
+            start = end;
+        } else {
+            lines.push(slice.to_vec());
+            start += w;
+        }
+    }
+    if lines.is_empty() {
+        lines.push(Vec::new());
+    }
+
+    let mut offset = 0usize;
+    for (line_idx, line) in lines.iter().enumerate() {
+        if cur < offset + line.len() {
+            return (lines, line_idx, cur - offset);
+        }
+        offset += line.len();
+    }
+    let last_idx = lines.len() - 1;
+    let last_len = lines[last_idx].len();
+    if last_len < w {
+        (lines, last_idx, last_len)
+    } else {
+        lines.push(Vec::new());
+        (lines, last_idx + 1, 0)
+    }
+}
+
+/// Resolve the updated `selected_idx` and whether an open `Run Details` modal
+/// should close after an external SQLite history modification.
+pub(crate) fn resolve_external_sync_selection(
+    new_visible_ids: &[i64],
+    prev_selected_id: Option<i64>,
+    prev_selected_idx: usize,
+    in_detail_modal: bool,
+    default_id_desc: bool,
+) -> (usize, bool) {
+    if new_visible_ids.is_empty() {
+        return (0, in_detail_modal && prev_selected_id.is_some());
+    }
+    if !in_detail_modal && prev_selected_idx == 0 && default_id_desc {
+        if let Some(prev_id) = prev_selected_id {
+            if new_visible_ids[0] > prev_id {
+                return (0, false);
+            }
+        }
+    }
+    if let Some(prev_id) = prev_selected_id {
+        if let Some(pos) = new_visible_ids.iter().position(|&id| id == prev_id) {
+            return (pos, false);
+        }
+        return (
+            prev_selected_idx.min(new_visible_ids.len() - 1),
+            in_detail_modal,
+        );
+    }
+    (0, false)
+}
+
 #[derive(Debug, Clone)]
 enum ExportFeedback {
     Saved {
@@ -473,11 +597,15 @@ pub struct BlipTuiApp {
     text_weight: u8,
     speed_unit: SpeedUnit,
     live_row: Option<LiveRunRow>,
+    last_db_data_version: Option<i64>,
+    last_db_sync_check: Instant,
     pending_delete_id: Option<i64>,
     pending_note: Option<String>,
     note_edit_run_id: Option<i64>,
     note_edit_buf: String,
+    note_edit_cursor: usize,
     note_edit_error: Option<NoteSaveError>,
+    note_edit_feedback: Option<(String, bool)>,
     note_edit_return_to_detail: bool,
 }
 
@@ -1062,6 +1190,8 @@ impl BlipTuiApp {
             }
         }
 
+        let last_db_data_version = store.data_version();
+
         Ok(Self {
             runner,
             store,
@@ -1125,11 +1255,15 @@ impl BlipTuiApp {
             text_weight,
             speed_unit,
             live_row: None,
+            last_db_data_version,
+            last_db_sync_check: Instant::now(),
             pending_delete_id: None,
             pending_note,
             note_edit_run_id: None,
             note_edit_buf: String::new(),
+            note_edit_cursor: 0,
             note_edit_error: None,
+            note_edit_feedback: None,
             note_edit_return_to_detail: false,
         })
     }
@@ -1155,6 +1289,63 @@ impl BlipTuiApp {
         let all = self.store.fetch_all().unwrap_or_default();
         let ids = self.blip_server_ids();
         self.rows = filter_history_rows_for_server(all, &self.server, &ids);
+        self.last_db_data_version = self.store.data_version();
+    }
+
+    fn sync_external_history_changes(&mut self) {
+        let prev_sig: Vec<(i64, String)> =
+            self.rows.iter().map(|r| (r.id, r.note.clone())).collect();
+        let prev_vis = self.visible_row_indices();
+        let prev_selected_id = prev_vis
+            .get(self.selected_idx)
+            .and_then(|&idx| self.rows.get(idx))
+            .map(|r| r.id);
+
+        self.reload_scoped_rows();
+
+        let new_sig: Vec<(i64, String)> =
+            self.rows.iter().map(|r| (r.id, r.note.clone())).collect();
+        if new_sig == prev_sig {
+            return;
+        }
+
+        if let Some(ref last) = self.last_live_run {
+            if !self.rows.iter().any(|r| r.id == last.run_id) {
+                self.last_live_run = None;
+                self.prefer_live_on_latest = false;
+            }
+        }
+
+        let new_vis_ids: Vec<i64> = self
+            .visible_row_indices()
+            .into_iter()
+            .map(|idx| self.rows[idx].id)
+            .collect();
+        let (new_idx, detail_deleted) = resolve_external_sync_selection(
+            &new_vis_ids,
+            prev_selected_id,
+            self.selected_idx,
+            self.modal == ModalKind::Detail,
+            self.hist_sort == HistorySort::Id && self.hist_desc,
+        );
+        self.selected_idx = new_idx;
+
+        if detail_deleted {
+            self.modal = ModalKind::None;
+            if !self.testing {
+                if let Ok(mut st) = self.runner.state.lock() {
+                    if let Some(id) = prev_selected_id {
+                        st.status = format!("Run #{id} was deleted in another session.");
+                    } else {
+                        st.status = "History synced from another session.".to_string();
+                    }
+                }
+            }
+        } else if !self.testing {
+            if let Ok(mut st) = self.runner.state.lock() {
+                st.status = "History synced from another session.".to_string();
+            }
+        }
     }
 
     fn apply_selected_server(&mut self, srv: ServerSpec, save_pref: bool) {
@@ -1886,6 +2077,18 @@ impl BlipTuiApp {
             }
         }
 
+        if !self.testing
+            && matches!(self.modal, ModalKind::None | ModalKind::Detail)
+            && self.last_db_sync_check.elapsed() >= Duration::from_millis(1500)
+        {
+            self.last_db_sync_check = Instant::now();
+            if let Some(ver) = self.store.data_version() {
+                if self.last_db_data_version != Some(ver) {
+                    self.sync_external_history_changes();
+                }
+            }
+        }
+
         if should_auto_prompt_update(
             self.update_info.as_ref(),
             self.update_prompted,
@@ -1990,19 +2193,23 @@ impl BlipTuiApp {
                 }
                 KeyCode::Enter | KeyCode::Char('y' | 'Y') => {
                     if let Some(id) = self.pending_delete_id.take() {
-                        let _ = self.store.delete(id);
+                        let status = match self.store.delete(id) {
+                            Ok(true) => format!("Deleted run #{id} from history."),
+                            Ok(false) => format!("Run #{id} was already deleted."),
+                            Err(_) => format!("Could not delete run #{id}."),
+                        };
                         if self.last_live_run.as_ref().is_some_and(|l| l.run_id == id) {
                             self.last_live_run = None;
                             self.prefer_live_on_latest = false;
                         }
                         self.reload_scoped_rows();
                         let new_len = self.visible_row_indices().len();
-                        if self.selected_idx >= new_len && new_len > 0 {
-                            self.selected_idx = new_len - 1;
+                        if self.selected_idx >= new_len {
+                            self.selected_idx = new_len.saturating_sub(1);
                         }
                         if !self.testing {
                             if let Ok(mut st) = self.runner.state.lock() {
-                                st.status = format!("Deleted run #{id} from history.");
+                                st.status = status;
                             }
                         }
                     }
@@ -2057,9 +2264,13 @@ impl BlipTuiApp {
         if self.modal == ModalKind::EditNote {
             match code {
                 KeyCode::Esc => {
+                    let was_missing = self.note_edit_error == Some(NoteSaveError::MissingRun);
                     self.note_edit_run_id = None;
                     self.note_edit_buf.clear();
-                    self.modal = if self.note_edit_error == Some(NoteSaveError::MissingRun) {
+                    self.note_edit_cursor = 0;
+                    self.note_edit_error = None;
+                    self.note_edit_feedback = None;
+                    self.modal = if was_missing {
                         self.reload_scoped_rows();
                         let count = self.visible_row_indices().len();
                         self.selected_idx = self.selected_idx.min(count.saturating_sub(1));
@@ -2077,10 +2288,13 @@ impl BlipTuiApp {
                             Ok(status) => status,
                             Err(error) => {
                                 self.note_edit_error = Some(error);
+                                self.note_edit_feedback = None;
                                 return false;
                             }
                         };
                         self.note_edit_run_id = None;
+                        self.note_edit_error = None;
+                        self.note_edit_feedback = None;
                         self.reload_scoped_rows();
                         let vis = self.visible_row_indices();
                         if let Some(pos) = vis.iter().position(|&idx| self.rows[idx].id == run_id) {
@@ -2095,24 +2309,68 @@ impl BlipTuiApp {
                         }
                     }
                     self.note_edit_buf.clear();
+                    self.note_edit_cursor = 0;
                     self.modal = if self.note_edit_return_to_detail {
                         ModalKind::Detail
                     } else {
                         ModalKind::None
                     };
                 }
+                KeyCode::Char('y' | 'Y') if modifiers.contains(KeyModifiers::CONTROL) => {
+                    if self.note_edit_buf.is_empty() {
+                        self.note_edit_feedback = Some(("Nothing to copy".to_string(), false));
+                    } else if copy_to_clipboard(&self.note_edit_buf) {
+                        let msg = if self.note_edit_error == Some(NoteSaveError::MissingRun) {
+                            "Copied note. Press Esc to close"
+                        } else {
+                            "Copied note to clipboard"
+                        };
+                        self.note_edit_feedback = Some((msg.to_string(), true));
+                    } else {
+                        self.note_edit_feedback = Some((
+                            "Clipboard unavailable. Select text to copy".to_string(),
+                            false,
+                        ));
+                    }
+                }
                 KeyCode::Char('u' | 'U') if modifiers.contains(KeyModifiers::CONTROL) => {
                     self.note_edit_buf.clear();
+                    self.note_edit_cursor = 0;
+                    self.note_edit_feedback = None;
+                }
+                KeyCode::Left => {
+                    self.note_edit_cursor = self.note_edit_cursor.saturating_sub(1);
+                }
+                KeyCode::Right => {
+                    let max_pos = self.note_edit_buf.chars().count();
+                    self.note_edit_cursor = (self.note_edit_cursor + 1).min(max_pos);
+                }
+                KeyCode::Home => {
+                    self.note_edit_cursor = 0;
+                }
+                KeyCode::End => {
+                    self.note_edit_cursor = self.note_edit_buf.chars().count();
                 }
                 KeyCode::Backspace => {
-                    self.note_edit_buf.pop();
+                    if note_editor_backspace(&mut self.note_edit_buf, &mut self.note_edit_cursor) {
+                        self.note_edit_feedback = None;
+                    }
+                }
+                KeyCode::Delete => {
+                    if note_editor_delete(&mut self.note_edit_buf, self.note_edit_cursor) {
+                        self.note_edit_feedback = None;
+                    }
                 }
                 KeyCode::Char(c)
                     if !c.is_control()
                         && !modifiers.contains(KeyModifiers::CONTROL)
-                        && self.note_edit_buf.chars().count() < MAX_RUN_NOTE_LEN =>
+                        && note_editor_insert(
+                            &mut self.note_edit_buf,
+                            &mut self.note_edit_cursor,
+                            c,
+                        ) =>
                 {
-                    self.note_edit_buf.push(c);
+                    self.note_edit_feedback = None;
                 }
                 _ => {}
             }
@@ -6617,7 +6875,9 @@ impl BlipTuiApp {
         let row = &self.rows[real_idx];
         self.note_edit_run_id = Some(row.id);
         self.note_edit_buf = row.note.clone();
+        self.note_edit_cursor = self.note_edit_buf.chars().count();
         self.note_edit_error = None;
+        self.note_edit_feedback = None;
         self.note_edit_return_to_detail = from_detail;
         self.modal = ModalKind::EditNote;
     }
@@ -6634,7 +6894,7 @@ impl BlipTuiApp {
         };
         let row = self.rows.iter().find(|r| r.id == run_id);
         let w = 74u16.min(area.width.saturating_sub(4));
-        let h = 11u16.min(area.height.saturating_sub(2));
+        let h = 13u16.min(area.height.saturating_sub(2));
         let rect = Rect::new(
             area.width.saturating_sub(w) / 2,
             area.height.saturating_sub(h) / 2,
@@ -6649,15 +6909,20 @@ impl BlipTuiApp {
         } else {
             colors.muted
         };
+        let uni = use_unicode();
+        let title_icon = if uni { "✎ " } else { "+ " };
+        let border_col = if self.note_edit_error.is_some() {
+            colors.warn
+        } else {
+            colors.accent
+        };
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(border_type)
-            .border_style(Style::default().fg(colors.accent))
+            .border_style(Style::default().fg(border_col))
             .title(Span::styled(
-                format!(" NOTE FOR RUN #{run_id} "),
-                Style::default()
-                    .fg(colors.accent)
-                    .add_modifier(Modifier::BOLD),
+                format!(" {title_icon}NOTE FOR RUN #{run_id} "),
+                Style::default().fg(border_col).add_modifier(Modifier::BOLD),
             ))
             .title(
                 Line::from(Span::styled(
@@ -6668,100 +6933,204 @@ impl BlipTuiApp {
             );
         let inner = block.inner(rect);
         f.render_widget(block, rect);
-        if inner.height < 6 {
+        if inner.height < 7 {
             return;
         }
 
+        let sep1_y = inner.y + inner.height.saturating_sub(4);
+        let status_y = inner.y + inner.height.saturating_sub(3);
+        let sep2_y = inner.y + inner.height.saturating_sub(2);
+        let footer_y = inner.y + inner.height.saturating_sub(1);
+
+        let top_pad: u16 = if inner.height >= 11 { 1 } else { 0 };
+        let ctx_y = inner.y + top_pad;
         if let Some(r) = row {
             let (dn, du) = format_speed_parts(r.download_mbps, self.speed_unit, false);
             let (un, uu) = format_speed_parts(r.upload_mbps, self.speed_unit, false);
-            let ctx = to_ascii(&format!(
-                "{}  ·  ↓ {dn} {du}  ·  ↑ {un} {uu}  ·  {:.1} ms",
-                r.tested_at, r.ping_ms
-            ));
+            let sep = to_ascii("  ·  ");
+            let ctx_line = Line::from(vec![
+                Span::styled(r.tested_at.clone(), Style::default().fg(colors.white)),
+                Span::styled(sep.clone(), Style::default().fg(colors.muted)),
+                Span::styled(
+                    to_ascii(&format!("↓ {dn} {du}")),
+                    Style::default().fg(colors.down),
+                ),
+                Span::styled(sep.clone(), Style::default().fg(colors.muted)),
+                Span::styled(
+                    to_ascii(&format!("↑ {un} {uu}")),
+                    Style::default().fg(colors.up),
+                ),
+                Span::styled(sep, Style::default().fg(colors.muted)),
+                Span::styled(
+                    format!("{:.1} ms", r.ping_ms),
+                    Style::default().fg(colors.warn),
+                ),
+            ]);
             f.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    ctx,
-                    Style::default().fg(colors.muted),
-                ))),
-                Rect::new(inner.x + 2, inner.y, inner.width.saturating_sub(4), 1),
+                Paragraph::new(ctx_line),
+                Rect::new(inner.x + 2, ctx_y, inner.width.saturating_sub(4), 1),
             );
         }
 
-        let input_area = Rect::new(
-            inner.x + 2,
-            inner.y + 1,
-            inner.width.saturating_sub(4),
-            inner.height.saturating_sub(3).clamp(3, 5),
-        );
-        let input_block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(border_type)
-            .padding(Padding::horizontal(1))
-            .border_style(Style::default().fg(colors.muted))
-            .title(Span::styled(
-                " Note (visible in Privacy Mode & exports) ",
-                Style::default().fg(colors.muted),
-            ));
-        let input_inner = input_block.inner(input_area);
-        f.render_widget(input_block, input_area);
+        let editor_y = ctx_y + if inner.height >= 10 { 2 } else { 1 };
+        let vis_h = sep1_y.saturating_sub(editor_y).clamp(1, 3) as usize;
+        let rail = if uni { "▎ " } else { "| " };
+        let rail_col = if self.note_edit_error.is_some() {
+            colors.warn
+        } else {
+            colors.accent
+        };
+        let editor_x = inner.x + 2;
+        let editor_w = inner.width.saturating_sub(4);
+        let text_w = (editor_w as usize).saturating_sub(2).max(12);
+        let caret = if uni { "█" } else { "_" };
 
-        let caret = if use_unicode() { "█" } else { "_" };
-        let display_with_caret = format!("{}{caret}", self.note_edit_buf);
-        let wrap_w = (input_inner.width as usize).max(12);
-        let mut lines = wrap_text_lines(&display_with_caret, wrap_w, 32, false);
-        let vis_h = (input_inner.height as usize).max(1);
-        if lines.len() > vis_h {
-            let skip = lines.len() - vis_h;
-            lines = lines.into_iter().skip(skip).collect();
-        }
         let styled_lines: Vec<Line<'static>> = if self.note_edit_buf.is_empty() {
-            vec![Line::from(vec![
+            let mut out = Vec::with_capacity(vis_h);
+            out.push(Line::from(vec![
+                Span::styled(rail, Style::default().fg(rail_col)),
                 Span::styled(caret, Style::default().fg(colors.accent)),
                 Span::styled(
                     " e.g. After router firmware update (leave blank to clear)",
                     Style::default().fg(colors.muted),
                 ),
-            ])]
+            ]));
+            for _ in 1..vis_h {
+                out.push(Line::from(Span::styled(
+                    rail,
+                    Style::default().fg(colors.muted),
+                )));
+            }
+            out
         } else {
-            lines
-                .into_iter()
-                .map(|l| Line::from(Span::styled(l, Style::default().fg(colors.white))))
-                .collect()
-        };
-        f.render_widget(Paragraph::new(styled_lines), input_inner);
-
-        if let Some(error) = self.note_edit_error {
-            let message = match error {
-                NoteSaveError::MissingRun => "Run no longer exists. Copy your note before closing.",
-                NoteSaveError::WriteFailed => "Could not save note. Press Enter to retry.",
+            let (wrapped, cur_line, cur_col) =
+                layout_note_editor_lines(&self.note_edit_buf, self.note_edit_cursor, text_w);
+            let scroll = if cur_line >= vis_h {
+                cur_line + 1 - vis_h
+            } else {
+                0
             };
-            f.render_widget(
-                Paragraph::new(message)
-                    .style(
-                        Style::default()
-                            .fg(colors.warn)
-                            .add_modifier(Modifier::BOLD),
-                    )
-                    .centered(),
-                Rect::new(inner.x, input_area.bottom(), inner.width, 1),
-            );
-        }
-
-        let sep_y = inner.y + inner.height.saturating_sub(2);
-        let footer_y = inner.y + inner.height.saturating_sub(1);
+            let cursor_style = if self.no_color {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+                    .fg(ratatui::style::Color::Black)
+                    .bg(colors.accent)
+                    .add_modifier(Modifier::BOLD)
+            };
+            let mut out = Vec::with_capacity(vis_h);
+            for slot in 0..vis_h {
+                let line_idx = scroll + slot;
+                let has_text = line_idx < wrapped.len() && !wrapped[line_idx].is_empty();
+                let is_cur = line_idx == cur_line;
+                let this_rail_col = if is_cur || has_text {
+                    rail_col
+                } else {
+                    colors.muted
+                };
+                if is_cur {
+                    let chars = wrapped.get(line_idx).map(Vec::as_slice).unwrap_or(&[]);
+                    let before: String = chars[..cur_col.min(chars.len())].iter().collect();
+                    let mut spans = vec![Span::styled(rail, Style::default().fg(this_rail_col))];
+                    if !before.is_empty() {
+                        spans.push(Span::styled(before, Style::default().fg(colors.white)));
+                    }
+                    if cur_col < chars.len() {
+                        let ch_str: String = std::iter::once(chars[cur_col]).collect();
+                        spans.push(Span::styled(ch_str, cursor_style));
+                        let after: String = chars[cur_col + 1..].iter().collect();
+                        if !after.is_empty() {
+                            spans.push(Span::styled(after, Style::default().fg(colors.white)));
+                        }
+                    } else {
+                        spans.push(Span::styled(caret, Style::default().fg(colors.accent)));
+                    }
+                    out.push(Line::from(spans));
+                } else if let Some(chars) = wrapped.get(line_idx) {
+                    let s: String = chars.iter().collect();
+                    out.push(Line::from(vec![
+                        Span::styled(rail, Style::default().fg(this_rail_col)),
+                        Span::styled(s, Style::default().fg(colors.white)),
+                    ]));
+                } else {
+                    out.push(Line::from(Span::styled(
+                        rail,
+                        Style::default().fg(colors.muted),
+                    )));
+                }
+            }
+            out
+        };
         f.render_widget(
-            Paragraph::new(to_ascii(&"─".repeat(inner.width as usize)))
-                .style(Style::default().fg(colors.muted)),
-            Rect::new(inner.x, sep_y, inner.width, 1),
+            Paragraph::new(styled_lines),
+            Rect::new(editor_x, editor_y, editor_w, vis_h as u16),
         );
+
+        let rule = to_ascii(&"─".repeat(inner.width as usize));
+        f.render_widget(
+            Paragraph::new(rule.as_str()).style(Style::default().fg(colors.muted)),
+            Rect::new(inner.x, sep1_y, inner.width, 1),
+        );
+
+        let (status_txt, status_style) = if let Some((ref msg, ok)) = self.note_edit_feedback {
+            let prefix = if ok {
+                if uni {
+                    "● "
+                } else {
+                    "* "
+                }
+            } else if uni {
+                "▲ "
+            } else {
+                "! "
+            };
+            let col = if ok { colors.down } else { colors.warn };
+            (
+                format!("{prefix}{msg}"),
+                Style::default().fg(col).add_modifier(Modifier::BOLD),
+            )
+        } else if let Some(error) = self.note_edit_error {
+            let warn_icon = if uni { "▲ " } else { "! " };
+            let msg = match error {
+                NoteSaveError::MissingRun => {
+                    format!(
+                        "{warn_icon}Run #{run_id} was deleted. Press Ctrl+Y to copy before closing"
+                    )
+                }
+                NoteSaveError::WriteFailed => {
+                    format!("{warn_icon}Could not save note. Press Enter to retry")
+                }
+            };
+            (
+                msg,
+                Style::default()
+                    .fg(colors.warn)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            (
+                "Notes stay visible in Privacy Mode & exports".to_string(),
+                Style::default().fg(colors.muted),
+            )
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(status_txt, status_style))).centered(),
+            Rect::new(inner.x + 1, status_y, inner.width.saturating_sub(2), 1),
+        );
+
+        f.render_widget(
+            Paragraph::new(rule).style(Style::default().fg(colors.muted)),
+            Rect::new(inner.x, sep2_y, inner.width, 1),
+        );
+
+        let footer_txt = if self.note_edit_error == Some(NoteSaveError::MissingRun) {
+            "Ctrl+Y Copy   Esc Discard draft"
+        } else {
+            "Enter Save   Ctrl+Y Copy   Ctrl+U Clear   Esc Cancel"
+        };
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                if self.note_edit_error == Some(NoteSaveError::MissingRun) {
-                    "Esc Discard draft"
-                } else {
-                    "Enter Save   Ctrl+U Clear   Esc Cancel"
-                },
+                footer_txt,
                 Style::default().fg(colors.muted),
             )))
             .centered(),

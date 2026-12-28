@@ -6144,3 +6144,124 @@ fn test_speed_range_windows_trends_cycle_and_sqlite_migration() {
 
     let _ = std::fs::remove_file(&db_path);
 }
+
+#[test]
+fn test_multi_instance_data_version_delete_and_note_editor() {
+    use crate::tui::{
+        layout_note_editor_lines, note_editor_backspace, note_editor_delete, note_editor_insert,
+        resolve_external_sync_selection,
+    };
+
+    // 1. PRAGMA data_version increments on external connection writes & delete returns bool
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("sync.db");
+    let store_a = HistoryStore::open(&path).unwrap();
+    let store_b = HistoryStore::open(&path).unwrap();
+
+    let v0 = store_a.data_version().unwrap();
+    store_a
+        .save(
+            10.0,
+            100.0,
+            50.0,
+            "ISP",
+            "City",
+            "203.0.113.1",
+            "en0",
+            "",
+            50.0,
+            25.0,
+            "SJC",
+            "cloudflare",
+        )
+        .unwrap();
+    // Own writes do not bump PRAGMA data_version on the same connection
+    assert_eq!(store_a.data_version().unwrap(), v0);
+
+    // External connection write bumps store_a's data_version
+    store_b
+        .save(
+            11.0,
+            200.0,
+            80.0,
+            "ISP",
+            "City",
+            "203.0.113.1",
+            "en0",
+            "",
+            80.0,
+            30.0,
+            "SJC",
+            "cloudflare",
+        )
+        .unwrap();
+    let v1 = store_a.data_version().unwrap();
+    assert_ne!(v1, v0);
+
+    let rows = store_a.fetch_all().unwrap();
+    assert_eq!(rows.len(), 2);
+    let newest_id = rows[0].id;
+    assert!(store_b.delete(newest_id).unwrap());
+    // Deleting an already-deleted row returns Ok(false)
+    assert!(!store_a.delete(newest_id).unwrap());
+    assert_ne!(store_a.data_version().unwrap(), v1);
+
+    // 2. External sync selection policy
+    // Parked at row 0 in default ID-desc view follows newly arrived run (#12 > #11)
+    assert_eq!(
+        resolve_external_sync_selection(&[12, 11, 10], Some(11), 0, false, true),
+        (0, false)
+    );
+    // Scrolled down to #10 stays anchored on #10 when #12 arrives at the top
+    assert_eq!(
+        resolve_external_sync_selection(&[12, 11, 10], Some(10), 1, false, true),
+        (2, false)
+    );
+    // Inside Run Details viewing #11 stays anchored on #11 even when #12 arrives
+    assert_eq!(
+        resolve_external_sync_selection(&[12, 11, 10], Some(11), 0, true, true),
+        (1, false)
+    );
+    // Inside Run Details viewing #11 closes modal if #11 was deleted externally
+    assert_eq!(
+        resolve_external_sync_selection(&[12, 10], Some(11), 0, true, true),
+        (0, true)
+    );
+    // Empty history after deletion closes Detail safely at index 0
+    assert_eq!(
+        resolve_external_sync_selection(&[], Some(11), 0, true, true),
+        (0, true)
+    );
+
+    // 3. Mid-line cursor editing & Unicode-safe soft-wrap layout
+    let mut buf = String::from("After firmwre update");
+    let mut cur = 11usize; // between 'w' and 'r' in "firmwre"
+    assert!(note_editor_insert(&mut buf, &mut cur, 'a'));
+    assert_eq!(buf, "After firmware update");
+    assert_eq!(cur, 12);
+
+    // Delete forward removes 'r', Backspace removes 'a'
+    assert!(note_editor_delete(&mut buf, cur));
+    assert_eq!(buf, "After firmwae update");
+    assert!(note_editor_backspace(&mut buf, &mut cur));
+    assert_eq!(buf, "After firmwe update");
+    assert_eq!(cur, 11);
+
+    // Unicode multibyte insert + backspace at mid-line cursor
+    let mut ubuf = String::from("CAKE ✎ on");
+    let mut ucur = 6usize; // right after '✎'
+    assert!(note_editor_insert(&mut ubuf, &mut ucur, '!'));
+    assert_eq!(ubuf, "CAKE ✎! on");
+    assert!(note_editor_backspace(&mut ubuf, &mut ucur));
+    assert_eq!(ubuf, "CAKE ✎ on");
+
+    // Soft-wrap preserves exact char indexing & wraps trailing caret onto a fresh line when full
+    let (lines, cl, cc) = layout_note_editor_lines("abcdefgh", 8, 8);
+    assert_eq!(lines.len(), 2);
+    assert_eq!((cl, cc), (1, 0));
+    let (lines2, cl2, cc2) = layout_note_editor_lines("hello world test", 7, 10);
+    assert_eq!(lines2.len(), 2);
+    assert_eq!(lines2[0].iter().collect::<String>(), "hello ");
+    assert_eq!(lines2[1].iter().collect::<String>(), "world test");
+    assert_eq!((cl2, cc2), (1, 1)); // 'o' in "world"
+}
