@@ -738,6 +738,7 @@ fn test_check_expected_edge_and_history_server_filter() {
         gw_down_ms: None,
         gw_up_ms: None,
         diagnosis: None,
+        note: String::new(),
     };
 
     let rows = vec![
@@ -1287,6 +1288,7 @@ fn test_export_formats_privacy_and_atomic_write() {
         gw_down_ms: Some(3.0),
         gw_up_ms: Some(4.5),
         diagnosis: Some("Likely upstream (modem/ISP; LAN +2 ms flat)".to_string()),
+        note: String::new(),
     };
 
     // CSV (unmasked) checks escaping of comma in ISP name & loaded jitter columns
@@ -1330,7 +1332,7 @@ fn test_export_formats_privacy_and_atomic_write() {
     assert!(!data_priv.contains("203.0.113.42"));
     assert!(!data_priv.contains("2001:db8::42"));
     assert!(!data_priv.contains("░"));
-    assert!(data_priv.ends_with(",,,,,,Wi-Fi,,,"));
+    assert!(data_priv.ends_with(",,,,,,Wi-Fi,,,,"));
 
     // Markdown (privacy ON) renders valid table with ****** masking
     let md = render_export(&[&row], ExportFormat::Markdown, true);
@@ -2783,10 +2785,11 @@ fn test_csv_formula_neutralization() {
         gw_down_ms: None,
         gw_up_ms: None,
         diagnosis: None,
+        note: String::new(),
     };
     let csv = render_export(&[&row], ExportFormat::Csv, false);
     assert!(csv.contains("\"'=HYPERLINK(\"\"https://evil.example\"\")\""));
-    assert!(csv.contains(",'+evil\n"));
+    assert!(csv.contains(",'+evil,\n"));
     assert!(csv.contains(",A+,"));
     assert!(csv.contains("\"FRA (Frankfurt, DE)\""));
     assert!(csv.contains("7,2026-12-23 12:00,12.3,1.5,0.0,icmp,100.50,50.25,"));
@@ -4147,6 +4150,7 @@ fn test_download_only_engine_run_skips_upload_offline() {
         0.0,
         &profile,
         true,
+        None,
     );
     let data_row = csv.lines().nth(1).unwrap();
     let cols: Vec<&str> = data_row.split(',').collect();
@@ -5228,6 +5232,7 @@ fn test_tui_history_scoping_serve_vs_regular() {
         gw_down_ms: None,
         gw_up_ms: None,
         diagnosis: None,
+        note: String::new(),
     };
 
     let rows = vec![
@@ -5702,6 +5707,175 @@ fn test_sqlite_ip_v6_migration_privacy_and_local_scope() {
     assert_eq!(restored.ip, "203.0.113.77");
     assert_eq!(restored.ipv4, "203.0.113.77");
     assert_eq!(restored.ipv6, "2001:db8::abcd");
+
+    let _ = std::fs::remove_file(&db_path);
+}
+
+#[test]
+fn test_run_notes_migration_sanitization_cli_and_exports() {
+    use crate::cli::{format_csv_result_ext, run_cli_edit_note, CliArgs, ProfileFields};
+    use crate::export::{render_export, ExportFormat};
+    use crate::history::{sanitize_run_note, DelayMetrics, HistoryStore, MAX_RUN_NOTE_LEN};
+    use crate::tui::wrap_text_lines;
+    use clap::Parser;
+    use rusqlite::Connection;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    // 1. Sanitization: ANSI stripping, newline/tab flattening, trimming, and 240-char cap
+    assert_eq!(
+        sanitize_run_note("  \x1b[31mAfter\x1b[0m\n\trouter\r\nreboot  "),
+        "After router reboot"
+    );
+    let long = "é".repeat(300);
+    let capped = sanitize_run_note(&long);
+    assert_eq!(capped.chars().count(), MAX_RUN_NOTE_LEN);
+
+    // 2. CLI flags: --note, --comment alias, and --edit-note
+    let a = CliArgs::parse_from(["blip", "--cli", "--note", "After BGW-320 reboot"]);
+    assert_eq!(a.note.as_deref(), Some("After BGW-320 reboot"));
+    let b = CliArgs::parse_from(["blip", "--cli", "--comment", "Using alias"]);
+    assert_eq!(b.note.as_deref(), Some("Using alias"));
+    let c = CliArgs::parse_from(["blip", "--edit-note", "42", "--note", "Updated note"]);
+    assert_eq!(c.edit_note, Some(42));
+    assert_eq!(c.note.as_deref(), Some("Updated note"));
+
+    // 3. Legacy SQLite migration without `note` column + update_note + run_cli_edit_note
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db_path = std::env::temp_dir().join(format!("blip_notes_test_{nonce}.db"));
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tested_at TEXT NOT NULL,
+                ping_ms REAL NOT NULL,
+                download_mbps REAL NOT NULL,
+                upload_mbps REAL NOT NULL,
+                isp TEXT DEFAULT 'Unknown',
+                location TEXT DEFAULT 'Unknown',
+                ip TEXT DEFAULT ''
+            )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO results (tested_at, ping_ms, download_mbps, upload_mbps, isp, location, ip)
+             VALUES ('2026-12-01 10:00', 12.0, 200.0, 100.0, 'Legacy ISP', 'NYC', '198.51.100.5')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let store = HistoryStore::open(&db_path).unwrap();
+    let legacy = store.fetch_all().unwrap();
+    assert_eq!(legacy.len(), 1);
+    assert_eq!(legacy[0].note, "");
+
+    let metrics = DelayMetrics {
+        note: Some("=SUM(A1:A5) | router check".to_string()),
+        ..Default::default()
+    };
+    store
+        .save_with_metrics(
+            14.0,
+            400.0,
+            200.0,
+            "Fiber ISP",
+            "Austin, TX",
+            "203.0.113.55",
+            "Wi-Fi (en0)",
+            "",
+            100.0,
+            50.0,
+            "DFW (Dallas, US)",
+            "cloudflare",
+            &metrics,
+        )
+        .unwrap();
+
+    let rows = store.fetch_all().unwrap();
+    assert_eq!(rows.len(), 2);
+    let newest = &rows[0];
+    assert_eq!(newest.note, "=SUM(A1:A5) | router check");
+
+    // 4. Exports preserve user-written notes in Privacy Mode and neutralize CSV formulas
+    let csv_priv = render_export(&[newest], ExportFormat::Csv, true);
+    assert!(csv_priv.lines().next().unwrap().ends_with(",server,note"));
+    assert!(csv_priv.contains("'=SUM(A1:A5) | router check"));
+    assert!(!csv_priv.contains("Fiber ISP"));
+    assert!(!csv_priv.contains("203.0.113.55"));
+
+    let json_priv = render_export(&[newest], ExportFormat::Json, true);
+    assert!(json_priv.contains("\"note\": \"=SUM(A1:A5) | router check\""));
+    assert!(json_priv.contains("\"isp\": null"));
+
+    let md_priv = render_export(&[newest], ExportFormat::Markdown, true);
+    assert!(md_priv.contains("| ISP & Edge | Note |"));
+    assert!(md_priv.contains("=SUM(A1:A5) \\| router check"));
+    assert!(!md_priv.contains("Fiber ISP"));
+
+    // Single-run CLI CSV also neutralizes formula notes and keeps header aligned
+    let profile = ProfileFields {
+        isp: String::new(),
+        location: String::new(),
+        ip: String::new(),
+        ipv4: None,
+        ipv6: None,
+        lan_ip: String::new(),
+        iface: "Wi-Fi".into(),
+        vpn: String::new(),
+        edge: String::new(),
+        server: String::new(),
+        protocol: "HTTP/1.1".into(),
+    };
+    let cli_csv = format_csv_result_ext(
+        "2026-12-28 20:00",
+        10.0,
+        300.0,
+        150.0,
+        50.0,
+        25.0,
+        &profile,
+        false,
+        Some("+100 note"),
+    );
+    assert!(cli_csv.lines().next().unwrap().ends_with(",edge,note"));
+    assert!(cli_csv.lines().nth(1).unwrap().ends_with(",'+100 note"));
+
+    // 5. update_note & run_cli_edit_note (update, clear, missing ID)
+    assert_eq!(
+        run_cli_edit_note(
+            newest.id,
+            Some("After SQM CAKE enabled"),
+            false,
+            &db_path,
+            true,
+            true,
+            "default"
+        ),
+        0
+    );
+    assert_eq!(store.fetch_all().unwrap()[0].note, "After SQM CAKE enabled");
+
+    assert_eq!(
+        run_cli_edit_note(newest.id, None, false, &db_path, true, true, "default"),
+        0
+    );
+    assert_eq!(store.fetch_all().unwrap()[0].note, "");
+
+    assert_eq!(
+        run_cli_edit_note(999999, Some("nope"), false, &db_path, true, true, "default"),
+        1
+    );
+
+    // 6. Word-wrapping helper for detail/edit modals
+    let wrapped = wrap_text_lines("After BGW-320 router firmware upgrade on 5GHz", 20, 2, true);
+    assert_eq!(wrapped.len(), 2);
+    assert!(wrapped[1].ends_with("..."));
+    assert!(wrapped.iter().all(|l| l.chars().count() <= 20));
 
     let _ = std::fs::remove_file(&db_path);
 }

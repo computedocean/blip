@@ -34,7 +34,7 @@ use crate::engine::{
 use crate::export::{
     atomic_write_file, default_export_path, render_export, ExportFormat, ExportScope,
 };
-use crate::history::{DelayMetrics, HistoryRow, HistoryStore};
+use crate::history::{sanitize_run_note, DelayMetrics, HistoryRow, HistoryStore, MAX_RUN_NOTE_LEN};
 use crate::servers::{
     custom_entries_to_specs, default_servers_cache_path, detect_url_provider,
     filter_and_sort_servers, force_refresh_server_catalog_with_custom,
@@ -56,6 +56,7 @@ use crate::update::{
 enum ModalKind {
     None,
     Detail,
+    EditNote,
     Update,
     Servers,
     ServerForm,
@@ -386,11 +387,15 @@ pub struct BlipTuiApp {
     speed_unit: SpeedUnit,
     live_row: Option<LiveRunRow>,
     pending_delete_id: Option<i64>,
+    pending_note: Option<String>,
+    note_edit_run_id: Option<i64>,
+    note_edit_buf: String,
+    note_edit_return_to_detail: bool,
 }
 
 const SCOPED_FILTER_FIELDS: &[&str] = &[
     "id", "date", "type", "ping", "jitter", "down", "up", "mb", "bloat", "p95", "loss", "score",
-    "hint", "isp", "loc", "server", "edge", "iface", "vpn",
+    "hint", "isp", "loc", "server", "edge", "iface", "vpn", "note",
 ];
 
 fn is_bloat_run(r: &HistoryRow) -> bool {
@@ -441,6 +446,8 @@ fn is_known_filter_field(field: &str) -> bool {
             | "iface"
             | "if"
             | "vpn"
+            | "note"
+            | "comment"
     )
 }
 
@@ -451,6 +458,75 @@ fn matching_filter_fields(prefix: &str) -> Vec<&'static str> {
         .copied()
         .filter(|f| p.is_empty() || f.starts_with(&p))
         .collect()
+}
+
+/// Word-wrap `text` into lines of at most `max_w` Unicode scalar values.
+/// Breaks overly long unbroken tokens across lines so text never clips out of bounds.
+/// When `truncate_last` is true and lines exceed `max_lines`, the last line is ellipsized.
+pub(crate) fn wrap_text_lines(
+    text: &str,
+    max_w: usize,
+    max_lines: usize,
+    truncate_last: bool,
+) -> Vec<String> {
+    let w = max_w.max(4);
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut cur_len = 0usize;
+
+    for word in text.split(' ') {
+        let word_len = word.chars().count();
+        if cur_len == 0 {
+            if word_len <= w {
+                current.push_str(word);
+                cur_len = word_len;
+            } else {
+                for ch in word.chars() {
+                    if cur_len == w {
+                        lines.push(std::mem::take(&mut current));
+                        cur_len = 0;
+                    }
+                    current.push(ch);
+                    cur_len += 1;
+                }
+            }
+        } else if cur_len + 1 + word_len <= w {
+            current.push(' ');
+            current.push_str(word);
+            cur_len += 1 + word_len;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            cur_len = 0;
+            if word_len <= w {
+                current.push_str(word);
+                cur_len = word_len;
+            } else {
+                for ch in word.chars() {
+                    if cur_len == w {
+                        lines.push(std::mem::take(&mut current));
+                        cur_len = 0;
+                    }
+                    current.push(ch);
+                    cur_len += 1;
+                }
+            }
+        }
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+
+    if lines.len() > max_lines && max_lines > 0 {
+        lines.truncate(max_lines);
+        if truncate_last {
+            if let Some(last) = lines.last_mut() {
+                let keep = w.saturating_sub(3);
+                let cut: String = last.chars().take(keep).collect();
+                *last = format!("{}...", cut.trim_end());
+            }
+        }
+    }
+    lines
 }
 
 fn style_export_preview_line(
@@ -754,7 +830,12 @@ impl BlipTuiApp {
         explicit: ExplicitPrefs,
         server: ServerSpec,
         custom_servers: Vec<CustomServerEntry>,
+        initial_note: Option<String>,
     ) -> rusqlite::Result<Self> {
+        let pending_note = initial_note
+            .as_deref()
+            .map(sanitize_run_note)
+            .filter(|s| !s.is_empty());
         let store = HistoryStore::open(&db_path)?;
         let all_rows = store.fetch_all().unwrap_or_default();
         let runner = SpeedTestRunner::new();
@@ -884,6 +965,18 @@ impl BlipTuiApp {
             None
         };
 
+        if let Some(ref note_txt) = pending_note {
+            if let Ok(mut st) = runner.state.lock() {
+                let preview = if note_txt.chars().count() > 42 {
+                    let cut: String = note_txt.chars().take(39).collect();
+                    format!("{cut}...")
+                } else {
+                    note_txt.clone()
+                };
+                st.status = format!("Ready — note queued for next run: \"{preview}\"");
+            }
+        }
+
         Ok(Self {
             runner,
             store,
@@ -945,6 +1038,10 @@ impl BlipTuiApp {
             speed_unit,
             live_row: None,
             pending_delete_id: None,
+            pending_note,
+            note_edit_run_id: None,
+            note_edit_buf: String::new(),
+            note_edit_return_to_detail: false,
         })
     }
 
@@ -1253,6 +1350,13 @@ impl BlipTuiApp {
                         "edge" | "node" => r.edge.to_lowercase().contains(val),
                         "iface" | "if" => r.iface.to_lowercase().contains(val),
                         "vpn" => r.vpn.to_lowercase().contains(val),
+                        "note" | "comment" => {
+                            if val == "*" {
+                                !r.note.trim().is_empty()
+                            } else {
+                                r.note.to_lowercase().contains(val)
+                            }
+                        }
                         _ => false,
                     };
                 }
@@ -1265,6 +1369,7 @@ impl BlipTuiApp {
                     || r.edge.to_lowercase().contains(&q)
                     || r.iface.to_lowercase().contains(&q)
                     || r.vpn.to_lowercase().contains(&q)
+                    || r.note.to_lowercase().contains(&q)
                     || grade.to_lowercase().contains(&q)
                     || hint.to_lowercase().contains(&q)
             })
@@ -1445,6 +1550,7 @@ impl BlipTuiApp {
                             gw_up_ms: r.gateway.as_ref().and_then(|g| g.up_ms),
                             diagnosis: r.gateway.as_ref().map(|g| g.diagnosis.clone()),
                             ip_v6: (!st_snap.ipv6.is_empty()).then(|| st_snap.ipv6.clone()),
+                            note: self.pending_note.take(),
                         };
                         let _ = self.store.save_with_metrics(
                             r.ping_ms,
@@ -1807,6 +1913,66 @@ impl BlipTuiApp {
                 }
                 KeyCode::Char('e' | 'E') => {
                     self.open_export_modal(ExportScope::Selected);
+                }
+                KeyCode::Char('n' | 'N') => {
+                    self.open_note_modal(true);
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        if self.modal == ModalKind::EditNote {
+            match code {
+                KeyCode::Esc => {
+                    self.note_edit_run_id = None;
+                    self.note_edit_buf.clear();
+                    self.modal = if self.note_edit_return_to_detail {
+                        ModalKind::Detail
+                    } else {
+                        ModalKind::None
+                    };
+                }
+                KeyCode::Enter => {
+                    if let Some(run_id) = self.note_edit_run_id.take() {
+                        let clean = sanitize_run_note(&self.note_edit_buf);
+                        let _ = self.store.update_note(run_id, &clean);
+                        self.reload_scoped_rows();
+                        let vis = self.visible_row_indices();
+                        if let Some(pos) = vis.iter().position(|&idx| self.rows[idx].id == run_id) {
+                            self.selected_idx = pos;
+                        } else if self.selected_idx >= vis.len() && !vis.is_empty() {
+                            self.selected_idx = vis.len() - 1;
+                        }
+                        if !self.testing {
+                            if let Ok(mut st) = self.runner.state.lock() {
+                                st.status = if clean.is_empty() {
+                                    format!("Cleared note on run #{run_id}.")
+                                } else {
+                                    format!("Saved note on run #{run_id}.")
+                                };
+                            }
+                        }
+                    }
+                    self.note_edit_buf.clear();
+                    self.modal = if self.note_edit_return_to_detail {
+                        ModalKind::Detail
+                    } else {
+                        ModalKind::None
+                    };
+                }
+                KeyCode::Char('u' | 'U') if modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.note_edit_buf.clear();
+                }
+                KeyCode::Backspace => {
+                    self.note_edit_buf.pop();
+                }
+                KeyCode::Char(c)
+                    if !c.is_control()
+                        && !modifiers.contains(KeyModifiers::CONTROL)
+                        && self.note_edit_buf.chars().count() < MAX_RUN_NOTE_LEN =>
+                {
+                    self.note_edit_buf.push(c);
                 }
                 _ => {}
             }
@@ -2500,6 +2666,9 @@ impl BlipTuiApp {
                 }
             }
             KeyCode::Char('n' | 'N') => {
+                self.open_note_modal(false);
+            }
+            KeyCode::Char('y' | 'Y') => {
                 let mode = cycle_glyph_mode();
                 let _ = self.store.set_pref("glyphs", mode);
                 if !self.testing {
@@ -2803,6 +2972,7 @@ impl BlipTuiApp {
 
         match self.modal {
             ModalKind::Detail => self.render_detail_modal(f, area, &colors, border_type),
+            ModalKind::EditNote => self.render_note_modal(f, area, &colors, border_type),
             ModalKind::Update => self.render_update_modal(f, area, &colors, border_type),
             ModalKind::Servers => self.render_servers_modal(f, area, &colors, border_type),
             ModalKind::ServerForm => self.render_server_form_modal(f, area, &colors, border_type),
@@ -4631,13 +4801,24 @@ impl BlipTuiApp {
                 colors.muted
             };
 
-            let mut cols_data: Vec<(String, Style)> = vec![
-                (prefix, style_cell(prefix_col, selected)),
-                (
+            let mut cols_data: Vec<(String, Style)> =
+                vec![(prefix, style_cell(prefix_col, selected))];
+            if !row.note.is_empty() {
+                cols_data.push((format!("{:>3}", row.id), style_cell(colors.muted, false)));
+                cols_data.push((
+                    if uni { "✎" } else { "+" }.to_string(),
+                    style_cell(colors.accent, false),
+                ));
+                cols_data.push((
+                    " ".repeat(gap_w.saturating_sub(1)),
+                    style_cell(colors.muted, false),
+                ));
+            } else {
+                cols_data.push((
                     format!("{:>3}{gap_str}", row.id),
                     style_cell(colors.muted, false),
-                ),
-            ];
+                ));
+            }
 
             let disp_dt = if let Some((d, t)) = row.tested_at.split_once(' ') {
                 let short_d = if compact && d.len() >= 10 { &d[5..] } else { d };
@@ -4871,6 +5052,23 @@ impl BlipTuiApp {
                     "Selected: ",
                     Style::default().fg(colors.muted),
                 )];
+                if !sel.note.is_empty() {
+                    let note_max = ((inner.width as usize) / 2).clamp(24, 60);
+                    let disp_note = if sel.note.chars().count() > note_max {
+                        let cut: String =
+                            sel.note.chars().take(note_max.saturating_sub(3)).collect();
+                        format!("{cut}...")
+                    } else {
+                        sel.note.clone()
+                    };
+                    let icon = if use_unicode() { "✎ " } else { "+ " };
+                    preview_spans.push(Span::styled(icon, Style::default().fg(colors.accent)));
+                    preview_spans.push(Span::styled(
+                        format!("\"{disp_note}\""),
+                        Style::default().fg(colors.white),
+                    ));
+                    preview_spans.push(sep.clone());
+                }
                 if self.privacy {
                     preview_spans.push(Span::styled(MASK_VISUAL, Style::default().fg(colors.warn)));
                     preview_spans.push(sep.clone());
@@ -5158,10 +5356,18 @@ impl BlipTuiApp {
         } else {
             70u16.min(area.width.saturating_sub(4))
         };
-        let h = if two_col {
-            21u16.min(area.height.saturating_sub(2))
+        let kv_w = if show_dual_ip { 11 } else { 10 };
+        let note_budget = (w as usize).saturating_sub(6 + kv_w + 1 + 2).max(16);
+        let wrapped_note: Vec<String> = if row.note.trim().is_empty() {
+            Vec::new()
         } else {
-            (22u16 + u16::from(show_dual_ip)).min(area.height.saturating_sub(2))
+            wrap_text_lines(&row.note, note_budget, 2, true)
+        };
+        let note_rows_h = wrapped_note.len() as u16;
+        let h = if two_col {
+            (21u16 + note_rows_h).min(area.height.saturating_sub(2))
+        } else {
+            (22u16 + u16::from(show_dual_ip) + note_rows_h).min(area.height.saturating_sub(2))
         };
         let rect = Rect::new(
             area.width.saturating_sub(w) / 2,
@@ -5275,7 +5481,6 @@ impl BlipTuiApp {
             self.server_display_parts(&row.server).0
         };
 
-        let kv_w = if show_dual_ip { 11 } else { 10 };
         let kv = |label: &'static str, val: String, col: ratatui::style::Color| -> Line<'static> {
             Line::from(vec![
                 Span::styled(
@@ -5430,7 +5635,11 @@ impl BlipTuiApp {
                 })
         };
         let has_hint = hint_text.is_some() && inner.height >= 6;
-        let content_h = inner.height.saturating_sub(if has_hint { 5 } else { 3 });
+        let show_note_band = !wrapped_note.is_empty() && inner.height >= 8 + note_rows_h;
+        let effective_note_h = if show_note_band { note_rows_h } else { 0 };
+        let content_h = inner
+            .height
+            .saturating_sub((if has_hint { 5 } else { 3 }) + effective_note_h);
         let content_y = inner.y + 1;
 
         if two_col && inner.width >= 76 {
@@ -5607,6 +5816,41 @@ impl BlipTuiApp {
             );
         }
 
+        if show_note_band {
+            let note_y = inner.y
+                + inner
+                    .height
+                    .saturating_sub((if has_hint { 4 } else { 2 }) + effective_note_h);
+            let icon = if use_unicode() { "✎ " } else { "+ " };
+            let mut note_lines: Vec<Line<'static>> = Vec::with_capacity(wrapped_note.len());
+            for (idx, chunk) in wrapped_note.iter().enumerate() {
+                if idx == 0 {
+                    note_lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("{:<kv_w$} ", "Note"),
+                            Style::default().fg(colors.muted),
+                        ),
+                        Span::styled(icon, Style::default().fg(colors.accent)),
+                        Span::styled(chunk.clone(), Style::default().fg(colors.white)),
+                    ]));
+                } else {
+                    note_lines.push(Line::from(vec![
+                        Span::raw(" ".repeat(kv_w + 3)),
+                        Span::styled(chunk.clone(), Style::default().fg(colors.white)),
+                    ]));
+                }
+            }
+            f.render_widget(
+                Paragraph::new(note_lines),
+                Rect::new(
+                    inner.x + 2,
+                    note_y,
+                    inner.width.saturating_sub(4),
+                    effective_note_h,
+                ),
+            );
+        }
+
         if let Some((hbody, hcol)) = hint_text {
             if inner.height >= 6 {
                 let hint_sep_area = Rect::new(
@@ -5643,15 +5887,158 @@ impl BlipTuiApp {
                     .style(Style::default().fg(colors.muted)),
                 sep_area,
             );
+            let detail_footer = if inner.width >= 76 {
+                "←/→ Prev/Next   N Note   E Export   ? Explain   P Privacy   Esc/Enter Close"
+            } else {
+                "←/→ Nav  N Note  E Export  ? Help  P Priv  Esc Close"
+            };
             f.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    to_ascii("←/→ Prev/Next   E Export   ? Explain   P Privacy   Esc/Enter Close"),
+                    to_ascii(detail_footer),
                     Style::default().fg(colors.muted),
                 )))
                 .centered(),
                 footer_area,
             );
         }
+    }
+
+    fn open_note_modal(&mut self, from_detail: bool) {
+        let vis = self.visible_row_indices();
+        let Some(&real_idx) = vis.get(self.selected_idx) else {
+            return;
+        };
+        let row = &self.rows[real_idx];
+        self.note_edit_run_id = Some(row.id);
+        self.note_edit_buf = row.note.clone();
+        self.note_edit_return_to_detail = from_detail;
+        self.modal = ModalKind::EditNote;
+    }
+
+    fn render_note_modal(
+        &self,
+        f: &mut Frame,
+        area: Rect,
+        colors: &TuiColors,
+        border_type: BorderType,
+    ) {
+        let Some(run_id) = self.note_edit_run_id else {
+            return;
+        };
+        let row = self.rows.iter().find(|r| r.id == run_id);
+        let w = 74u16.min(area.width.saturating_sub(4));
+        let h = 11u16.min(area.height.saturating_sub(2));
+        let rect = Rect::new(
+            area.width.saturating_sub(w) / 2,
+            area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        f.render_widget(Clear, rect);
+
+        let cur_len = self.note_edit_buf.chars().count();
+        let count_col = if cur_len >= 220 {
+            colors.warn
+        } else {
+            colors.muted
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(border_type)
+            .border_style(Style::default().fg(colors.accent))
+            .title(Span::styled(
+                format!(" NOTE FOR RUN #{run_id} "),
+                Style::default()
+                    .fg(colors.accent)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .title(
+                Line::from(Span::styled(
+                    format!(" {cur_len}/{MAX_RUN_NOTE_LEN} "),
+                    Style::default().fg(count_col),
+                ))
+                .right_aligned(),
+            );
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
+        if inner.height < 6 {
+            return;
+        }
+
+        if let Some(r) = row {
+            let (dn, du) = format_speed_parts(r.download_mbps, self.speed_unit, false);
+            let (un, uu) = format_speed_parts(r.upload_mbps, self.speed_unit, false);
+            let ctx = to_ascii(&format!(
+                "{}  ·  ↓ {dn} {du}  ·  ↑ {un} {uu}  ·  {:.1} ms",
+                r.tested_at, r.ping_ms
+            ));
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    ctx,
+                    Style::default().fg(colors.muted),
+                ))),
+                Rect::new(inner.x + 2, inner.y, inner.width.saturating_sub(4), 1),
+            );
+        }
+
+        let input_area = Rect::new(
+            inner.x + 2,
+            inner.y + 1,
+            inner.width.saturating_sub(4),
+            inner.height.saturating_sub(3).clamp(3, 5),
+        );
+        let input_block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(border_type)
+            .padding(Padding::horizontal(1))
+            .border_style(Style::default().fg(colors.muted))
+            .title(Span::styled(
+                " Note (visible in Privacy Mode & exports) ",
+                Style::default().fg(colors.muted),
+            ));
+        let input_inner = input_block.inner(input_area);
+        f.render_widget(input_block, input_area);
+
+        let caret = if use_unicode() { "█" } else { "_" };
+        let display_with_caret = format!("{}{caret}", self.note_edit_buf);
+        let wrap_w = (input_inner.width as usize).max(12);
+        let mut lines = wrap_text_lines(&display_with_caret, wrap_w, 32, false);
+        let vis_h = (input_inner.height as usize).max(1);
+        if lines.len() > vis_h {
+            let skip = lines.len() - vis_h;
+            lines = lines.into_iter().skip(skip).collect();
+        }
+        let styled_lines: Vec<Line<'static>> = if self.note_edit_buf.is_empty() {
+            vec![Line::from(vec![
+                Span::styled(caret, Style::default().fg(colors.accent)),
+                Span::styled(
+                    " e.g. After router firmware update (leave blank to clear)",
+                    Style::default().fg(colors.muted),
+                ),
+            ])]
+        } else {
+            lines
+                .into_iter()
+                .map(|l| Line::from(Span::styled(l, Style::default().fg(colors.white))))
+                .collect()
+        };
+        f.render_widget(Paragraph::new(styled_lines), input_inner);
+
+        let sep_y = inner.y + inner.height.saturating_sub(2);
+        let footer_y = inner.y + inner.height.saturating_sub(1);
+        f.render_widget(
+            Paragraph::new(to_ascii(&"─".repeat(inner.width as usize)))
+                .style(Style::default().fg(colors.muted)),
+            Rect::new(inner.x, sep_y, inner.width, 1),
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                to_ascii("Enter Save   Ctrl+U Clear   Esc Cancel"),
+                Style::default().fg(colors.muted),
+            )))
+            .centered(),
+            Rect::new(inner.x + 1, footer_y, inner.width.saturating_sub(2), 1),
+        );
     }
 
     fn render_explain_modal(
@@ -5739,16 +6126,16 @@ impl BlipTuiApp {
                         "f / / / ^F",
                         "Filter history",
                     ),
-                    pair("T", "Trends (Speed / Latency)", "E", "Export preview modal"),
-                    pair("C", "Cycle color theme", "D", "Delete run (confirm)"),
+                    pair("T", "Trends (Speed / Latency)", "N", "Add / edit run note"),
+                    pair("C", "Cycle color theme", "E", "Export preview modal"),
+                    pair("Y", "Glyphs (Uni/Nerd/ASCII)", "D", "Delete run (confirm)"),
                     pair(
-                        "N",
-                        "Glyphs (Uni/Nerd/ASCII)",
+                        "W",
+                        "Weight (Crisp/Soft/Light)",
                         "?",
                         "Open / close this help",
                     ),
-                    pair("W", "Weight (Crisp/Soft/Light)", "Q", "Quit blip"),
-                    pair("M", "Units (Mbps / Auto)", "", ""),
+                    pair("M", "Units (Mbps / Auto)", "Q", "Quit blip"),
                     pair("P", "Toggle Privacy Mode", "", ""),
                     pair("U", "Check for updates", "", ""),
                     pair("Esc", "Cancel running test", "", ""),
@@ -5757,7 +6144,7 @@ impl BlipTuiApp {
                     Line::from(vec![
                         Span::styled("  text       ", key_st),
                         Span::styled(
-                            "Instant search across id, date, ISP, loc, server, edge, score",
+                            "Instant search across id, date, ISP, loc, server, edge, score, note",
                             muted_st,
                         ),
                     ]),
@@ -5771,7 +6158,7 @@ impl BlipTuiApp {
                     Line::from(vec![
                         Span::styled("  @col:val   ", key_st),
                         Span::styled(
-                            "Scoped filter (Tab autocompletes; separators : = ; space)",
+                            "Scoped filter (Tab autocompletes; @note:* lists all noted runs)",
                             muted_st,
                         ),
                     ]),
@@ -5784,7 +6171,7 @@ impl BlipTuiApp {
                     ]),
                     Line::from(vec![
                         Span::raw("             "),
-                        Span::styled("isp loc server edge iface vpn", muted_st),
+                        Span::styled("isp loc server edge iface vpn note", muted_st),
                     ]),
                 ]
             }
@@ -5929,6 +6316,7 @@ impl BlipTuiApp {
                     row("blip --list-servers", "List servers (--trusted-only, --ping, --server-add/--pin)"),
                     row("blip --download-only", "Skip upload phase (auto on static HTTP without --up-url)"),
                     row("blip --serve", "Built-in server (port 5210, auto code; --lan, --port, --no-auth)"),
+                    row("blip --note TEXT", "Attach note to run (alias --comment); --edit-note ID updates/clears"),
                     row("blip --history", "Print history table (--json, --privacy, --db <path>)"),
                     row("blip --ca-cert", "Trust custom PEM CA bundle (OS CAs trusted by default)"),
                     row("blip --doctor", "Check TLS, DNS, endpoints, SQLite, config & cache"),
@@ -5939,6 +6327,7 @@ impl BlipTuiApp {
                     row("JSON / --json", "null for redacted PII; keeps media type (e.g. Wi-Fi)"),
                     row("CSV / --csv", "Blank cells for redacted PII; keeps media type"),
                     row("Markdown / CLI", "`******` in Markdown, ****** in pretty CLI text"),
+                    row("Run notes", "User-written notes stay visible in Privacy Mode for screenshots"),
                     Line::from(""),
                     Line::from(vec![
                         Span::styled("  Docs: ", muted_st),
@@ -7127,6 +7516,7 @@ pub fn run_tui(
     explicit: ExplicitPrefs,
     server: ServerSpec,
     custom_servers: Vec<CustomServerEntry>,
+    initial_note: Option<String>,
 ) -> io::Result<i32> {
     let mut app = BlipTuiApp::new(
         db_path,
@@ -7142,6 +7532,7 @@ pub fn run_tui(
         explicit,
         server,
         custom_servers,
+        initial_note,
     )
     .map_err(|e| io::Error::other(e.to_string()))?;
 

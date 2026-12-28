@@ -16,10 +16,11 @@ mod update;
 use clap::Parser;
 
 use crate::cli::{
-    render_man_page, resolve_cli_format, run_cli_changelog, run_cli_check_update, run_cli_explain,
-    run_cli_export, run_cli_history, run_cli_history_export_stdout, run_cli_list_servers,
-    run_cli_server_add, run_cli_server_pin, run_cli_server_remove, run_cli_test,
-    run_install_desktop, run_uninstall_desktop, CliArgs, OutputFormat, ServerSortArg,
+    render_man_page, resolve_cli_format, run_cli_changelog, run_cli_check_update,
+    run_cli_edit_note, run_cli_explain, run_cli_export, run_cli_history,
+    run_cli_history_export_stdout, run_cli_list_servers, run_cli_server_add, run_cli_server_pin,
+    run_cli_server_remove, run_cli_test, run_install_desktop, run_uninstall_desktop, CliArgs,
+    OutputFormat, ServerSortArg,
 };
 use crate::config::{load_config, resolve_settings, CliOverrides, SERVER_TOKEN_ENV, THEME_ENV};
 use crate::constants::{set_unicode, size_preset_for_mb};
@@ -157,6 +158,19 @@ fn main() {
             &settings.theme,
             args.copy,
             args.open,
+        );
+        std::process::exit(code);
+    }
+
+    if let Some(row_id) = args.edit_note {
+        let code = run_cli_edit_note(
+            row_id,
+            args.note.as_deref(),
+            settings.privacy,
+            &settings.db,
+            as_json,
+            settings.no_color,
+            &settings.theme,
         );
         std::process::exit(code);
     }
@@ -466,6 +480,7 @@ fn main() {
             &selected_server,
             args.expect_edge.as_deref(),
             fastest_note.as_deref(),
+            args.note.as_deref(),
         );
         std::process::exit(code);
     }
@@ -502,6 +517,7 @@ fn main() {
         explicit,
         selected_server,
         config.servers,
+        args.note,
     ) {
         Ok(code) => std::process::exit(code),
         Err(e) => {

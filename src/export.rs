@@ -104,6 +104,7 @@ pub struct ExportRow {
     pub vpn: Option<String>,
     pub edge: Option<String>,
     pub server: Option<String>,
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -115,7 +116,7 @@ struct ExportPayload {
     results: Vec<ExportRow>,
 }
 
-const CSV_HEADER: &str = "id,tested_at,ping_ms,jitter_ms,packet_loss_pct,loss_source,download_mbps,upload_mbps,down_mb,up_mb,blip_score,down_bloat_ms,up_bloat_ms,down_lat_ms,down_lat_mean_ms,down_lat_p95_ms,down_lat_max_ms,down_lat_jitter_ms,up_lat_ms,up_lat_mean_ms,up_lat_p95_ms,up_lat_max_ms,up_lat_jitter_ms,gw_idle_ms,gw_down_ms,gw_up_ms,diagnosis,isp,location,ip,ipv4,ipv6,iface,vpn,edge,server";
+const CSV_HEADER: &str = "id,tested_at,ping_ms,jitter_ms,packet_loss_pct,loss_source,download_mbps,upload_mbps,down_mb,up_mb,blip_score,down_bloat_ms,up_bloat_ms,down_lat_ms,down_lat_mean_ms,down_lat_p95_ms,down_lat_max_ms,down_lat_jitter_ms,up_lat_ms,up_lat_mean_ms,up_lat_p95_ms,up_lat_max_ms,up_lat_jitter_ms,gw_idle_ms,gw_down_ms,gw_up_ms,diagnosis,isp,location,ip,ipv4,ipv6,iface,vpn,edge,server,note";
 
 pub fn normalize_export_row(row: &HistoryRow, privacy: bool) -> ExportRow {
     let score_obj = compute_blip_score(
@@ -198,6 +199,7 @@ pub fn normalize_export_row(row: &HistoryRow, privacy: bool) -> ExportRow {
         vpn,
         edge,
         server,
+        note: (!row.note.trim().is_empty()).then(|| row.note.clone()),
     }
 }
 
@@ -210,7 +212,7 @@ fn render_csv(rows: &[ExportRow]) -> String {
     out.push('\n');
     for r in rows {
         let line = format!(
-            "{},{},{:.1},{},{},{},{:.2},{:.2},{:.1},{:.1},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{:.1},{},{},{},{:.2},{:.2},{:.1},{:.1},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             r.id,
             csv_escape(&r.tested_at),
             r.ping_ms,
@@ -247,6 +249,7 @@ fn render_csv(rows: &[ExportRow]) -> String {
             csv_escape(r.vpn.as_deref().unwrap_or("")),
             csv_escape(r.edge.as_deref().unwrap_or("")),
             csv_escape(r.server.as_deref().unwrap_or("")),
+            csv_escape(r.note.as_deref().unwrap_or("")),
         );
         out.push_str(&line);
         out.push('\n');
@@ -280,12 +283,22 @@ fn render_markdown(rows: &[ExportRow], privacy: bool) -> String {
         "- **Exported:** `{ts}` | **Runs:** `{}` | **Privacy:** `{priv_label}`\n\n",
         rows.len()
     ));
-    out.push_str(
-        "| # | Date | Ping | Jitter | Down | Up | Loss | Bloat ↓/↑ | Score | Hint | ISP & Edge |\n",
-    );
-    out.push_str(
-        "| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :--- |\n",
-    );
+    let has_notes = rows.iter().any(|r| r.note.is_some());
+    if has_notes {
+        out.push_str(
+            "| # | Date | Ping | Jitter | Down | Up | Loss | Bloat ↓/↑ | Score | Hint | ISP & Edge | Note |\n",
+        );
+        out.push_str(
+            "| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :--- | :--- |\n",
+        );
+    } else {
+        out.push_str(
+            "| # | Date | Ping | Jitter | Down | Up | Loss | Bloat ↓/↑ | Score | Hint | ISP & Edge |\n",
+        );
+        out.push_str(
+            "| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :--- |\n",
+        );
+    }
     for r in rows {
         let jit = r
             .jitter_ms
@@ -312,20 +325,43 @@ fn render_markdown(rows: &[ExportRow], privacy: bool) -> String {
         let isp_str = r.isp.as_deref().unwrap_or(MD_MASK);
         let edge_str = r.edge.as_deref().unwrap_or(MD_MASK);
         let isp_edge = format!("{} · {}", md_escape(isp_str), md_escape(edge_str));
-        out.push_str(&format!(
-            "| {} | {} | {:.1} ms | {} | {:.2} Mbps | {:.2} Mbps | {} | {} | {} | {} | {} |\n",
-            r.id,
-            md_escape(&r.tested_at),
-            r.ping_ms,
-            jit,
-            r.download_mbps,
-            r.upload_mbps,
-            loss,
-            bloat,
-            md_escape(score),
-            hint,
-            isp_edge,
-        ));
+        if has_notes {
+            let note_cell = r
+                .note
+                .as_deref()
+                .map(md_escape)
+                .unwrap_or_else(|| "—".to_string());
+            out.push_str(&format!(
+                "| {} | {} | {:.1} ms | {} | {:.2} Mbps | {:.2} Mbps | {} | {} | {} | {} | {} | {} |\n",
+                r.id,
+                md_escape(&r.tested_at),
+                r.ping_ms,
+                jit,
+                r.download_mbps,
+                r.upload_mbps,
+                loss,
+                bloat,
+                md_escape(score),
+                hint,
+                isp_edge,
+                note_cell,
+            ));
+        } else {
+            out.push_str(&format!(
+                "| {} | {} | {:.1} ms | {} | {:.2} Mbps | {:.2} Mbps | {} | {} | {} | {} | {} |\n",
+                r.id,
+                md_escape(&r.tested_at),
+                r.ping_ms,
+                jit,
+                r.download_mbps,
+                r.upload_mbps,
+                loss,
+                bloat,
+                md_escape(score),
+                hint,
+                isp_edge,
+            ));
+        }
     }
     out
 }
