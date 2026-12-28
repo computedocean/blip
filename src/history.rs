@@ -578,10 +578,20 @@ impl HistoryStore {
         rows.collect()
     }
 
-    pub fn delete(&self, row_id: i64) -> rusqlite::Result<()> {
+    /// Delete a run by ID. Returns `Ok(true)` if the row existed and was deleted,
+    /// or `Ok(false)` if another session had already removed it.
+    pub fn delete(&self, row_id: i64) -> rusqlite::Result<bool> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM results WHERE id = ?1", params![row_id])?;
-        Ok(())
+        let changed = conn.execute("DELETE FROM results WHERE id = ?1", params![row_id])?;
+        Ok(changed > 0)
+    }
+
+    /// Return SQLite's `PRAGMA data_version` for this connection.
+    /// SQLite increments this counter whenever a *different* database connection
+    /// commits changes to the file, enabling near-zero-cost external-change detection.
+    pub fn data_version(&self) -> Option<i64> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("PRAGMA data_version", [], |r| r.get(0)).ok()
     }
 
     pub fn count(&self) -> rusqlite::Result<usize> {

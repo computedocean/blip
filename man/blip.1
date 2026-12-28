@@ -455,13 +455,19 @@ separators).
 .B N
 Add or edit a note on the selected run (works from both HISTORY and the Run
 Details modal;
+.BR Left / Right / Home / End / Del
+for mid-line cursor editing,
 .B Enter
 saves,
+.B Ctrl+Y
+copies to clipboard,
 .B Ctrl+U
 clears,
 .B Esc
-cancels). If saving fails, the draft stays open. If the run was deleted,
-copy the draft before closing the editor.
+cancels). If saving fails, the draft stays open so you can retry or copy it
+with
+.B Ctrl+Y
+before closing.
 .TP
 .B E
 Open the two-step Export Preview modal (CSV, JSON, or Markdown tabs with
