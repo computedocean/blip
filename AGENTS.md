@@ -172,7 +172,7 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
   - `↑` / `↓`: Browse history rows (`←` / `→` also step runs inside modal)
   - `o` / `O`: Cycle sort column / reverse sort direction in `HISTORY`
   - `f` / `F` / `/` / `Ctrl+F`: Filter `HISTORY` (free text, `#id`, `@field:value` with `Tab` autocomplete, `@type:bloat`/`normal`, `@note:<q>`/`@note:*`)
-  - `E`: Open Export Preview modal (`CSV`/`JSON`/`Markdown`, scope `1-3`, `[S]` save, `[Y]` copy, `[P]` privacy)
+  - `E`: Open Export Preview modal (`CSV`/`JSON`/`Markdown`, Markdown rendered visually with `[R]` Raw toggle, scope `1-3`, `[S]` save, `[Y]` copy, `[P]` privacy)
   - `G`: Open Server / Country picker modal (live filter, `Ctrl+R` refresh, `Ctrl+U` clear)
   - `Esc`: Cancel running test; close modals; dismiss failed live row
   - `U`: Open Update / Release Notes modal (`[C]` copy, `[O]`/`Enter` open, `[D]` Highlights/Details, `[R]` remind)

@@ -12,10 +12,13 @@ All notable changes to `blip` — including pre-releases — are documented in t
 - **Redesigned header & richer run metrics:** `LINK HEALTH` / sticky `LIVE QUALITY` panel, steady-state min-max speed ranges, and per-direction stream counts.
 - **Multi-instance auto-refresh:** Open TUI sessions automatically sync when another `blip` window or CLI run updates history.
 - **Corporate TLS support:** Native OS CA trust store plus `--ca-cert` for private PEM bundles.
-- **Friendly `[U]` release notes:** Clean Highlights view in the Update modal with `[D]` to expand full details.
+- **Friendly `[U]` release notes & Rendered Markdown export:** Clean Highlights view in `[U]` with `[D]` to expand details, plus visual rendered tables on the `[E]` Export Markdown tab with `[R]` Raw toggle.
 - **Contributor shout-out:** Thanks `@vinzify` for fixing unsaved note handling on SQLite errors or deleted runs (#69)!
 
 ### Added
+- **Rendered Markdown Export Preview & Friendly `[U]` Release Notes ([#73](https://github.com/picogeeks/blip/issues/73), [#72](https://github.com/picogeeks/blip/pull/72)):**
+  - Rendered the `Markdown` tab in `[E]` Export Preview visually by default (styled title, metadata summary bar, and column-aligned color-coded table fitted cleanly to modal width) with **`[R]`** toggling back to raw GFM Markdown while `[S]` Save and `[Y]` Copy always export exact `.md` text.
+  - Added two-tier `### Highlights` release notes in `CHANGELOG.md` and `release.yml`, styled Markdown rendering and a `[D]` Details toggle in `[U]`, clean Highlights output in `--check-update`, and automated `verify_release.py` enforcement.
 - **System CA Trust Store & Custom `--ca-cert` Support ([#54](https://github.com/picogeeks/blip/issues/54)):**
   - `blip` now loads OS native CA certificates (`rustls-native-certs` across macOS Keychain, Windows Certificate Store, and Linux `/etc/ssl/certs`) by default alongside bundled `webpki-roots` fallback (zero OpenSSL dependency), enabling corporate TLS proxies out of the box.
   - Added `--ca-cert <PATH>`, `BLIP_CA_CERT`, `SSL_CERT_FILE`, and `config.json` `ca_cert` to trust private PEM CA bundles while keeping strict certificate and hostname verification enabled, with trust-store details reported in `blip --doctor`.

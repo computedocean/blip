@@ -257,7 +257,7 @@ Requires a terminal of at least **80×24** characters (smaller windows display a
 | `N` | Add or edit a note on the selected run from `HISTORY` or Run Details (`←`/`→`/`Home`/`End`/`Del` cursor editing, `Ctrl+Y` copy, `Ctrl+U` clear; keeps draft open if saving fails) |
 | `o` / `O` | Cycle sort column / reverse sort direction in `HISTORY` |
 | `f` / `/` / `Ctrl+F` | Filter `HISTORY` (free text, `#id` jump, `@field:value` with `Tab` autocomplete, `@type:bloat`/`normal`, `@note:<text>` / `@note:*`) |
-| `E` | Open two-step Export Preview modal (`CSV`, `JSON`, `Markdown` tabs, live preview, save/copy) |
+| `E` | Open two-step Export Preview modal (`CSV`, `JSON`, `Markdown` tabs; Markdown renders visually by default with `[R]` Raw toggle, save/copy) |
 | `D` | Delete the selected run from SQLite history (opens confirmation modal) |
 | `G` | Open Server / Country picker modal |
 | `T` | Cycle top-right header panel: `Link Health` (Score, bloat/`p95`, steady-state min–max speed range) → `Latency (P/J)` → `Speed (↓/↑)`; sticks on `Live Quality` as an extra cycle for the current session's latest run and peeks at history mid-test |
