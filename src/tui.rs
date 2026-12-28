@@ -5153,7 +5153,7 @@ impl BlipTuiApp {
         let has_visible_v6 = !self.privacy && row_ipv6.is_some();
         let two_col = area.width >= 88;
         let w = if two_col {
-            let target_w = if has_visible_v6 { 94u16 } else { 84u16 };
+            let target_w = if has_visible_v6 { 100u16 } else { 86u16 };
             target_w.min(area.width.saturating_sub(4))
         } else {
             70u16.min(area.width.saturating_sub(4))
@@ -5434,31 +5434,41 @@ impl BlipTuiApp {
         let content_y = inner.y + 1;
 
         if two_col && inner.width >= 76 {
-            let col_constraints = if has_visible_v6 {
-                [Constraint::Percentage(57), Constraint::Percentage(43)]
-            } else {
-                [Constraint::Percentage(52), Constraint::Percentage(48)]
-            };
             let cols = Layout::default()
                 .direction(Direction::Horizontal)
-                .constraints(col_constraints)
+                .constraints([
+                    Constraint::Min(38),
+                    Constraint::Length(3),
+                    Constraint::Length(37),
+                ])
                 .split(Rect::new(
                     inner.x + 2,
                     content_y,
                     inner.width.saturating_sub(4),
                     content_h,
                 ));
+            let left_val_budget = (cols[0].width as usize).saturating_sub(kv_w + 1);
+            let fit_left = |val: String| -> String {
+                if val.chars().count() <= left_val_budget {
+                    val
+                } else if left_val_budget > 3 {
+                    let cut: String = val.chars().take(left_val_budget - 3).collect();
+                    format!("{cut}...")
+                } else {
+                    val.chars().take(left_val_budget).collect()
+                }
+            };
             let (down_n, down_u) = format_speed_parts(row.download_mbps, self.speed_unit, false);
             let (up_n, up_u) = format_speed_parts(row.upload_mbps, self.speed_unit, false);
             let mut left_lines = vec![
-                kv("Tested At", row.tested_at.clone(), colors.white),
+                kv("Tested At", fit_left(row.tested_at.clone()), colors.white),
                 Line::from(vec![
                     Span::styled(
                         format!("{:<kv_w$} ", "Download"),
                         Style::default().fg(colors.muted),
                     ),
                     Span::styled(
-                        format!("{down_n} {down_u} ({:.1} MB)", row.down_mb),
+                        fit_left(format!("{down_n} {down_u} ({:.1} MB)", row.down_mb)),
                         Style::default()
                             .fg(colors.down)
                             .add_modifier(Modifier::BOLD),
@@ -5470,25 +5480,25 @@ impl BlipTuiApp {
                         Style::default().fg(colors.muted),
                     ),
                     Span::styled(
-                        format!("{up_n} {up_u} ({:.1} MB)", row.up_mb),
+                        fit_left(format!("{up_n} {up_u} ({:.1} MB)", row.up_mb)),
                         Style::default().fg(colors.up).add_modifier(Modifier::BOLD),
                     ),
                 ]),
                 Line::from(""),
-                kv("ISP", disp_isp.to_string(), colors.white),
-                kv("Location", disp_loc.to_string(), colors.white),
-                kv("Server", srv_disp, colors.accent),
-                kv("Edge Node", disp_edge, colors.accent),
-                kv("Interface", disp_iface, colors.accent),
-                kv("VPN", disp_vpn, colors.accent),
+                kv("ISP", fit_left(disp_isp.to_string()), colors.white),
+                kv("Location", fit_left(disp_loc.to_string()), colors.white),
+                kv("Server", fit_left(srv_disp), colors.accent),
+                kv("Edge Node", fit_left(disp_edge), colors.accent),
+                kv("Interface", fit_left(disp_iface), colors.accent),
+                kv("VPN", fit_left(disp_vpn), colors.accent),
             ];
             if show_dual_ip {
                 if let (Some(ref v4), Some(ref v6)) = (&row_ipv4, &row_ipv6) {
-                    left_lines.push(kv("Public IPv4", v4.clone(), colors.white));
-                    left_lines.push(kv("Public IPv6", v6.clone(), colors.white));
+                    left_lines.push(kv("Public IPv4", fit_left(v4.clone()), colors.white));
+                    left_lines.push(kv("Public IPv6", fit_left(v6.clone()), colors.white));
                 }
             } else {
-                left_lines.push(kv("Public IP", disp_ip.to_string(), colors.white));
+                left_lines.push(kv("Public IP", fit_left(disp_ip.to_string()), colors.white));
             }
             let right_lines = vec![
                 Line::from(vec![
@@ -5538,7 +5548,7 @@ impl BlipTuiApp {
                 rating_line(&suitability.remote_shell),
             ];
             f.render_widget(Paragraph::new(left_lines), cols[0]);
-            f.render_widget(Paragraph::new(right_lines), cols[1]);
+            f.render_widget(Paragraph::new(right_lines), cols[2]);
         } else {
             let loaded_compact = format!(
                 "{}  {}",
