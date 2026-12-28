@@ -6423,48 +6423,65 @@ fn test_export_rendered_markdown_preview_and_column_fitting() {
 }
 
 #[test]
-fn test_help_modal_cross_tab_fuzzy_search() {
-    use crate::tui::{search_help_catalog, HelpGroup};
+fn test_help_modal_tab_scoped_fuzzy_search() {
+    use crate::tui::{help_tab_match_counts, match_help_row};
 
-    // Multi-tab search for "copy" finds Note Ctrl+Y, Export S/Y, and Update C/O/D/R
-    let copy_hits = search_help_catalog("copy");
-    assert!(copy_hits
-        .iter()
-        .any(|h| h.entry.key == "Ctrl+Y" && h.entry.context == "Note"));
-    assert!(copy_hits
-        .iter()
-        .any(|h| h.entry.key == "S / Y" && h.entry.context == "Export"));
-    assert!(copy_hits.iter().any(|h| h.entry.context == "Update"));
+    // "copy" matches Keys rows (Export, Note, Update) with 0 false-positive Tips hits
+    let [k_copy, m_copy, t_copy] = help_tab_match_counts("copy");
+    assert!(
+        k_copy >= 4,
+        "expected >=4 Keys matches for copy, got {k_copy}"
+    );
+    assert_eq!(m_copy, 0);
+    assert_eq!(t_copy, 0);
 
-    // Fuzzy subsequence matching ("srv" -> Server / --serve; "blt" -> Bufferbloat)
-    let srv_hits = search_help_catalog("srv");
-    assert!(srv_hits.iter().any(|h| h.entry.key == "blip --serve"));
-    assert!(srv_hits.iter().any(|h| h.entry.key == "G"));
-    let blt_hits = search_help_catalog("blt");
-    assert!(blt_hits
-        .iter()
-        .any(|h| h.entry.group == HelpGroup::Metrics && h.entry.key.contains("Bufferbloat")));
+    // "blt" (fuzzy subsequence -> bloat/Bufferbloat) matches across Keys, Metrics, and Tips & CLI
+    // without falsely jumping across unrelated words ("stability", "probes lost", "troubleshoot").
+    let [k_blt, m_blt, t_blt] = help_tab_match_counts("blt");
+    assert!(
+        k_blt >= 3,
+        "expected >=3 Keys matches (B, @col:val, fields) for blt, got {k_blt}"
+    );
+    assert!(m_blt >= 2);
+    assert_eq!(t_blt, 2);
+    assert!(match_help_row(
+        "blt",
+        "B",
+        "Bufferbloat soak test",
+        "bloat gateway loaded latency soak"
+    )
+    .is_some());
+    assert!(match_help_row(
+        "blt",
+        "Jitter",
+        "Bounce between pings.",
+        "stability variance"
+    )
+    .is_none());
+    assert!(match_help_row(
+        "note",
+        "[G] Servers",
+        "/ Filter  o/O RTT  F Fastest  */P Pin  V Trusted  A/E/D Custom  ^R Refresh",
+        "server picker sort rtt pin favorite custom registry"
+    )
+    .is_none());
 
-    // Multi-word AND queries narrow precisely across groups
-    let raw_md = search_help_catalog("raw md");
-    assert!(raw_md
-        .iter()
-        .any(|h| h.entry.key == "R" && h.entry.context == "Export"));
-    let ca_cert = search_help_catalog("ca cert");
-    assert!(ca_cert
-        .iter()
-        .any(|h| h.entry.key == "blip --ca-cert PATH" && h.entry.group == HelpGroup::TipsCli));
+    // "ca cert" matches Tips & CLI (--ca-cert) cleanly
+    let [k_ca, m_ca, t_ca] = help_tab_match_counts("ca cert");
+    assert_eq!(k_ca, 0);
+    assert_eq!(m_ca, 0);
+    assert_eq!(t_ca, 1);
 
-    // New v0.12.0 Metrics and Tips are searchable
-    let rng = search_help_catalog("speed range");
-    assert!(rng
-        .iter()
-        .any(|h| h.entry.key == "Speed Range" && h.entry.group == HelpGroup::Metrics));
-    let sync = search_help_catalog("auto refresh");
-    assert!(sync
-        .iter()
-        .any(|h| h.entry.key == "Auto-refresh" && h.entry.group == HelpGroup::TipsCli));
+    // "speed range" matches Metrics cleanly
+    let [_, m_rng, _] = help_tab_match_counts("speed range");
+    assert_eq!(m_rng, 1);
 
-    // Gibberish returns 0 matches (no false-positive subsequence noise)
-    assert!(search_help_catalog("qzxzq").is_empty());
+    // Highlight positions match exact character offsets
+    let (p1, p2) =
+        match_help_row("copy", "[N] Note", "Ctrl+Y Copy  Enter Save", "clipboard").unwrap();
+    assert!(p1.is_empty());
+    assert_eq!(p2, vec![7, 8, 9, 10]);
+
+    // Gibberish returns 0 across all tabs
+    assert_eq!(help_tab_match_counts("qzxzq"), [0, 0, 0]);
 }
