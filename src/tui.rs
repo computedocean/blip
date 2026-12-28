@@ -808,6 +808,7 @@ pub struct BlipTuiApp {
     spotlight_selected: usize,
     spotlight_scroll: usize,
     spotlight_preview_theme: Option<String>,
+    spotlight_feedback: Option<(String, bool)>,
     glyph_mode: &'static str,
     text_weight: u8,
     speed_unit: SpeedUnit,
@@ -2088,6 +2089,27 @@ pub(crate) enum SpotlightAction {
     OpenRunDetail(i64),
 }
 
+impl SpotlightAction {
+    /// Configuration/tuning actions apply immediately while keeping Spotlight open
+    /// so users can chain multiple tweaks (e.g. theme + weight + privacy + server)
+    /// without reopening Spotlight. Navigation, launch, and modal actions close it.
+    pub(crate) fn keeps_spotlight_open(&self) -> bool {
+        matches!(
+            self,
+            SpotlightAction::TogglePrivacy
+                | SpotlightAction::SetTheme(_)
+                | SpotlightAction::SetDuration(_)
+                | SpotlightAction::SetHeaderView(_)
+                | SpotlightAction::SetLiveHeader
+                | SpotlightAction::SetGlyphs(_)
+                | SpotlightAction::SetWeight(_)
+                | SpotlightAction::SetUnit(_)
+                | SpotlightAction::SelectServer(_)
+                | SpotlightAction::PickFastestServer
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SpotlightEntry {
     pub(crate) kind: SpotlightKind,
@@ -2617,6 +2639,7 @@ impl BlipTuiApp {
             spotlight_selected: 0,
             spotlight_scroll: 0,
             spotlight_preview_theme: None,
+            spotlight_feedback: None,
             glyph_mode,
             text_weight,
             speed_unit,
@@ -2945,11 +2968,13 @@ impl BlipTuiApp {
         self.spotlight_selected = 0;
         self.spotlight_scroll = 0;
         self.spotlight_preview_theme = None;
+        self.spotlight_feedback = None;
         self.modal = ModalKind::Spotlight;
     }
 
     fn close_spotlight(&mut self) {
         self.spotlight_preview_theme = None;
+        self.spotlight_feedback = None;
         self.modal = ModalKind::None;
     }
 
@@ -3489,8 +3514,17 @@ impl BlipTuiApp {
     }
 
     fn execute_spotlight_action(&mut self, action: SpotlightAction) -> bool {
+        let stay_open = action.keeps_spotlight_open();
+        let follow_action = if stay_open {
+            Some(action.clone())
+        } else {
+            None
+        };
         self.spotlight_preview_theme = None;
-        self.modal = ModalKind::None;
+        if !stay_open {
+            self.spotlight_feedback = None;
+            self.modal = ModalKind::None;
+        }
         match action {
             SpotlightAction::RunSpeedTest => {
                 self.start_test();
@@ -3523,6 +3557,8 @@ impl BlipTuiApp {
             SpotlightAction::PickFastestServer => {
                 if !self.testing {
                     self.start_fastest_server_probe();
+                    self.spotlight_feedback =
+                        Some(("Probing fastest verified servers...".to_string(), true));
                 }
             }
             SpotlightAction::OpenExport(fmt) => {
@@ -3536,13 +3572,15 @@ impl BlipTuiApp {
                 let _ = self
                     .store
                     .set_pref("privacy", if self.privacy { "true" } else { "false" });
+                let msg = if self.privacy {
+                    "Privacy Mode ON (PII masked)"
+                } else {
+                    "Privacy Mode OFF"
+                };
+                self.spotlight_feedback = Some((msg.to_string(), true));
                 if !self.testing {
                     if let Ok(mut st) = self.runner.state.lock() {
-                        st.status = if self.privacy {
-                            "Privacy Mode enabled (PII masked)".to_string()
-                        } else {
-                            "Privacy Mode disabled".to_string()
-                        };
+                        st.status = msg.to_string();
                     }
                 }
             }
@@ -3575,6 +3613,7 @@ impl BlipTuiApp {
             SpotlightAction::SetTheme(name) => {
                 self.theme = name.to_string();
                 let _ = self.store.set_pref("theme", &self.theme);
+                self.spotlight_feedback = Some((format!("Saved theme: {}", self.theme), true));
                 if !self.testing {
                     if let Ok(mut st) = self.runner.state.lock() {
                         st.status = format!("Theme: {}", self.theme);
@@ -3587,12 +3626,19 @@ impl BlipTuiApp {
                     self.duration_override = None;
                     let p = SIZE_PRESETS[idx];
                     let _ = self.store.set_pref("size", &p.compat_mb.to_string());
+                    let msg = to_ascii(&format!("Test duration set to {}", p.label));
+                    self.spotlight_feedback = Some((msg.clone(), true));
                     if let Ok(mut st) = self.runner.state.lock() {
-                        st.status = to_ascii(&format!("Test duration set to {}", p.label));
+                        st.status = msg;
                     }
                 }
             }
             SpotlightAction::SetHeaderView(mode) => {
+                let lbl = match mode {
+                    TrendsMode::Health => "Link Health",
+                    TrendsMode::Latency => "Latency & Jitter",
+                    TrendsMode::Speed => "Download & Upload",
+                };
                 if self.testing {
                     self.live_peek_mode = Some(mode);
                 } else {
@@ -3600,14 +3646,10 @@ impl BlipTuiApp {
                     self.trends_mode = mode;
                     let _ = self.store.set_pref("trends_mode", mode.as_pref());
                     if let Ok(mut st) = self.runner.state.lock() {
-                        let lbl = match mode {
-                            TrendsMode::Health => "Link Health",
-                            TrendsMode::Latency => "Latency & Jitter",
-                            TrendsMode::Speed => "Download & Upload",
-                        };
                         st.status = format!("Header view: {lbl}");
                     }
                 }
+                self.spotlight_feedback = Some((format!("Header view: {lbl}"), true));
             }
             SpotlightAction::SetLiveHeader => {
                 if self.testing {
@@ -3618,6 +3660,7 @@ impl BlipTuiApp {
                         st.status = "Header view: Live Quality (latest run)".to_string();
                     }
                 }
+                self.spotlight_feedback = Some(("Header view: Live Quality".to_string(), true));
             }
             SpotlightAction::SetGlyphs(mode) => {
                 match mode {
@@ -3636,13 +3679,15 @@ impl BlipTuiApp {
                 }
                 self.glyph_mode = mode;
                 let _ = self.store.set_pref("glyphs", mode);
+                let msg = match mode {
+                    "nerd" => "Glyphs: Nerd Font",
+                    "ascii" => "Glyphs: ASCII",
+                    _ => "Glyphs: Unicode",
+                };
+                self.spotlight_feedback = Some((msg.to_string(), true));
                 if !self.testing {
                     if let Ok(mut st) = self.runner.state.lock() {
-                        st.status = match mode {
-                            "nerd" => "Glyphs: Nerd Font (requires a Nerd Font)".to_string(),
-                            "ascii" => "Glyphs: ASCII".to_string(),
-                            _ => "Glyphs: Unicode".to_string(),
-                        };
+                        st.status = msg.to_string();
                     }
                 }
             }
@@ -3654,34 +3699,38 @@ impl BlipTuiApp {
                     _ => "crisp",
                 };
                 let _ = self.store.set_pref("text_weight", pref);
+                let msg = match self.text_weight {
+                    1 => "Font weight: Soft (no bold)",
+                    2 => "Font weight: Light (dim muted)",
+                    _ => "Font weight: Crisp (bold)",
+                };
+                self.spotlight_feedback = Some((msg.to_string(), true));
                 if !self.testing {
                     if let Ok(mut st) = self.runner.state.lock() {
-                        st.status = match self.text_weight {
-                            1 => "Text weight: Soft (no bold)".to_string(),
-                            2 => "Text weight: Light (no bold + dim muted)".to_string(),
-                            _ => "Text weight: Crisp (default bold)".to_string(),
-                        };
+                        st.status = msg.to_string();
                     }
                 }
             }
             SpotlightAction::SetUnit(unit) => {
                 self.speed_unit = unit;
                 let _ = self.store.set_pref("speed_unit", unit.as_str());
+                let msg = match unit {
+                    SpeedUnit::Auto => "Speed units: Auto (Kbps / Mbps / Gbps)",
+                    SpeedUnit::Mbps => "Speed units: Mbps (fixed)",
+                };
+                self.spotlight_feedback = Some((msg.to_string(), true));
                 if !self.testing {
                     if let Ok(mut st) = self.runner.state.lock() {
-                        st.status = match unit {
-                            SpeedUnit::Auto => {
-                                "Speed units: Auto (Kbps / Mbps / Gbps / Tbps)".to_string()
-                            }
-                            SpeedUnit::Mbps => "Speed units: Mbps (fixed)".to_string(),
-                        };
+                        st.status = msg.to_string();
                     }
                 }
             }
             SpotlightAction::SelectServer(id) => {
                 if !self.testing {
                     if let Some(srv) = self.servers_catalog.iter().find(|s| s.id == id).cloned() {
+                        let name = srv.name.clone();
                         self.apply_selected_server(srv, true);
+                        self.spotlight_feedback = Some((format!("Active server: {name}"), true));
                     }
                 }
             }
@@ -3697,6 +3746,13 @@ impl BlipTuiApp {
                     self.modal = ModalKind::Detail;
                 }
             }
+        }
+        if let Some(target_action) = follow_action {
+            let (_, hits) = self.spotlight_results();
+            if let Some(pos) = hits.iter().position(|h| h.entry.action == target_action) {
+                self.spotlight_selected = pos;
+            }
+            self.sync_spotlight_preview_theme();
         }
         false
     }
@@ -4214,6 +4270,9 @@ impl BlipTuiApp {
                     self.server_selected_idx = pos;
                 }
                 self.set_server_modal_msg(msg.clone(), false);
+                if self.modal == ModalKind::Spotlight {
+                    self.spotlight_feedback = Some((msg.clone(), true));
+                }
                 if !self.testing {
                     if let Ok(mut st) = self.runner.state.lock() {
                         st.status = to_ascii(&msg);
@@ -4337,6 +4396,7 @@ impl BlipTuiApp {
                             self.spotlight_selected - 1
                         };
                     }
+                    self.spotlight_feedback = None;
                     self.sync_spotlight_preview_theme();
                 }
                 KeyCode::Down => {
@@ -4344,10 +4404,12 @@ impl BlipTuiApp {
                     if !hits.is_empty() {
                         self.spotlight_selected = (self.spotlight_selected + 1) % hits.len();
                     }
+                    self.spotlight_feedback = None;
                     self.sync_spotlight_preview_theme();
                 }
                 KeyCode::PageUp => {
                     self.spotlight_selected = self.spotlight_selected.saturating_sub(6);
+                    self.spotlight_feedback = None;
                     self.sync_spotlight_preview_theme();
                 }
                 KeyCode::PageDown => {
@@ -4355,11 +4417,13 @@ impl BlipTuiApp {
                     if !hits.is_empty() {
                         self.spotlight_selected = (self.spotlight_selected + 6).min(hits.len() - 1);
                     }
+                    self.spotlight_feedback = None;
                     self.sync_spotlight_preview_theme();
                 }
                 KeyCode::Home => {
                     self.spotlight_selected = 0;
                     self.spotlight_scroll = 0;
+                    self.spotlight_feedback = None;
                     self.sync_spotlight_preview_theme();
                 }
                 KeyCode::End => {
@@ -4367,6 +4431,7 @@ impl BlipTuiApp {
                     if !hits.is_empty() {
                         self.spotlight_selected = hits.len() - 1;
                     }
+                    self.spotlight_feedback = None;
                     self.sync_spotlight_preview_theme();
                 }
                 KeyCode::Tab => {
@@ -4383,6 +4448,7 @@ impl BlipTuiApp {
                     }
                     self.spotlight_selected = 0;
                     self.spotlight_scroll = 0;
+                    self.spotlight_feedback = None;
                     self.sync_spotlight_preview_theme();
                 }
                 KeyCode::BackTab => {
@@ -4399,18 +4465,21 @@ impl BlipTuiApp {
                     }
                     self.spotlight_selected = 0;
                     self.spotlight_scroll = 0;
+                    self.spotlight_feedback = None;
                     self.sync_spotlight_preview_theme();
                 }
                 KeyCode::Char('u' | 'U') if modifiers.contains(KeyModifiers::CONTROL) => {
                     self.spotlight_query.clear();
                     self.spotlight_selected = 0;
                     self.spotlight_scroll = 0;
+                    self.spotlight_feedback = None;
                     self.sync_spotlight_preview_theme();
                 }
                 KeyCode::Backspace => {
                     self.spotlight_query.pop();
                     self.spotlight_selected = 0;
                     self.spotlight_scroll = 0;
+                    self.spotlight_feedback = None;
                     self.sync_spotlight_preview_theme();
                 }
                 KeyCode::Char(c)
@@ -4421,6 +4490,7 @@ impl BlipTuiApp {
                     self.spotlight_query.push(c);
                     self.spotlight_selected = 0;
                     self.spotlight_scroll = 0;
+                    self.spotlight_feedback = None;
                     self.sync_spotlight_preview_theme();
                 }
                 _ => {}
@@ -10076,9 +10146,9 @@ impl BlipTuiApp {
         colors: &TuiColors,
         border_type: BorderType,
     ) {
-        let w = 78u16.min(area.width.saturating_sub(2));
-        let h = 21u16.min(area.height.saturating_sub(2));
-        if w < 44 || h < 12 {
+        let w = 80u16.min(area.width.saturating_sub(4));
+        let h = 22u16.min(area.height.saturating_sub(2));
+        if w < 44 || h < 13 {
             return;
         }
         let x = area.width.saturating_sub(w) / 2;
@@ -10107,6 +10177,7 @@ impl BlipTuiApp {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(border_type)
+            .padding(Padding::horizontal(1))
             .border_style(Style::default().fg(colors.accent))
             .title(Span::styled(
                 " SPOTLIGHT ",
@@ -10234,8 +10305,8 @@ impl BlipTuiApp {
             Rect::new(inner.x, inner.y + 2, inner.width, 1),
         );
 
-        // Rows 3 .. inner.height - 3: Results list
-        let list_h = inner.height.saturating_sub(6) as usize;
+        // Rows 3 .. inner.height - 4: Results list
+        let list_h = inner.height.saturating_sub(7) as usize;
         if list_h > 0 {
             if self.spotlight_selected < self.spotlight_scroll {
                 self.spotlight_scroll = self.spotlight_selected;
@@ -10376,12 +10447,13 @@ impl BlipTuiApp {
             );
         }
 
-        // Bottom separator with scroll indicator
-        let sep_y = inner.y + inner.height - 3;
+        // Two-separator bottom band matching Servers, Note, and Run Details modals:
+        // sep1 (with scroll indicator) -> centered status/preview band -> sep2 -> centered footer
+        let sep1_y = inner.y + inner.height - 4;
         render_bottom_sep_with_scroll(
             f,
             inner.x,
-            sep_y,
+            sep1_y,
             inner.width,
             self.spotlight_scroll,
             list_h,
@@ -10389,39 +10461,64 @@ impl BlipTuiApp {
             colors,
         );
 
-        // Contextual 1-line preview strip
-        let prev_y = inner.y + inner.height - 2;
-        let (prev_txt, prev_col) = if let Some(hit) = hits.get(self.spotlight_selected) {
+        let status_y = inner.y + inner.height - 3;
+        let (status_txt, status_style) = if let Some((ref msg, ok)) = self.spotlight_feedback {
+            let icon = if ok {
+                if uni {
+                    "✓ "
+                } else {
+                    "* "
+                }
+            } else if uni {
+                "▲ "
+            } else {
+                "! "
+            };
+            (
+                format!("{icon}{msg}"),
+                Style::default()
+                    .fg(if ok { colors.down } else { colors.warn })
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else if let Some(hit) = hits.get(self.spotlight_selected) {
             if let Some(reason) = hit.entry.disabled_reason {
                 (
                     format!("Unavailable while {reason} · {}", hit.entry.preview),
-                    colors.warn,
+                    Style::default().fg(colors.warn),
                 )
             } else {
-                (hit.entry.preview.clone(), colors.muted)
+                (hit.entry.preview.clone(), Style::default().fg(colors.muted))
             }
         } else {
             (
                 "Prefixes: > actions/settings  @ servers  # runs  ? help".to_string(),
-                colors.muted,
+                Style::default().fg(colors.muted),
             )
         };
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                format!(
-                    "  {}",
-                    truncate_ellipsis(&to_ascii(&prev_txt), iw.saturating_sub(3))
-                ),
-                Style::default().fg(prev_col),
-            ))),
-            Rect::new(inner.x, prev_y, inner.width, 1),
+                truncate_ellipsis(&to_ascii(&status_txt), iw.saturating_sub(2)),
+                status_style,
+            )))
+            .centered(),
+            Rect::new(inner.x + 1, status_y, inner.width.saturating_sub(2), 1),
         );
 
-        // Footer
+        let sep2_y = inner.y + inner.height - 2;
+        f.render_widget(
+            Paragraph::new(rail_ch.repeat(iw)).style(Style::default().fg(colors.muted)),
+            Rect::new(inner.x, sep2_y, inner.width, 1),
+        );
+
+        let sel_stays_open = hits
+            .get(self.spotlight_selected)
+            .is_some_and(|h| h.entry.action.keeps_spotlight_open());
         let footer_txt = if is_previewing_theme {
-            "↑/↓ Preview   Enter Save theme   Tab Scope   Ctrl+U Clear   Esc Revert"
+            "↑/↓ Preview   Enter Save   Tab Scope   Ctrl+U Clear   Esc Revert"
+        } else if sel_stays_open {
+            "↑/↓ Select   Enter Apply   Tab Scope   Ctrl+U Clear   Esc Done"
         } else {
-            "↑/↓ Select   Enter Run   Tab Scope   Ctrl+U Clear   Esc Close"
+            "↑/↓ Select   Enter Open   Tab Scope   Ctrl+U Clear   Esc Close"
         };
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
@@ -10429,7 +10526,12 @@ impl BlipTuiApp {
                 Style::default().fg(colors.muted),
             )))
             .centered(),
-            Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+            Rect::new(
+                inner.x + 1,
+                inner.y + inner.height - 1,
+                inner.width.saturating_sub(2),
+                1,
+            ),
         );
     }
 

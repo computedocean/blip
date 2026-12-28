@@ -6680,4 +6680,15 @@ fn test_spotlight_triggers_scopes_and_fuzzy_ranking() {
     // Gibberish returns zero matches
     let (_, none) = filter_spotlight_entries(sample_entries(), "qzxzq", SpotlightScope::All);
     assert!(none.is_empty());
+
+    // Stay-open vs auto-close classification: tuning/config actions stay open; launch/navigation close
+    assert!(SpotlightAction::SetTheme("dracula").keeps_spotlight_open());
+    assert!(SpotlightAction::TogglePrivacy.keeps_spotlight_open());
+    assert!(SpotlightAction::SelectServer("hetzner-hel".to_string()).keeps_spotlight_open());
+    assert!(SpotlightAction::SetWeight(1).keeps_spotlight_open());
+    assert!(SpotlightAction::SetGlyphs("nerd").keeps_spotlight_open());
+    assert!(!SpotlightAction::RunSpeedTest.keeps_spotlight_open());
+    assert!(!SpotlightAction::OpenRunDetail(168).keeps_spotlight_open());
+    assert!(!SpotlightAction::OpenExport(None).keeps_spotlight_open());
+    assert!(!SpotlightAction::Quit.keeps_spotlight_open());
 }
