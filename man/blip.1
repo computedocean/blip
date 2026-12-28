@@ -148,8 +148,9 @@ Print plain-English metric glossary, blip Score thresholds, and formulas, then
 exit.
 .TP
 .BR \-p ", " \-\-privacy
-Enable Privacy Mode: redact ISP, location, public/LAN IP, interface device
-name, VPN name, and edge node across all TUI, CLI, and JSON surfaces.
+Enable Privacy Mode: redact ISP, location, public IPv4/IPv6 and LAN IP,
+interface device name, VPN name, and edge node across all TUI, CLI, JSON, CSV,
+and Markdown surfaces.
 .TP
 .B \-\-no\-privacy
 Disable Privacy Mode even when enabled in
@@ -165,7 +166,17 @@ Use a custom SQLite history database path instead of
 .B \-\-json
 Output the CLI test result (or
 .BR \-\-history ", " \-\-doctor ", " \-\-check\-update )
-as structured JSON on standard output.
+as structured JSON on standard output (including dual-stack
+.B ip
+/
+.B ipv4
+/
+.B ipv6
+fields, all set to
+.B null
+when
+.B \-\-privacy
+is active).
 Implies
 .B \-\-cli
 when no other mode flag is given.

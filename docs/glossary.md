@@ -68,7 +68,7 @@ For the exact mathematical formulas and algorithms `blip` runs, see [`docs/metho
 ## 4. Network Topology, Routing & Identity
 
 - **IPv4 / IPv6 & Dual-Stack:**
-  **IPv4** (`203.0.113.10`) is the legacy 32-bit address format; **IPv6** (`2001:db8::1`) is the modern 128-bit replacement. **Dual-Stack** networks support both — and often have very different speeds or routing quality on IPv4 vs. IPv6.
+  **IPv4** (`203.0.113.10`) is the legacy 32-bit address format; **IPv6** (`2001:db8::1`) is the modern 128-bit replacement. **Dual-Stack** networks support both and often have very different speeds or routing quality on IPv4 vs. IPv6. On dual-stack links, `blip` detects and displays both your **Public IPv4** and **Public IPv6** addresses (compactly in `EDGE & ROUTE`, in full inside `[Enter]` Run Details, pretty `--cli`, `--json`, and CSV exports), while masking both in Privacy Mode and skipping external lookups on offline/LAN `blip --serve` targets.
 - **CGNAT (Carrier-Grade NAT):**
   When an ISP shares one public IPv4 address across many customers (common on cellular, Starlink, and newer fiber ISPs). Can add latency or break inbound self-hosting, whereas IPv6 usually bypasses CGNAT.
 - **LAN IP vs. Public IP:**

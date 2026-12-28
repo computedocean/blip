@@ -31,6 +31,7 @@ pub struct DelayMetrics {
     #[allow(dead_code)]
     pub gw_up_ms: Option<f64>,
     pub diagnosis: Option<String>,
+    pub ip_v6: Option<String>,
 }
 
 fn round1_opt(v: Option<f64>) -> Option<f64> {
@@ -47,6 +48,7 @@ pub struct HistoryRow {
     pub isp: String,
     pub location: String,
     pub ip: String,
+    pub ip_v6: String,
     pub iface: String,
     pub vpn: String,
     pub down_mb: f64,
@@ -94,8 +96,12 @@ impl HistoryStore {
         let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
         crate::export::set_private_file_permissions(&path);
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            crate::export::set_private_file_permissions(&path.with_file_name(format!("{name}-wal")));
-            crate::export::set_private_file_permissions(&path.with_file_name(format!("{name}-shm")));
+            crate::export::set_private_file_permissions(
+                &path.with_file_name(format!("{name}-wal")),
+            );
+            crate::export::set_private_file_permissions(
+                &path.with_file_name(format!("{name}-shm")),
+            );
         }
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -116,6 +122,7 @@ impl HistoryStore {
                 isp TEXT DEFAULT 'Unknown',
                 location TEXT DEFAULT 'Unknown',
                 ip TEXT DEFAULT '',
+                ip_v6 TEXT DEFAULT '',
                 iface TEXT DEFAULT 'Unknown',
                 vpn TEXT DEFAULT '',
                 down_mb REAL DEFAULT 25.0,
@@ -258,13 +265,11 @@ impl HistoryStore {
                 "gw_down_ms",
                 "ALTER TABLE results ADD COLUMN gw_down_ms REAL",
             ),
+            ("gw_up_ms", "ALTER TABLE results ADD COLUMN gw_up_ms REAL"),
+            ("diagnosis", "ALTER TABLE results ADD COLUMN diagnosis TEXT"),
             (
-                "gw_up_ms",
-                "ALTER TABLE results ADD COLUMN gw_up_ms REAL",
-            ),
-            (
-                "diagnosis",
-                "ALTER TABLE results ADD COLUMN diagnosis TEXT",
+                "ip_v6",
+                "ALTER TABLE results ADD COLUMN ip_v6 TEXT DEFAULT ''",
             ),
         ];
 
@@ -332,13 +337,13 @@ impl HistoryStore {
         conn.execute(
             "INSERT INTO results (
                 tested_at, ping_ms, download_mbps, upload_mbps,
-                isp, location, ip, iface, vpn, down_mb, up_mb, edge, server,
+                isp, location, ip, ip_v6, iface, vpn, down_mb, up_mb, edge, server,
                 jitter_ms, packet_loss_pct, ping_min_ms, ping_max_ms,
                 loss_source, down_latency_ms, up_latency_ms,
                 bufferbloat_grade, down_lat_mean_ms, down_lat_p95_ms, down_lat_max_ms, down_lat_jitter_ms,
                 up_lat_mean_ms, up_lat_p95_ms, up_lat_max_ms, up_lat_jitter_ms,
                 gw_idle_ms, gw_down_ms, gw_up_ms, diagnosis
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34)",
             params![
                 tested_at,
                 (ping_ms * 10.0).round() / 10.0,
@@ -351,6 +356,7 @@ impl HistoryStore {
                     location
                 },
                 ip,
+                metrics.ip_v6.as_deref().unwrap_or(""),
                 if iface.is_empty() { "Unknown" } else { iface },
                 vpn,
                 (down_mb * 10.0).round() / 10.0,
@@ -391,7 +397,7 @@ impl HistoryStore {
         let mut stmt = conn.prepare(
             "SELECT id, tested_at, ping_ms, download_mbps, upload_mbps,
                     COALESCE(isp, 'Unknown'), COALESCE(location, 'Unknown'),
-                    COALESCE(ip, ''), COALESCE(iface, 'Unknown'),
+                    COALESCE(ip, ''), COALESCE(ip_v6, ''), COALESCE(iface, 'Unknown'),
                     COALESCE(vpn, ''), COALESCE(down_mb, 25.0),
                     COALESCE(up_mb, 10.0), COALESCE(edge, '--'),
                     COALESCE(server, 'cloudflare'),
@@ -413,32 +419,33 @@ impl HistoryStore {
                 isp: row.get(5)?,
                 location: row.get(6)?,
                 ip: row.get(7)?,
-                iface: row.get(8)?,
-                vpn: row.get(9)?,
-                down_mb: row.get(10)?,
-                up_mb: row.get(11)?,
-                edge: row.get(12)?,
-                server: row.get(13)?,
-                jitter_ms: row.get(14)?,
-                packet_loss_pct: row.get(15)?,
-                ping_min_ms: row.get(16)?,
-                ping_max_ms: row.get(17)?,
-                loss_source: row.get(18)?,
-                down_latency_ms: row.get(19)?,
-                up_latency_ms: row.get(20)?,
-                bufferbloat_grade: row.get(21)?,
-                down_lat_mean_ms: row.get(22)?,
-                down_lat_p95_ms: row.get(23)?,
-                down_lat_max_ms: row.get(24)?,
-                down_lat_jitter_ms: row.get(25)?,
-                up_lat_mean_ms: row.get(26)?,
-                up_lat_p95_ms: row.get(27)?,
-                up_lat_max_ms: row.get(28)?,
-                up_lat_jitter_ms: row.get(29)?,
-                gw_idle_ms: row.get(30)?,
-                gw_down_ms: row.get(31)?,
-                gw_up_ms: row.get(32)?,
-                diagnosis: row.get(33)?,
+                ip_v6: row.get(8)?,
+                iface: row.get(9)?,
+                vpn: row.get(10)?,
+                down_mb: row.get(11)?,
+                up_mb: row.get(12)?,
+                edge: row.get(13)?,
+                server: row.get(14)?,
+                jitter_ms: row.get(15)?,
+                packet_loss_pct: row.get(16)?,
+                ping_min_ms: row.get(17)?,
+                ping_max_ms: row.get(18)?,
+                loss_source: row.get(19)?,
+                down_latency_ms: row.get(20)?,
+                up_latency_ms: row.get(21)?,
+                bufferbloat_grade: row.get(22)?,
+                down_lat_mean_ms: row.get(23)?,
+                down_lat_p95_ms: row.get(24)?,
+                down_lat_max_ms: row.get(25)?,
+                down_lat_jitter_ms: row.get(26)?,
+                up_lat_mean_ms: row.get(27)?,
+                up_lat_p95_ms: row.get(28)?,
+                up_lat_max_ms: row.get(29)?,
+                up_lat_jitter_ms: row.get(30)?,
+                gw_idle_ms: row.get(31)?,
+                gw_down_ms: row.get(32)?,
+                gw_up_ms: row.get(33)?,
+                diagnosis: row.get(34)?,
             })
         })?;
         rows.collect()

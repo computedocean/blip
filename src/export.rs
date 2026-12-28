@@ -9,6 +9,7 @@ use serde::Serialize;
 use crate::bufferbloat::compute_blip_score;
 use crate::cli::csv_escape;
 use crate::constants::{format_edge_node, iface_media_type, split_legacy_iface_vpn};
+use crate::engine::split_stored_public_ips;
 use crate::history::HistoryRow;
 
 const MD_MASK: &str = "`******`";
@@ -97,6 +98,8 @@ pub struct ExportRow {
     pub isp: Option<String>,
     pub location: Option<String>,
     pub ip: Option<String>,
+    pub ipv4: Option<String>,
+    pub ipv6: Option<String>,
     pub iface: Option<String>,
     pub vpn: Option<String>,
     pub edge: Option<String>,
@@ -112,7 +115,7 @@ struct ExportPayload {
     results: Vec<ExportRow>,
 }
 
-const CSV_HEADER: &str = "id,tested_at,ping_ms,jitter_ms,packet_loss_pct,loss_source,download_mbps,upload_mbps,down_mb,up_mb,blip_score,down_bloat_ms,up_bloat_ms,down_lat_ms,down_lat_mean_ms,down_lat_p95_ms,down_lat_max_ms,down_lat_jitter_ms,up_lat_ms,up_lat_mean_ms,up_lat_p95_ms,up_lat_max_ms,up_lat_jitter_ms,gw_idle_ms,gw_down_ms,gw_up_ms,diagnosis,isp,location,ip,iface,vpn,edge,server";
+const CSV_HEADER: &str = "id,tested_at,ping_ms,jitter_ms,packet_loss_pct,loss_source,download_mbps,upload_mbps,down_mb,up_mb,blip_score,down_bloat_ms,up_bloat_ms,down_lat_ms,down_lat_mean_ms,down_lat_p95_ms,down_lat_max_ms,down_lat_jitter_ms,up_lat_ms,up_lat_mean_ms,up_lat_p95_ms,up_lat_max_ms,up_lat_jitter_ms,gw_idle_ms,gw_down_ms,gw_up_ms,diagnosis,isp,location,ip,ipv4,ipv6,iface,vpn,edge,server";
 
 pub fn normalize_export_row(row: &HistoryRow, privacy: bool) -> ExportRow {
     let score_obj = compute_blip_score(
@@ -130,9 +133,12 @@ pub fn normalize_export_row(row: &HistoryRow, privacy: bool) -> ExportRow {
     let up_bloat_ms = score_obj.as_ref().and_then(|b| b.up_bloat_ms);
 
     let (ci, cv) = split_legacy_iface_vpn(&row.iface, &row.vpn);
-    let (isp, location, ip, iface, vpn, edge, server) = if privacy {
+    let (v4, v6) = split_stored_public_ips(&row.ip, &row.ip_v6);
+    let (isp, location, ip, ipv4, ipv6, iface, vpn, edge, server) = if privacy {
         let media = iface_media_type(&ci);
         (
+            None,
+            None,
             None,
             None,
             None,
@@ -146,6 +152,8 @@ pub fn normalize_export_row(row: &HistoryRow, privacy: bool) -> ExportRow {
             Some(row.isp.clone()),
             Some(row.location.clone()),
             Some(row.ip.clone()),
+            v4,
+            v6,
             Some(ci),
             if cv.is_empty() { None } else { Some(cv) },
             Some(format_edge_node(&row.edge, false)),
@@ -184,6 +192,8 @@ pub fn normalize_export_row(row: &HistoryRow, privacy: bool) -> ExportRow {
         isp,
         location,
         ip,
+        ipv4,
+        ipv6,
         iface,
         vpn,
         edge,
@@ -192,8 +202,7 @@ pub fn normalize_export_row(row: &HistoryRow, privacy: bool) -> ExportRow {
 }
 
 fn fmt_opt_f64(v: Option<f64>, prec: usize) -> String {
-    v.map(|x| format!("{x:.prec$}"))
-        .unwrap_or_default()
+    v.map(|x| format!("{x:.prec$}")).unwrap_or_default()
 }
 
 fn render_csv(rows: &[ExportRow]) -> String {
@@ -201,7 +210,7 @@ fn render_csv(rows: &[ExportRow]) -> String {
     out.push('\n');
     for r in rows {
         let line = format!(
-            "{},{},{:.1},{},{},{},{:.2},{:.2},{:.1},{:.1},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{:.1},{},{},{},{:.2},{:.2},{:.1},{:.1},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             r.id,
             csv_escape(&r.tested_at),
             r.ping_ms,
@@ -232,6 +241,8 @@ fn render_csv(rows: &[ExportRow]) -> String {
             csv_escape(r.isp.as_deref().unwrap_or("")),
             csv_escape(r.location.as_deref().unwrap_or("")),
             csv_escape(r.ip.as_deref().unwrap_or("")),
+            csv_escape(r.ipv4.as_deref().unwrap_or("")),
+            csv_escape(r.ipv6.as_deref().unwrap_or("")),
             csv_escape(r.iface.as_deref().unwrap_or("")),
             csv_escape(r.vpn.as_deref().unwrap_or("")),
             csv_escape(r.edge.as_deref().unwrap_or("")),
@@ -269,8 +280,12 @@ fn render_markdown(rows: &[ExportRow], privacy: bool) -> String {
         "- **Exported:** `{ts}` | **Runs:** `{}` | **Privacy:** `{priv_label}`\n\n",
         rows.len()
     ));
-    out.push_str("| # | Date | Ping | Jitter | Down | Up | Loss | Bloat ↓/↑ | Score | Hint | ISP & Edge |\n");
-    out.push_str("| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :--- |\n");
+    out.push_str(
+        "| # | Date | Ping | Jitter | Down | Up | Loss | Bloat ↓/↑ | Score | Hint | ISP & Edge |\n",
+    );
+    out.push_str(
+        "| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :--- |\n",
+    );
     for r in rows {
         let jit = r
             .jitter_ms
@@ -440,7 +455,10 @@ fn atomic_write_file_inner(path: &Path, content: &str, private: bool) -> io::Res
         })?
     };
 
-    if let Err(e) = file.write_all(content.as_bytes()).and_then(|()| file.flush()) {
+    if let Err(e) = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.flush())
+    {
         drop(file);
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
