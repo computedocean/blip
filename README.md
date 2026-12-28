@@ -77,12 +77,13 @@ blip --cli
 
 ## Features
 
-- **Lightweight & native.** Single self-contained Rust binary (`ratatui`, `crossterm`, `clap`, `ureq`/`rustls`, bundled `rusqlite`) with zero runtime system library dependencies.
+- **Lightweight & native.** Single self-contained Rust binary (`ratatui`, `crossterm`, `clap`, `ureq`/`rustls` with OS native CA trust store + `--ca-cert`, bundled `rusqlite`) with zero runtime system library dependencies.
 - **Real-time dashboard.** Live latency, download, and upload cards, eighth-block progress bars, `btop`-style braille trends (`[T]` toggles Speed vs. Latency & Jitter), and a subtle status-line sweep.
-- **Bufferbloat & quality ratings.** `[B]` / `--bufferbloat` soak test with Waveform-aligned `blip Score` (`A+`–`F`), `p95` tail-spike alerts, local gateway diagnosis, and App Readiness (`Web/4K`, `Calls`, `Gaming`, `SSH/RDP`).
-- **Themes & display options.** 10 built-in themes (`default`, `catppuccin`, `dracula`, `tokyo-night`, `nord`, `rose-pine`, `kanagawa`, `gruvbox`, `solarized-dark`, `solarized-light`) via `--theme`, `BLIP_THEME`, `config.json`, or `[C]`, plus `[N]` glyph modes, `[W]` text weight, and `[M]` speed units (`Mbps` / `Auto`).
-- **Browsable & private history.** Local SQLite storage with sorting (`[o]`/`[O]`), filtering (`[f]`/`[/]`/`Ctrl+F`), run details (`Enter`), delete confirmation (`[D]`), CSV/JSON/Markdown exports (`[E]`/`--export`), and Privacy Mode (`[P]`/`--privacy`).
-- **Connection awareness.** Reports ISP and ASN, location, public and LAN IP, edge node, TLS version, physical interface, and active VPN.
+- **Bufferbloat & quality ratings.** `[B]` / `--bufferbloat` soak test with Waveform-aligned `blip Score` (`A+`–`F`), `p95` tail-spike alerts, `--plan` ≥75% saturation guard, local gateway diagnosis, and App Readiness (`Web/4K`, `Calls`, `Gaming`, `SSH/RDP`).
+- **Servers, signed registry & self-hosted `--serve`.** 35+ global verified 10G/25G/Anycast mirrors from an Ed25519-signed daily-checked registry (`[G]` Server Picker with live RTT, `Link` capacity, pinning, and custom servers), geo-aware `--fastest`, clean `download-only` static HTTP support, and built-in `blip --serve` for private LAN, Tailscale/VPN, or VPS client-server testing.
+- **Themes & display options.** 10 built-in themes (`default`, `catppuccin`, `dracula`, `tokyo-night`, `nord`, `rose-pine`, `kanagawa`, `gruvbox`, `solarized-dark`, `solarized-light`) via `--theme`, `BLIP_THEME`, `config.json`, or `[C]`, plus `[Y]` glyph modes, `[W]` text weight, and `[M]` speed units (`Mbps` / `Auto`).
+- **Browsable, annotated & private history.** Local SQLite storage with run notes (`[N]` / `--note` / `--edit-note`), sorting (`[o]`/`[O]`), filtering (`[f]`/`[/]`/`Ctrl+F`, including `@note:`), run details (`Enter`), delete confirmation (`[D]`), CSV/JSON/Markdown exports (`[E]`/`--export`), and Privacy Mode (`[P]`/`--privacy`).
+- **Connection awareness.** Reports ISP and ASN, location, dual-stack public IPv4/IPv6 and LAN IP, edge node, TLS version, physical interface, and active VPN (skipping external lookups offline on local/LAN/VPN `blip --serve` targets).
 - **Automation & diagnostics.** `--cli` and `--history` emit themed logs or `--simple` / `--csv` / `--json` / `--md` output, `--no-save` skips writing, `--doctor` diagnoses runtime/TLS/DNS/SQLite, and background update checks notify without auto-replacing.
 
 ---
