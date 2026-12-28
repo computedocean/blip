@@ -479,10 +479,19 @@ Open the upgrade modal when a newer release is available, or show update
 status.
 .TP
 .B T
-Toggle the Trends sparkline between Speed
-.RB ( down / up )
-and Latency & Jitter
-.RB ( P / J ).
+Cycle the top-right header box between
+.B Link Health
+(selected run's blip Score, loss, loaded bloat / p95, and steady-state min\-max speed range),
+.B Latency Trends
+.RB ( P / J ),
+and
+.B Speed Trends
+.RB ( down / up ).
+During an active test, automatically displays
+.B Live Quality
+(live loaded-latency sparkline, active streams, loss, and transfer countdown), with
+.B T
+able to peek at historical Latency/Speed mid-test.
 .TP
 .B C
 Cycle the active color theme in the main view (10 built-in themes); copy the

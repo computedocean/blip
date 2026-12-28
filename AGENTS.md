@@ -86,7 +86,7 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
 2. **Header (6 rows):**
    - Left: 5-row logo + row 6 signature.
    - Center: Optional `🔒 PRIVACY MODE ACTIVE` banner or `v{VERSION} • 🎨 {theme}`, subtitle, `Interface`, `VPN`, `Duration`.
-   - Right (when `width >= 94`): 5-line `SPEED TRENDS` box showing `btop`-style 2-samples-per-cell braille sparklines (`↓`/`↑` in Speed mode, `P`/`J` in `[T]` Latency & Jitter mode, and `LIVE TRENDS` while testing), max peaks, `BOLD | REVERSED` cell highlight, and a `▲` cursor synced to `selected_idx`.
+   - Right (when `width >= 94`): 5-line top-right header box (`28`–`38` cols): defaults idle to `LINK HEALTH · #<id>` (selected run's Score/loss, loaded bloat/`p95`, steady-state min–max speed range), cycles `Health -> Latency (P/J) -> Speed (↓/↑)` via `[T]`, and switches during active tests to `LIVE QUALITY` (real-time loaded-latency sparkline, streams, loss, transferred MB/countdown; `[T]` peeks at history mid-test).
 3. **Two-Column Profile Split (`h=6`):**
    - Left (`CONNECTION PROFILE`, `white` border): `ISP` (with ASN), `Location`, `Interface` + `LAN` IP, `VPN`.
    - Right (`EDGE & ROUTE`, `accent` border): `Node` (`IATA (City, CC)`), `Server`, `Protocol` (`HTTP/1.1 • TLS 1.3`), `Public IP` (compact responsive dual-stack `IPv4 • IPv6` on wide terminals or `IPv4 (+IPv6)` on narrow `80`-col terminals; identical single-IP display on single-stack links).
@@ -132,7 +132,7 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
   - Cloudflare's `colo` field may arrive as a JSON object, JSON/Python-dict string, or a 3-letter IATA string. Always normalize into `(iata_code, "IATA (City, CC)")` using `iata_city()` as a fallback lookup table.
 
 ### SQLite Storage (`~/.blip/history.db`)
-- Table `results`: `id`, `tested_at`, `ping_ms`, `download_mbps`, `upload_mbps`, `isp`, `location`, `ip`, `ip_v6`, `iface`, `vpn`, `down_mb`, `up_mb`, `edge`, `server`, `jitter_ms`, `packet_loss_pct`, `ping_min_ms`, `ping_max_ms`, `loss_source`, `down_latency_ms`, `up_latency_ms`, `bufferbloat_grade`, `down_lat_mean_ms`, `down_lat_p95_ms`, `down_lat_max_ms`, `down_lat_jitter_ms`, `up_lat_mean_ms`, `up_lat_p95_ms`, `up_lat_max_ms`, `up_lat_jitter_ms`, `gw_idle_ms`, `gw_down_ms`, `gw_up_ms`, `diagnosis`, `note`.
+- Table `results`: `id`, `tested_at`, `ping_ms`, `download_mbps`, `upload_mbps`, `isp`, `location`, `ip`, `ip_v6`, `iface`, `vpn`, `down_mb`, `up_mb`, `edge`, `server`, `jitter_ms`, `packet_loss_pct`, `ping_min_ms`, `ping_max_ms`, `loss_source`, `down_latency_ms`, `up_latency_ms`, `bufferbloat_grade`, `down_lat_mean_ms`, `down_lat_p95_ms`, `down_lat_max_ms`, `down_lat_jitter_ms`, `up_lat_mean_ms`, `up_lat_p95_ms`, `up_lat_max_ms`, `up_lat_jitter_ms`, `gw_idle_ms`, `gw_down_ms`, `gw_up_ms`, `diagnosis`, `note`, `down_min_mbps`, `down_max_mbps`, `up_min_mbps`, `up_max_mbps`.
 - Table `preferences`: `key`, `value` (persists TUI `size`, `privacy`, `theme`, `trends_mode`, `server`, `glyphs`, `text_weight`, `speed_unit`).
 - Any new columns must be added via idempotent `ALTER TABLE` checks in `HistoryStore::init_and_migrate()` so existing user databases upgrade seamlessly.
 
@@ -176,7 +176,7 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
   - `G`: Open Server / Country picker modal (live filter, `Ctrl+R` refresh, `Ctrl+U` clear)
   - `Esc`: Cancel running test; close modals; dismiss failed live row
   - `U`: Open Update / Release Notes modal (`[C]` copy, `[O]`/`Enter` open, `[R]` remind)
-  - `T`: Toggle Trends between Speed (`↓`/`↑`) and Latency & Jitter (`P`/`J`)
+  - `T`: Cycle top-right header (`Health` → `Latency` → `Speed`; peeks history during `LIVE QUALITY`)
   - `C`: Cycle color theme (`THEME_ORDER`, 10 themes)
   - `Y`: Cycle glyph mode (`Unicode` / `Nerd Font` / `ASCII`, persisted in `preferences`)
   - `W`: Cycle text weight (`Crisp` / `Soft` / `Light`, persisted in `preferences`)

@@ -76,6 +76,10 @@ pub struct ExportRow {
     pub loss_source: Option<String>,
     pub download_mbps: f64,
     pub upload_mbps: f64,
+    pub down_min_mbps: Option<f64>,
+    pub down_max_mbps: Option<f64>,
+    pub up_min_mbps: Option<f64>,
+    pub up_max_mbps: Option<f64>,
     pub down_mb: f64,
     pub up_mb: f64,
     pub blip_score: Option<String>,
@@ -116,7 +120,7 @@ struct ExportPayload {
     results: Vec<ExportRow>,
 }
 
-const CSV_HEADER: &str = "id,tested_at,ping_ms,jitter_ms,packet_loss_pct,loss_source,download_mbps,upload_mbps,down_mb,up_mb,blip_score,down_bloat_ms,up_bloat_ms,down_lat_ms,down_lat_mean_ms,down_lat_p95_ms,down_lat_max_ms,down_lat_jitter_ms,up_lat_ms,up_lat_mean_ms,up_lat_p95_ms,up_lat_max_ms,up_lat_jitter_ms,gw_idle_ms,gw_down_ms,gw_up_ms,diagnosis,isp,location,ip,ipv4,ipv6,iface,vpn,edge,server,note";
+const CSV_HEADER: &str = "id,tested_at,ping_ms,jitter_ms,packet_loss_pct,loss_source,download_mbps,upload_mbps,down_min_mbps,down_max_mbps,up_min_mbps,up_max_mbps,down_mb,up_mb,blip_score,down_bloat_ms,up_bloat_ms,down_lat_ms,down_lat_mean_ms,down_lat_p95_ms,down_lat_max_ms,down_lat_jitter_ms,up_lat_ms,up_lat_mean_ms,up_lat_p95_ms,up_lat_max_ms,up_lat_jitter_ms,gw_idle_ms,gw_down_ms,gw_up_ms,diagnosis,isp,location,ip,ipv4,ipv6,iface,vpn,edge,server,note";
 
 pub fn normalize_export_row(row: &HistoryRow, privacy: bool) -> ExportRow {
     let score_obj = compute_blip_score(
@@ -171,6 +175,10 @@ pub fn normalize_export_row(row: &HistoryRow, privacy: bool) -> ExportRow {
         loss_source: row.loss_source.clone(),
         download_mbps: row.download_mbps,
         upload_mbps: row.upload_mbps,
+        down_min_mbps: row.down_min_mbps,
+        down_max_mbps: row.down_max_mbps,
+        up_min_mbps: row.up_min_mbps,
+        up_max_mbps: row.up_max_mbps,
         down_mb: row.down_mb,
         up_mb: row.up_mb,
         blip_score,
@@ -212,7 +220,7 @@ fn render_csv(rows: &[ExportRow]) -> String {
     out.push('\n');
     for r in rows {
         let line = format!(
-            "{},{},{:.1},{},{},{},{:.2},{:.2},{:.1},{:.1},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{:.1},{},{},{},{:.2},{:.2},{},{},{},{},{:.1},{:.1},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             r.id,
             csv_escape(&r.tested_at),
             r.ping_ms,
@@ -221,6 +229,10 @@ fn render_csv(rows: &[ExportRow]) -> String {
             csv_escape(r.loss_source.as_deref().unwrap_or("")),
             r.download_mbps,
             r.upload_mbps,
+            fmt_opt_f64(r.down_min_mbps, 2),
+            fmt_opt_f64(r.down_max_mbps, 2),
+            fmt_opt_f64(r.up_min_mbps, 2),
+            fmt_opt_f64(r.up_max_mbps, 2),
             r.down_mb,
             r.up_mb,
             csv_escape(r.blip_score.as_deref().unwrap_or("")),
