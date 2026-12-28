@@ -4223,15 +4223,18 @@ impl BlipTuiApp {
         };
 
         let avail_w = inner.width as usize;
-        let compact = avail_w < 126;
-        let show_bloat = !compact || avail_w >= 91;
-        let show_hint = !compact || avail_w >= 102;
-        let show_mb = !compact || avail_w >= 113;
-        let show_p95 = !compact && avail_w >= 137;
-        let show_server = !compact && avail_w >= 155;
-        let show_edge = !compact && avail_w >= 163;
-        let show_iface = !compact && avail_w >= 179;
-        let show_isp = !compact && avail_w >= 200;
+        let has_any_notes = self.rows.iter().any(|r| !r.note.is_empty());
+        let wide_note_gutter = has_any_notes && avail_w >= 80;
+        let note_gutter_extra = if wide_note_gutter { 2 } else { 0 };
+        let compact = avail_w < 126 + note_gutter_extra;
+        let show_bloat = !compact || avail_w >= 91 + note_gutter_extra;
+        let show_hint = !compact || avail_w >= 102 + note_gutter_extra;
+        let show_mb = !compact || avail_w >= 113 + note_gutter_extra;
+        let show_p95 = !compact && avail_w >= 137 + note_gutter_extra;
+        let show_server = !compact && avail_w >= 155 + note_gutter_extra;
+        let show_edge = !compact && avail_w >= 163 + note_gutter_extra;
+        let show_iface = !compact && avail_w >= 179 + note_gutter_extra;
+        let show_isp = !compact && avail_w >= 200 + note_gutter_extra;
 
         let mut server_w: usize = if show_server { 16 } else { 0 };
         let mut iface_w: usize = if show_iface { 14 } else { 0 };
@@ -4248,8 +4251,8 @@ impl BlipTuiApp {
                 + usize::from(show_isp)
         };
         let mut base_w = if compact {
-            // prefix(2) + #(3) + Date(11) + Ping(8) + Jitter(8) + Down(10) + Up(10) + Loss(6) + Score(6)
-            let mut w = 64 + gap_count * 2;
+            // prefix(2 [+2 note]) + #(3) + Date(11) + Ping(8) + Jitter(8) + Down(10) + Up(10) + Loss(6) + Score(6)
+            let mut w = 64 + note_gutter_extra + gap_count * 2;
             if show_mb {
                 w += 9;
             }
@@ -4261,8 +4264,8 @@ impl BlipTuiApp {
             }
             w
         } else {
-            // prefix(2)+#(3)+Date(16)+Ping(8)+Jitter(8)+Down(13)+Up(13)+MB(9)+Bloat(11)+Loss(6)+Hint(9)+Score(6) = 104
-            let mut w = 104 + 11 * 2; // base wide columns + 11 gaps
+            // prefix(2 [+2 note])+#(3)+Date(16)+Ping(8)+Jitter(8)+Down(13)+Up(13)+MB(9)+Bloat(11)+Loss(6)+Hint(9)+Score(6) = 104
+            let mut w = 104 + note_gutter_extra + 11 * 2; // base wide columns + 11 gaps
             if show_p95 {
                 w += 9 + 2;
             }
@@ -4332,8 +4335,9 @@ impl BlipTuiApp {
             }
         };
 
+        let hdr_prefix = if wide_note_gutter { "    " } else { "  " };
         let mut hdr_spans: Vec<Span<'static>> = vec![
-            Span::styled("  ", hdr_base_style),
+            Span::styled(hdr_prefix, hdr_base_style),
             Span::styled(format!("{:>3}", "#"), col_style(HistorySort::Id)),
             Span::styled(gap_str.clone(), hdr_base_style),
         ];
@@ -4593,8 +4597,13 @@ impl BlipTuiApp {
                     (txt.to_string(), Style::default().fg(colors.muted))
                 };
 
+                let live_prefix = if wide_note_gutter {
+                    format!("{prefix}  ")
+                } else {
+                    prefix
+                };
                 let mut live_cols: Vec<(String, Style)> = vec![
-                    (prefix, Style::default().fg(prefix_col)),
+                    (live_prefix, Style::default().fg(prefix_col)),
                     (
                         format!("{id_txt:>3}{gap_str}"),
                         Style::default().fg(base_fg),
@@ -4700,20 +4709,20 @@ impl BlipTuiApp {
                 inner.width,
                 1,
             );
-            let (prefix, prefix_col) = if selected {
-                (to_ascii("▸ "), colors.accent)
+            let (prefix_ch, prefix_col) = if selected {
+                (to_ascii("▸"), colors.accent)
             } else if is_peak {
                 (
-                    if use_unicode() { "★ " } else { "* " }.to_string(),
+                    if use_unicode() { "★" } else { "*" }.to_string(),
                     colors.warn,
                 )
             } else if is_bloat_run(row) {
                 (
-                    if use_unicode() { "◆ " } else { "B " }.to_string(),
+                    if use_unicode() { "◆" } else { "B" }.to_string(),
                     colors.warn,
                 )
             } else {
-                ("  ".to_string(), colors.muted)
+                (" ".to_string(), colors.muted)
             };
 
             let style_cell = |fg: ratatui::style::Color, bold: bool| -> Style {
@@ -4801,24 +4810,39 @@ impl BlipTuiApp {
                 colors.muted
             };
 
-            let mut cols_data: Vec<(String, Style)> =
-                vec![(prefix, style_cell(prefix_col, selected))];
-            if !row.note.is_empty() {
-                cols_data.push((format!("{:>3}", row.id), style_cell(colors.muted, false)));
-                cols_data.push((
-                    if uni { "✎" } else { "+" }.to_string(),
-                    style_cell(colors.accent, false),
-                ));
-                cols_data.push((
-                    " ".repeat(gap_w.saturating_sub(1)),
-                    style_cell(colors.muted, false),
-                ));
+            let note_glyph = if uni { "✎" } else { "+" };
+            let mut cols_data: Vec<(String, Style)> = if wide_note_gutter {
+                let note_cell = if !row.note.is_empty() {
+                    (format!("{note_glyph} "), style_cell(colors.accent, false))
+                } else {
+                    ("  ".to_string(), style_cell(colors.muted, false))
+                };
+                vec![
+                    (format!("{prefix_ch} "), style_cell(prefix_col, selected)),
+                    note_cell,
+                    (
+                        format!("{:>3}{gap_str}", row.id),
+                        style_cell(colors.muted, false),
+                    ),
+                ]
+            } else if !row.note.is_empty() {
+                vec![
+                    (prefix_ch, style_cell(prefix_col, selected)),
+                    (note_glyph.to_string(), style_cell(colors.accent, false)),
+                    (
+                        format!("{:>3}{gap_str}", row.id),
+                        style_cell(colors.muted, false),
+                    ),
+                ]
             } else {
-                cols_data.push((
-                    format!("{:>3}{gap_str}", row.id),
-                    style_cell(colors.muted, false),
-                ));
-            }
+                vec![
+                    (format!("{prefix_ch} "), style_cell(prefix_col, selected)),
+                    (
+                        format!("{:>3}{gap_str}", row.id),
+                        style_cell(colors.muted, false),
+                    ),
+                ]
+            };
 
             let disp_dt = if let Some((d, t)) = row.tested_at.split_once(' ') {
                 let short_d = if compact && d.len() >= 10 { &d[5..] } else { d };
