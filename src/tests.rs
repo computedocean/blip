@@ -6314,3 +6314,110 @@ fn test_release_notes_highlights_and_markdown_cleanup() {
     assert!(!plain.contains("https://"));
     assert!(plain.contains("Built-in blip --serve: Added server (#57)"));
 }
+
+#[test]
+fn test_export_rendered_markdown_preview_and_column_fitting() {
+    use crate::export::{render_export, ExportFormat};
+    use crate::history::HistoryRow;
+    use crate::theme::TuiColors;
+    use crate::tui::{fit_md_table_widths, render_markdown_export_preview, split_md_table_cells};
+
+    // 1. Escaped pipes and privacy backticks parse cleanly
+    let cells = split_md_table_cells("| 7 | `******` | a \\| b | Clean |");
+    assert_eq!(cells, vec!["7", "******", "a | b", "Clean"]);
+
+    // 2. Column fitting shrinks wide text columns first to stay within max_w
+    let headers: Vec<String> = vec!["#", "Down", "ISP & Edge", "Note"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let widths = fit_md_table_widths(&[2, 11, 30, 30], &headers, 45, 1);
+    let total: usize = widths.iter().sum::<usize>() + 3;
+    assert!(total <= 45, "total={total} exceeded max_w=45: {widths:?}");
+    assert_eq!(widths[0], 2);
+    assert_eq!(widths[1], 11);
+
+    // 3. Rendered preview strips raw Markdown syntax while preserving aligned data rows
+    let row = HistoryRow {
+        id: 12,
+        tested_at: "2026-12-28 20:00".to_string(),
+        ping_ms: 11.4,
+        download_mbps: 312.55,
+        upload_mbps: 148.20,
+        isp: "Sonic Fiber".to_string(),
+        location: "San Francisco, US".to_string(),
+        ip: "203.0.113.42".to_string(),
+        ip_v6: String::new(),
+        iface: "en0".to_string(),
+        vpn: String::new(),
+        down_mb: 250.0,
+        up_mb: 118.0,
+        edge: "SJC".to_string(),
+        server: "cloudflare".to_string(),
+        jitter_ms: Some(1.8),
+        packet_loss_pct: Some(0.0),
+        ping_min_ms: None,
+        ping_max_ms: None,
+        loss_source: Some("udp".to_string()),
+        down_latency_ms: Some(15.2),
+        up_latency_ms: Some(18.6),
+        bufferbloat_grade: Some("A".to_string()),
+        down_lat_mean_ms: None,
+        down_lat_p95_ms: None,
+        down_lat_max_ms: None,
+        down_lat_jitter_ms: None,
+        up_lat_mean_ms: None,
+        up_lat_p95_ms: None,
+        up_lat_max_ms: None,
+        up_lat_jitter_ms: None,
+        gw_idle_ms: None,
+        gw_down_ms: None,
+        gw_up_ms: None,
+        diagnosis: Some("Clean — no lag".to_string()),
+        note: "Fiber baseline".to_string(),
+        down_min_mbps: None,
+        down_max_mbps: None,
+        up_min_mbps: None,
+        up_max_mbps: None,
+        download_stream_count: Some(8),
+        upload_stream_count: Some(6),
+    };
+    let raw_md = render_export(&[&row], ExportFormat::Markdown, false);
+    let colors = TuiColors::from_theme("default", false);
+    let rendered = render_markdown_export_preview(&raw_md, 112, 400, &colors);
+    let rendered_text: String = rendered
+        .iter()
+        .map(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered_text.contains("blip Speed Test Export"));
+    assert!(rendered_text.contains("312.55 Mbps"));
+    assert!(rendered_text.contains("Fiber basel"));
+    assert!(!rendered_text.contains("| :---: |"));
+    assert!(!rendered_text.contains("**Exported:**"));
+    for line in rendered_text.lines() {
+        assert!(
+            line.chars().count() <= 112,
+            "Rendered line overflowed 112 cols ({}): {line}",
+            line.chars().count()
+        );
+    }
+
+    let rendered_wide = render_markdown_export_preview(&raw_md, 128, 400, &colors);
+    let wide_text: String = rendered_wide
+        .iter()
+        .map(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(wide_text.contains("Fiber baseline"));
+}

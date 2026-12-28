@@ -796,6 +796,7 @@ pub struct BlipTuiApp {
     export_format: ExportFormat,
     export_scope: ExportScope,
     export_scroll: usize,
+    export_md_raw: bool,
     export_result: Option<ExportFeedback>,
     help_tab: u8,
     help_scroll: usize,
@@ -1094,6 +1095,333 @@ fn style_export_preview_line(
             }
         }
     }
+}
+
+/// Split a GFM table row (`| a | b \| c |`) into trimmed cell values, unescaping `\|`
+/// and stripping surrounding inline-code backticks (e.g. `` `******` `` -> `******`).
+pub(crate) fn split_md_table_cells(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '|' {
+            let t = cur.trim();
+            let clean = t
+                .strip_prefix('`')
+                .and_then(|s| s.strip_suffix('`'))
+                .unwrap_or(t);
+            cells.push(clean.to_string());
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    if escaped {
+        cur.push('\\');
+    }
+    let t = cur.trim();
+    let clean = t
+        .strip_prefix('`')
+        .and_then(|s| s.strip_suffix('`'))
+        .unwrap_or(t);
+    cells.push(clean.to_string());
+    cells
+}
+
+fn is_md_separator_row(cells: &[String]) -> bool {
+    !cells.is_empty()
+        && cells.iter().all(|c| {
+            let t = c.trim();
+            t.contains('-') && t.chars().all(|ch| matches!(ch, '-' | ':' | ' '))
+        })
+}
+
+/// Shrink column widths smoothly to fit `max_w` (preferring flexible text columns
+/// like `ISP & Edge` and `Note` first so numeric speed/latency columns stay intact).
+pub(crate) fn fit_md_table_widths(
+    natural: &[usize],
+    headers: &[String],
+    max_w: usize,
+    sep_w: usize,
+) -> Vec<usize> {
+    let mut widths = natural.to_vec();
+    if widths.is_empty() {
+        return widths;
+    }
+    let total =
+        |w: &[usize]| -> usize { w.iter().sum::<usize>() + sep_w * w.len().saturating_sub(1) };
+
+    // Pass 1: shrink wide text columns (`ISP & Edge`, `Note`) down to 8 chars
+    while total(&widths) > max_w {
+        let best = widths
+            .iter()
+            .enumerate()
+            .filter(|&(i, &w)| {
+                let h = headers.get(i).map(String::as_str).unwrap_or("");
+                (h.contains("ISP") || h.contains("Note")) && w > 8
+            })
+            .max_by_key(|&(_, &w)| w)
+            .map(|(i, _)| i);
+        let Some(idx) = best else {
+            break;
+        };
+        widths[idx] -= 1;
+    }
+
+    // Pass 2: shrink any remaining wide column down to 4 chars on narrow terminals
+    while total(&widths) > max_w {
+        let best = widths
+            .iter()
+            .enumerate()
+            .filter(|&(_, &w)| w > 4)
+            .max_by_key(|&(_, &w)| w)
+            .map(|(i, _)| i);
+        let Some(idx) = best else {
+            break;
+        };
+        widths[idx] -= 1;
+    }
+    widths
+}
+
+fn fit_md_cell(s: &str, width: usize, right_align: bool) -> String {
+    let ascii = to_ascii(s);
+    let len = ascii.chars().count();
+    let fitted = if len <= width {
+        ascii
+    } else if width >= 2 {
+        let ell = if use_unicode() { "…" } else { "." };
+        let cut: String = ascii.chars().take(width - 1).collect();
+        format!("{cut}{ell}")
+    } else {
+        ascii.chars().take(width).collect()
+    };
+    let f_len = fitted.chars().count();
+    let pad = width.saturating_sub(f_len);
+    if right_align {
+        format!("{}{fitted}", " ".repeat(pad))
+    } else {
+        format!("{fitted}{}", " ".repeat(pad))
+    }
+}
+
+/// Render GFM export Markdown (`render_export(..., Markdown, ...)`) into a clean,
+/// column-aligned visual terminal preview.
+pub(crate) fn render_markdown_export_preview(
+    raw_md: &str,
+    max_w: usize,
+    row_cap: usize,
+    colors: &TuiColors,
+) -> Vec<Line<'static>> {
+    let w = max_w.max(40);
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut table_headers: Option<Vec<String>> = None;
+    let mut table_rows: Vec<Vec<String>> = Vec::new();
+    let mut total_data_rows = 0usize;
+
+    for raw_line in raw_md.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(title) = trimmed.strip_prefix("# ") {
+            let clean = to_ascii(&title.replace('`', ""));
+            out.push(Line::from(Span::styled(
+                clean,
+                Style::default()
+                    .fg(colors.accent)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            continue;
+        }
+        if let Some(meta) = trimmed.strip_prefix("- ") {
+            let sep = to_ascii("  ·  ");
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            for (idx, part) in meta.split(" | ").enumerate() {
+                if idx > 0 {
+                    spans.push(Span::styled(sep.clone(), Style::default().fg(colors.muted)));
+                }
+                let clean_part = part.replace("**", "").replace('`', "");
+                if let Some((k, v)) = clean_part.split_once(": ") {
+                    let k_trim = k.trim_end_matches(':');
+                    let v_trim = v.trim();
+                    let val_style = if k_trim.eq_ignore_ascii_case("privacy")
+                        && v_trim.eq_ignore_ascii_case("on")
+                    {
+                        Style::default()
+                            .fg(colors.warn)
+                            .add_modifier(Modifier::BOLD)
+                    } else if k_trim.eq_ignore_ascii_case("runs") {
+                        Style::default()
+                            .fg(colors.accent)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(colors.white)
+                    };
+                    spans.push(Span::styled(
+                        format!("{k_trim} "),
+                        Style::default().fg(colors.muted),
+                    ));
+                    spans.push(Span::styled(to_ascii(v_trim), val_style));
+                } else {
+                    spans.push(Span::styled(
+                        to_ascii(&clean_part),
+                        Style::default().fg(colors.white),
+                    ));
+                }
+            }
+            out.push(Line::from(spans));
+            out.push(Line::from(""));
+            continue;
+        }
+        if trimmed.starts_with('|') {
+            let cells = split_md_table_cells(trimmed);
+            if is_md_separator_row(&cells) {
+                continue;
+            }
+            if table_headers.is_none() {
+                table_headers = Some(cells);
+            } else {
+                total_data_rows += 1;
+                if table_rows.len() < row_cap {
+                    table_rows.push(cells);
+                }
+            }
+        }
+    }
+
+    if let Some(headers) = table_headers {
+        let ncols = headers.len();
+        let mut natural: Vec<usize> = headers
+            .iter()
+            .map(|h| to_ascii(h).chars().count().max(1))
+            .collect();
+        for row in &table_rows {
+            for (i, cell) in row.iter().enumerate().take(ncols) {
+                let len = to_ascii(cell).chars().count();
+                if len > natural[i] {
+                    natural[i] = len;
+                }
+            }
+        }
+
+        let nat_sum: usize = natural.iter().sum();
+        let sep_w = if nat_sum + 2 * ncols.saturating_sub(1) <= w {
+            2
+        } else {
+            1
+        };
+        let sep_str = " ".repeat(sep_w);
+        let widths = fit_md_table_widths(&natural, &headers, w, sep_w);
+        let right_align = |h: &str| -> bool {
+            matches!(h, "#" | "Ping" | "Jitter" | "Down" | "Up" | "Loss") || h.starts_with("Bloat")
+        };
+
+        // Header row
+        let mut hdr_spans: Vec<Span<'static>> = Vec::new();
+        for (i, h) in headers.iter().enumerate() {
+            if i > 0 {
+                hdr_spans.push(Span::raw(sep_str.clone()));
+            }
+            let txt = fit_md_cell(h, widths[i], right_align(h));
+            hdr_spans.push(Span::styled(
+                txt,
+                Style::default()
+                    .fg(colors.accent)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        out.push(Line::from(hdr_spans));
+
+        let table_w = widths.iter().sum::<usize>() + sep_w * ncols.saturating_sub(1);
+        let rule_w = table_w.min(w);
+        out.push(Line::from(Span::styled(
+            to_ascii(&"─".repeat(rule_w)),
+            Style::default().fg(colors.muted),
+        )));
+
+        // Data rows
+        for row in &table_rows {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            for (i, h) in headers.iter().enumerate() {
+                if i > 0 {
+                    spans.push(Span::raw(sep_str.clone()));
+                }
+                let raw_val = row.get(i).map(String::as_str).unwrap_or("");
+                let fitted = fit_md_cell(raw_val, widths[i], right_align(h));
+                let st = match h.as_str() {
+                    "#" | "Jitter" => Style::default().fg(colors.muted),
+                    "Ping" => Style::default().fg(colors.warn),
+                    "Down" => Style::default().fg(colors.down),
+                    "Up" => Style::default().fg(colors.up),
+                    "Loss" => {
+                        let non_zero = raw_val
+                            .trim_end_matches('%')
+                            .parse::<f64>()
+                            .is_ok_and(|v| v > 0.0);
+                        Style::default().fg(if non_zero { colors.warn } else { colors.muted })
+                    }
+                    s if s.starts_with("Bloat") => Style::default().fg(colors.accent),
+                    "Score" => match raw_val.trim() {
+                        "A+" | "A" => Style::default()
+                            .fg(colors.down)
+                            .add_modifier(Modifier::BOLD),
+                        "B" => Style::default()
+                            .fg(colors.accent)
+                            .add_modifier(Modifier::BOLD),
+                        "C" | "D" => Style::default()
+                            .fg(colors.warn)
+                            .add_modifier(Modifier::BOLD),
+                        "F" => Style::default()
+                            .fg(ratatui::style::Color::Indexed(174))
+                            .add_modifier(Modifier::BOLD),
+                        _ => Style::default().fg(colors.muted),
+                    },
+                    "Hint" => match raw_val.trim() {
+                        "Clean" => Style::default().fg(colors.down),
+                        "Local" | "Upstream" | "Mixed" => Style::default().fg(colors.warn),
+                        _ => Style::default().fg(colors.muted),
+                    },
+                    "Note" => {
+                        if raw_val.trim() == "—" || raw_val.trim() == "-" {
+                            Style::default().fg(colors.muted)
+                        } else {
+                            Style::default().fg(colors.accent)
+                        }
+                    }
+                    "ISP & Edge" => {
+                        if raw_val.contains("******") {
+                            Style::default().fg(colors.muted)
+                        } else {
+                            Style::default().fg(colors.white)
+                        }
+                    }
+                    _ => Style::default().fg(colors.white),
+                };
+                spans.push(Span::styled(fitted, st));
+            }
+            out.push(Line::from(spans));
+        }
+
+        if total_data_rows > row_cap {
+            out.push(Line::from(Span::styled(
+                format!(
+                    "... (+{} more rows in full export)",
+                    total_data_rows - row_cap
+                ),
+                Style::default().fg(colors.muted),
+            )));
+        }
+    }
+    out
 }
 
 fn render_tab_bar(
@@ -1455,6 +1783,7 @@ impl BlipTuiApp {
             export_format: ExportFormat::Csv,
             export_scope: ExportScope::Visible,
             export_scroll: 0,
+            export_md_raw: false,
             export_result: None,
             help_tab: 0,
             help_scroll: 0,
@@ -1729,6 +2058,7 @@ impl BlipTuiApp {
         }
         self.export_scope = scope;
         self.export_scroll = 0;
+        self.export_md_raw = false;
         self.export_result = None;
         self.clipboard_msg = None;
         self.modal = ModalKind::Export;
@@ -2674,6 +3004,10 @@ impl BlipTuiApp {
                     let _ = self
                         .store
                         .set_pref("privacy", if self.privacy { "true" } else { "false" });
+                    self.export_scroll = 0;
+                }
+                KeyCode::Char('r' | 'R') if self.export_format == ExportFormat::Markdown => {
+                    self.export_md_raw = !self.export_md_raw;
                     self.export_scroll = 0;
                 }
                 KeyCode::Up => {
@@ -7809,7 +8143,7 @@ impl BlipTuiApp {
             return;
         }
 
-        let w = (area.width.saturating_sub(6)).clamp(60, 108);
+        let w = (area.width.saturating_sub(4)).clamp(60, 120);
         let h = (area.height.saturating_sub(4)).clamp(14, 28);
         let rect = Rect::new(
             area.width.saturating_sub(w) / 2,
@@ -7823,9 +8157,17 @@ impl BlipTuiApp {
         let vis_count = self.visible_row_indices().len();
         let all_count = self.rows.len();
         let priv_txt = if self.privacy { "ON" } else { "OFF" };
+        let fmt_label = if self.export_format == ExportFormat::Markdown {
+            if self.export_md_raw {
+                "Markdown (Raw)"
+            } else {
+                "Markdown (Rendered)"
+            }
+        } else {
+            self.export_format.label()
+        };
         let title = format!(
-            " EXPORT PREVIEW · {} · {} ({}) · Privacy: {priv_txt} ",
-            self.export_format.label(),
+            " EXPORT PREVIEW · {fmt_label} · {} ({}) · Privacy: {priv_txt} ",
             self.export_scope.label(),
             rows.len(),
         );
@@ -7901,36 +8243,49 @@ impl BlipTuiApp {
 
         let preview_h = inner.height.saturating_sub(4) as usize;
         let full_content = render_export(&rows, self.export_format, self.privacy);
-        let all_lines: Vec<&str> = full_content.lines().collect();
         let cap = 400usize;
-        let mut display_lines: Vec<String> = all_lines
-            .iter()
-            .take(cap)
-            .map(|l| (*l).to_string())
-            .collect();
-        if all_lines.len() > cap {
-            display_lines.push(format!(
-                "... (+{} more lines in full export)",
-                all_lines.len() - cap
-            ));
-        }
-
-        let total_preview_lines = display_lines.len();
-        let max_scroll = total_preview_lines.saturating_sub(preview_h);
-        let scroll = self.export_scroll.min(max_scroll);
-        let slice_lines: Vec<Line<'static>> = display_lines
-            .into_iter()
-            .enumerate()
-            .skip(scroll)
-            .take(preview_h)
-            .map(|(idx, l)| {
-                if all_lines.len() > cap && idx == cap {
-                    Line::from(Span::styled(l, Style::default().fg(colors.muted)))
-                } else {
-                    style_export_preview_line(&l, idx, self.export_format, colors)
-                }
-            })
-            .collect();
+        let (total_preview_lines, scroll, slice_lines) = if self.export_format
+            == ExportFormat::Markdown
+            && !self.export_md_raw
+        {
+            let mut rendered =
+                render_markdown_export_preview(&full_content, inner.width as usize, cap, colors);
+            let total = rendered.len();
+            let max_scroll = total.saturating_sub(preview_h);
+            let sc = self.export_scroll.min(max_scroll);
+            let slice: Vec<Line<'static>> = rendered.drain(..).skip(sc).take(preview_h).collect();
+            (total, sc, slice)
+        } else {
+            let all_lines: Vec<&str> = full_content.lines().collect();
+            let mut display_lines: Vec<String> = all_lines
+                .iter()
+                .take(cap)
+                .map(|l| (*l).to_string())
+                .collect();
+            if all_lines.len() > cap {
+                display_lines.push(format!(
+                    "... (+{} more lines in full export)",
+                    all_lines.len() - cap
+                ));
+            }
+            let total = display_lines.len();
+            let max_scroll = total.saturating_sub(preview_h);
+            let sc = self.export_scroll.min(max_scroll);
+            let slice: Vec<Line<'static>> = display_lines
+                .into_iter()
+                .enumerate()
+                .skip(sc)
+                .take(preview_h)
+                .map(|(idx, l)| {
+                    if all_lines.len() > cap && idx == cap {
+                        Line::from(Span::styled(l, Style::default().fg(colors.muted)))
+                    } else {
+                        style_export_preview_line(&l, idx, self.export_format, colors)
+                    }
+                })
+                .collect();
+            (total, sc, slice)
+        };
 
         f.render_widget(
             Paragraph::new(slice_lines),
@@ -7947,9 +8302,18 @@ impl BlipTuiApp {
             total_preview_lines,
             colors,
         );
+        let footer_txt = if self.export_format == ExportFormat::Markdown {
+            if self.export_md_raw {
+                "[S] Save   [Y] Copy   Tab Format   [R] Rendered   [P] Privacy   ↑/↓ Scroll   Esc Close"
+            } else {
+                "[S] Save   [Y] Copy   Tab Format   [R] Raw   [P] Privacy   ↑/↓ Scroll   Esc Close"
+            }
+        } else {
+            "[S] Save   [Y] Copy   Tab Format   [P] Privacy   ↑/↓ Scroll   Esc Close"
+        };
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                to_ascii("[S] Save   [Y] Copy   Tab Format   [P] Privacy   ↑/↓ Scroll   Esc Close"),
+                to_ascii(footer_txt),
                 Style::default().fg(colors.muted),
             )))
             .centered(),
