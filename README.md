@@ -78,7 +78,7 @@ blip --cli
 ## Features
 
 - **Lightweight & native.** Single self-contained Rust binary (`ratatui`, `crossterm`, `clap`, `ureq`/`rustls` with OS native CA trust store + `--ca-cert`, bundled `rusqlite`) with zero runtime system library dependencies.
-- **Real-time dashboard.** Live latency, download, and upload cards, eighth-block progress bars, `btop`-style braille trends (`[T]` toggles Speed vs. Latency & Jitter), and a subtle status-line sweep.
+- **Real-time dashboard.** Live latency, download, and upload cards with inline throughput sparklines, eighth-block progress bars, a dedicated top-right `LINK HEALTH` / `LIVE QUALITY` panel (`[T]` cycles `Health` -> `Latency` -> `Speed`; switches to live loaded-latency sparkline, active streams, and transfer countdown during tests), steady-state min–max speed ranges, persisted per-direction stream counts in Run Details / CLI / exports, and a subtle status-line sweep.
 - **Bufferbloat & quality ratings.** `[B]` / `--bufferbloat` soak test with Waveform-aligned `blip Score` (`A+`–`F`), `p95` tail-spike alerts, `--plan` ≥75% saturation guard, local gateway diagnosis, and App Readiness (`Web/4K`, `Calls`, `Gaming`, `SSH/RDP`).
 - **Servers, signed registry & self-hosted `--serve`.** 35+ global verified 10G/25G/Anycast mirrors from an Ed25519-signed daily-checked registry (`[G]` Server Picker with live RTT, `Link` capacity, pinning, and custom servers), geo-aware `--fastest`, clean `download-only` static HTTP support, and built-in `blip --serve` for private LAN, Tailscale/VPN, or VPS client-server testing.
 - **Themes & display options.** 10 built-in themes (`default`, `catppuccin`, `dracula`, `tokyo-night`, `nord`, `rose-pine`, `kanagawa`, `gruvbox`, `solarized-dark`, `solarized-light`) via `--theme`, `BLIP_THEME`, `config.json`, or `[C]`, plus `[Y]` glyph modes, `[W]` text weight, and `[M]` speed units (`Mbps` / `Auto`).
@@ -260,7 +260,7 @@ Requires a terminal of at least **80×24** characters (smaller windows display a
 | `E` | Open two-step Export Preview modal (`CSV`, `JSON`, `Markdown` tabs, live preview, save/copy) |
 | `D` | Delete the selected run from SQLite history (opens confirmation modal) |
 | `G` | Open Server / Country picker modal |
-| `T` | Toggle Trends box between Speed (`↓`/`↑`) and Latency & Jitter (`P`/`J`) |
+| `T` | Cycle top-right header panel: `Link Health` (Score, bloat/`p95`, steady-state min–max speed range) → `Latency (P/J)` → `Speed (↓/↑)`; sticks on `Live Quality` as an extra cycle for the current session's latest run and peeks at history mid-test |
 | `C` | Cycle color theme |
 | `Y` | Cycle glyph mode (`Unicode` / `Nerd Font` / `ASCII`) |
 | `W` | Cycle text weight (`Crisp` / `Soft` / `Light`) |
@@ -330,6 +330,10 @@ Upload: 89.12 Mbps
   },
   "download_mbps": 245.67,
   "upload_mbps": 89.12,
+  "down_min_mbps": 231.4,
+  "down_max_mbps": 258.9,
+  "up_min_mbps": 84.2,
+  "up_max_mbps": 93.5,
   "down_mb": 241.5,
   "up_mb": 87.3,
   "down_streams": 6,

@@ -738,7 +738,17 @@ pub fn format_csv_result(
     profile: &ProfileFields,
 ) -> String {
     format_csv_result_ext(
-        tested_at, ping_ms, down_mbps, up_mbps, down_mb, up_mb, profile, false, None,
+        tested_at,
+        ping_ms,
+        down_mbps,
+        up_mbps,
+        down_mb,
+        up_mb,
+        profile,
+        false,
+        None,
+        (None, None, None, None),
+        (None, None),
     )
 }
 
@@ -753,9 +763,11 @@ pub fn format_csv_result_ext(
     profile: &ProfileFields,
     download_only: bool,
     note: Option<&str>,
+    speed_bounds: (Option<f64>, Option<f64>, Option<f64>, Option<f64>),
+    stream_counts: (Option<usize>, Option<usize>),
 ) -> String {
     let header =
-        "tested_at,ping_ms,download_mbps,upload_mbps,down_mb,up_mb,isp,location,ip,ipv4,ipv6,iface,vpn,edge,note";
+        "tested_at,ping_ms,download_mbps,upload_mbps,down_mb,up_mb,isp,location,ip,ipv4,ipv6,iface,vpn,edge,down_min_mbps,down_max_mbps,up_min_mbps,up_max_mbps,download_stream_count,upload_stream_count,note";
     let up_mbps_cell = if download_only {
         String::new()
     } else {
@@ -766,6 +778,10 @@ pub fn format_csv_result_ext(
     } else {
         format!("{:.1}", up_mb)
     };
+    let fmt_opt2 = |v: Option<f64>| v.map(|x| format!("{x:.2}")).unwrap_or_default();
+    let fmt_opt_u = |v: Option<usize>| v.map(|x| x.to_string()).unwrap_or_default();
+    let (d_min, d_max, u_min, u_max) = speed_bounds;
+    let (d_streams, u_streams) = stream_counts;
     let row = [
         csv_escape(tested_at),
         format!("{:.1}", ping_ms),
@@ -781,10 +797,60 @@ pub fn format_csv_result_ext(
         csv_escape(&profile.iface),
         csv_escape(&profile.vpn),
         csv_escape(&profile.edge),
+        fmt_opt2(d_min),
+        fmt_opt2(d_max),
+        if download_only {
+            String::new()
+        } else {
+            fmt_opt2(u_min)
+        },
+        if download_only {
+            String::new()
+        } else {
+            fmt_opt2(u_max)
+        },
+        fmt_opt_u(d_streams),
+        if download_only {
+            String::new()
+        } else {
+            fmt_opt_u(u_streams)
+        },
         csv_escape(note.unwrap_or("")),
     ]
     .join(",");
     format!("{header}\n{row}")
+}
+
+/// Format a compact steady-state speed min–max range (e.g., `284–338` or `11.2–13.4G`),
+/// respecting the user's `SpeedUnit` (`Mbps` vs `Auto`).
+pub fn format_speed_range_compact(
+    min_mbps: Option<f64>,
+    max_mbps: Option<f64>,
+    unit: SpeedUnit,
+) -> Option<String> {
+    let (lo, hi) = (min_mbps?, max_mbps?);
+    if !lo.is_finite() || !hi.is_finite() || hi <= 0.0 {
+        return None;
+    }
+    let sep = if crate::constants::use_unicode() {
+        "–"
+    } else {
+        "-"
+    };
+    let s = match unit {
+        SpeedUnit::Auto if hi >= 1_000_000.0 => {
+            format!("{:.1}{sep}{:.1}T", lo / 1_000_000.0, hi / 1_000_000.0)
+        }
+        SpeedUnit::Auto if hi >= 1_000.0 => {
+            format!("{:.1}{sep}{:.1}G", lo / 1_000.0, hi / 1_000.0)
+        }
+        SpeedUnit::Auto if hi < 1.0 => {
+            format!("{:.0}{sep}{:.0}K", lo * 1_000.0, hi * 1_000.0)
+        }
+        _ if hi >= 100.0 => format!("{lo:.0}{sep}{hi:.0}"),
+        _ => format!("{lo:.1}{sep}{hi:.1}"),
+    };
+    Some(s)
 }
 
 pub fn format_loaded_summary(
@@ -1211,6 +1277,24 @@ pub fn run_cli_test(
                 diagnosis: res.gateway.as_ref().map(|g| g.diagnosis.clone()),
                 ip_v6: (!st.ipv6.is_empty()).then(|| st.ipv6.clone()),
                 note: clean_note.clone(),
+                down_min_mbps: res.down_min_mbps,
+                down_max_mbps: res.down_max_mbps,
+                up_min_mbps: if res.download_only {
+                    None
+                } else {
+                    res.up_min_mbps
+                },
+                up_max_mbps: if res.download_only {
+                    None
+                } else {
+                    res.up_max_mbps
+                },
+                download_stream_count: res.down_streams,
+                upload_stream_count: if res.download_only {
+                    None
+                } else {
+                    res.up_streams
+                },
             };
             let _ = store.save_with_metrics(
                 res.ping_ms,
@@ -1336,7 +1420,32 @@ pub fn run_cli_test(
                 "profile": json_profile,
             });
             if let Some(obj) = payload.as_object_mut() {
+                let r2 = |v: Option<f64>| v.map(|x| (x * 100.0).round() / 100.0);
                 obj.insert("note".to_string(), serde_json::json!(clean_note));
+                obj.insert(
+                    "down_min_mbps".to_string(),
+                    serde_json::json!(r2(res.down_min_mbps)),
+                );
+                obj.insert(
+                    "down_max_mbps".to_string(),
+                    serde_json::json!(r2(res.down_max_mbps)),
+                );
+                obj.insert(
+                    "up_min_mbps".to_string(),
+                    if res.download_only {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::json!(r2(res.up_min_mbps))
+                    },
+                );
+                obj.insert(
+                    "up_max_mbps".to_string(),
+                    if res.download_only {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::json!(r2(res.up_max_mbps))
+                    },
+                );
                 if let Some(ref up_srv) = res.upload_server {
                     let val = if privacy {
                         serde_json::Value::Null
@@ -1392,6 +1501,20 @@ pub fn run_cli_test(
                     &csv_profile,
                     res.download_only,
                     clean_note.as_deref(),
+                    (
+                        res.down_min_mbps,
+                        res.down_max_mbps,
+                        res.up_min_mbps,
+                        res.up_max_mbps,
+                    ),
+                    (
+                        res.down_streams,
+                        if res.download_only {
+                            None
+                        } else {
+                            res.up_streams
+                        },
+                    ),
                 )
             );
             return 0;
@@ -1453,27 +1576,54 @@ pub fn run_cli_test(
             ));
         }
     }
+    let down_disp =
+        match format_speed_range_compact(res.down_min_mbps, res.down_max_mbps, SpeedUnit::Mbps) {
+            Some(rng) => to_ascii(&format!(
+                "{:.2} Mbps ({rng} · {:.0} MB)",
+                res.down_mbps, res.actual_down_mb
+            )),
+            None => format!("{:.2} Mbps ({:.0} MB)", res.down_mbps, res.actual_down_mb),
+        };
+    let up_disp = if res.download_only {
+        "skipped (download-only)".to_string()
+    } else {
+        match format_speed_range_compact(res.up_min_mbps, res.up_max_mbps, SpeedUnit::Mbps) {
+            Some(rng) => to_ascii(&format!(
+                "{:.2} Mbps ({rng} · {:.0} MB)",
+                res.up_mbps, res.actual_up_mb
+            )),
+            None => format!("{:.2} Mbps ({:.0} MB)", res.up_mbps, res.actual_up_mb),
+        }
+    };
     summary_lines.extend([
-        (
-            "Download",
-            format!("{:.2} Mbps ({:.0} MB)", res.down_mbps, res.actual_down_mb),
-            "down",
-        ),
+        ("Download", down_disp, "down"),
         (
             "Upload",
-            if res.download_only {
-                "skipped (download-only)".to_string()
-            } else {
-                format!("{:.2} Mbps ({:.0} MB)", res.up_mbps, res.actual_up_mb)
-            },
+            up_disp,
             if res.download_only { "muted" } else { "up" },
         ),
-        (
-            "Edge",
-            format!("{} • {}", final_meta.edge, final_meta.server),
-            "accent",
-        ),
     ]);
+    let streams_summary = match (
+        res.down_streams,
+        if res.download_only {
+            None
+        } else {
+            res.up_streams
+        },
+    ) {
+        (Some(d), Some(u)) => Some(to_ascii(&format!("↓ {d}  ↑ {u}"))),
+        (Some(d), None) => Some(to_ascii(&format!("↓ {d}"))),
+        (None, Some(u)) => Some(to_ascii(&format!("↑ {u}"))),
+        (None, None) => None,
+    };
+    if let Some(s) = streams_summary {
+        summary_lines.push(("Streams", s, "accent"));
+    }
+    summary_lines.push((
+        "Edge",
+        format!("{} • {}", final_meta.edge, final_meta.server),
+        "accent",
+    ));
     if let Some(ref n) = clean_note {
         summary_lines.push(("Note", n.clone(), "white"));
     }
@@ -2196,8 +2346,14 @@ pub fn run_cli_history(
         diagnosis: Option<String>,
         download_mbps: f64,
         upload_mbps: f64,
+        down_min_mbps: Option<f64>,
+        down_max_mbps: Option<f64>,
+        up_min_mbps: Option<f64>,
+        up_max_mbps: Option<f64>,
         down_mb: f64,
         up_mb: f64,
+        download_stream_count: Option<usize>,
+        upload_stream_count: Option<usize>,
         iface: Option<String>,
         vpn: Option<String>,
         edge: Option<String>,
@@ -2287,8 +2443,14 @@ pub fn run_cli_history(
                 diagnosis: r.diagnosis.clone(),
                 download_mbps: (r.download_mbps * 100.0).round() / 100.0,
                 upload_mbps: (r.upload_mbps * 100.0).round() / 100.0,
+                down_min_mbps: r.down_min_mbps.map(|x| (x * 100.0).round() / 100.0),
+                down_max_mbps: r.down_max_mbps.map(|x| (x * 100.0).round() / 100.0),
+                up_min_mbps: r.up_min_mbps.map(|x| (x * 100.0).round() / 100.0),
+                up_max_mbps: r.up_max_mbps.map(|x| (x * 100.0).round() / 100.0),
                 down_mb: (r.down_mb * 10.0).round() / 10.0,
                 up_mb: (r.up_mb * 10.0).round() / 10.0,
+                download_stream_count: r.download_stream_count,
+                upload_stream_count: r.upload_stream_count,
                 iface,
                 vpn,
                 edge,

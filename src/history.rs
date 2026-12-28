@@ -68,10 +68,20 @@ pub struct DelayMetrics {
     pub diagnosis: Option<String>,
     pub ip_v6: Option<String>,
     pub note: Option<String>,
+    pub down_min_mbps: Option<f64>,
+    pub down_max_mbps: Option<f64>,
+    pub up_min_mbps: Option<f64>,
+    pub up_max_mbps: Option<f64>,
+    pub download_stream_count: Option<usize>,
+    pub upload_stream_count: Option<usize>,
 }
 
 fn round1_opt(v: Option<f64>) -> Option<f64> {
     v.map(|x| (x * 10.0).round() / 10.0)
+}
+
+fn round2_opt(v: Option<f64>) -> Option<f64> {
+    v.map(|x| (x * 100.0).round() / 100.0)
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +126,12 @@ pub struct HistoryRow {
     pub gw_up_ms: Option<f64>,
     pub diagnosis: Option<String>,
     pub note: String,
+    pub down_min_mbps: Option<f64>,
+    pub down_max_mbps: Option<f64>,
+    pub up_min_mbps: Option<f64>,
+    pub up_max_mbps: Option<f64>,
+    pub download_stream_count: Option<usize>,
+    pub upload_stream_count: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -186,7 +202,13 @@ impl HistoryStore {
                 gw_down_ms REAL,
                 gw_up_ms REAL,
                 diagnosis TEXT,
-                note TEXT DEFAULT ''
+                note TEXT DEFAULT '',
+                down_min_mbps REAL,
+                down_max_mbps REAL,
+                up_min_mbps REAL,
+                up_max_mbps REAL,
+                download_stream_count INTEGER,
+                upload_stream_count INTEGER
             );
             CREATE TABLE IF NOT EXISTS preferences (
                 key TEXT PRIMARY KEY,
@@ -313,6 +335,30 @@ impl HistoryStore {
                 "note",
                 "ALTER TABLE results ADD COLUMN note TEXT DEFAULT ''",
             ),
+            (
+                "down_min_mbps",
+                "ALTER TABLE results ADD COLUMN down_min_mbps REAL",
+            ),
+            (
+                "down_max_mbps",
+                "ALTER TABLE results ADD COLUMN down_max_mbps REAL",
+            ),
+            (
+                "up_min_mbps",
+                "ALTER TABLE results ADD COLUMN up_min_mbps REAL",
+            ),
+            (
+                "up_max_mbps",
+                "ALTER TABLE results ADD COLUMN up_max_mbps REAL",
+            ),
+            (
+                "download_stream_count",
+                "ALTER TABLE results ADD COLUMN download_stream_count INTEGER",
+            ),
+            (
+                "upload_stream_count",
+                "ALTER TABLE results ADD COLUMN upload_stream_count INTEGER",
+            ),
         ];
 
         for (col, ddl) in migrations {
@@ -389,8 +435,10 @@ impl HistoryStore {
                 loss_source, down_latency_ms, up_latency_ms,
                 bufferbloat_grade, down_lat_mean_ms, down_lat_p95_ms, down_lat_max_ms, down_lat_jitter_ms,
                 up_lat_mean_ms, up_lat_p95_ms, up_lat_max_ms, up_lat_jitter_ms,
-                gw_idle_ms, gw_down_ms, gw_up_ms, diagnosis, note
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35)",
+                gw_idle_ms, gw_down_ms, gw_up_ms, diagnosis, note,
+                down_min_mbps, down_max_mbps, up_min_mbps, up_max_mbps,
+                download_stream_count, upload_stream_count
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41)",
             params![
                 tested_at,
                 (ping_ms * 10.0).round() / 10.0,
@@ -435,6 +483,12 @@ impl HistoryStore {
                 round1_opt(metrics.gw_up_ms),
                 metrics.diagnosis.as_deref(),
                 clean_note,
+                round2_opt(metrics.down_min_mbps),
+                round2_opt(metrics.down_max_mbps),
+                round2_opt(metrics.up_min_mbps),
+                round2_opt(metrics.up_max_mbps),
+                metrics.download_stream_count.map(|v| v as i64),
+                metrics.upload_stream_count.map(|v| v as i64),
             ],
         )?;
         Ok(())
@@ -465,7 +519,9 @@ impl HistoryStore {
                     loss_source, down_latency_ms, up_latency_ms,
                     bufferbloat_grade, down_lat_mean_ms, down_lat_p95_ms, down_lat_max_ms, down_lat_jitter_ms,
                     up_lat_mean_ms, up_lat_p95_ms, up_lat_max_ms, up_lat_jitter_ms,
-                    gw_idle_ms, gw_down_ms, gw_up_ms, diagnosis, COALESCE(note, '')
+                    gw_idle_ms, gw_down_ms, gw_up_ms, diagnosis, COALESCE(note, ''),
+                    down_min_mbps, down_max_mbps, up_min_mbps, up_max_mbps,
+                    download_stream_count, upload_stream_count
              FROM results
              ORDER BY id DESC",
         )?;
@@ -507,6 +563,16 @@ impl HistoryStore {
                 gw_up_ms: row.get(33)?,
                 diagnosis: row.get(34)?,
                 note: row.get(35)?,
+                down_min_mbps: row.get(36)?,
+                down_max_mbps: row.get(37)?,
+                up_min_mbps: row.get(38)?,
+                up_max_mbps: row.get(39)?,
+                download_stream_count: row
+                    .get::<_, Option<i64>>(40)?
+                    .and_then(|v| usize::try_from(v).ok()),
+                upload_stream_count: row
+                    .get::<_, Option<i64>>(41)?
+                    .and_then(|v| usize::try_from(v).ok()),
             })
         })?;
         rows.collect()

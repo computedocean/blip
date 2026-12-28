@@ -739,6 +739,12 @@ fn test_check_expected_edge_and_history_server_filter() {
         gw_up_ms: None,
         diagnosis: None,
         note: String::new(),
+        down_min_mbps: None,
+        down_max_mbps: None,
+        up_min_mbps: None,
+        up_max_mbps: None,
+        download_stream_count: None,
+        upload_stream_count: None,
     };
 
     let rows = vec![
@@ -1289,6 +1295,12 @@ fn test_export_formats_privacy_and_atomic_write() {
         gw_up_ms: Some(4.5),
         diagnosis: Some("Likely upstream (modem/ISP; LAN +2 ms flat)".to_string()),
         note: String::new(),
+        down_min_mbps: Some(290.5),
+        down_max_mbps: Some(332.1),
+        up_min_mbps: Some(91.0),
+        up_max_mbps: Some(104.8),
+        download_stream_count: Some(8),
+        upload_stream_count: Some(6),
     };
 
     // CSV (unmasked) checks escaping of comma in ISP name & loaded jitter columns
@@ -2786,13 +2798,19 @@ fn test_csv_formula_neutralization() {
         gw_up_ms: None,
         diagnosis: None,
         note: String::new(),
+        down_min_mbps: None,
+        down_max_mbps: None,
+        up_min_mbps: None,
+        up_max_mbps: None,
+        download_stream_count: None,
+        upload_stream_count: None,
     };
     let csv = render_export(&[&row], ExportFormat::Csv, false);
     assert!(csv.contains("\"'=HYPERLINK(\"\"https://evil.example\"\")\""));
     assert!(csv.contains(",'+evil,\n"));
     assert!(csv.contains(",A+,"));
     assert!(csv.contains("\"FRA (Frankfurt, DE)\""));
-    assert!(csv.contains("7,2026-12-23 12:00,12.3,1.5,0.0,icmp,100.50,50.25,"));
+    assert!(csv.contains("7,2026-12-23 12:00,12.3,1.5,0.0,icmp,100.50,50.25,,,,,50.0,25.0,"));
 }
 
 #[test]
@@ -4151,7 +4169,10 @@ fn test_download_only_engine_run_skips_upload_offline() {
         &profile,
         true,
         None,
+        (Some(480.0), Some(520.0), None, None),
+        (Some(4), Some(2)),
     );
+    let hdr_cols: Vec<&str> = csv.lines().next().unwrap().split(',').collect();
     let data_row = csv.lines().nth(1).unwrap();
     let cols: Vec<&str> = data_row.split(',').collect();
     assert_eq!(
@@ -4159,6 +4180,19 @@ fn test_download_only_engine_run_skips_upload_offline() {
         "upload_mbps CSV cell should be blank when skipped"
     );
     assert_eq!(cols[5], "", "up_mb CSV cell should be blank when skipped");
+    let d_strm_idx = hdr_cols
+        .iter()
+        .position(|&c| c == "download_stream_count")
+        .unwrap();
+    let u_strm_idx = hdr_cols
+        .iter()
+        .position(|&c| c == "upload_stream_count")
+        .unwrap();
+    assert_eq!(cols[d_strm_idx], "4");
+    assert_eq!(
+        cols[u_strm_idx], "",
+        "upload_stream_count CSV cell should be blank when download-only"
+    );
 }
 
 #[test]
@@ -5233,6 +5267,12 @@ fn test_tui_history_scoping_serve_vs_regular() {
         gw_up_ms: None,
         diagnosis: None,
         note: String::new(),
+        down_min_mbps: None,
+        down_max_mbps: None,
+        up_min_mbps: None,
+        up_max_mbps: None,
+        download_stream_count: None,
+        upload_stream_count: None,
     };
 
     let rows = vec![
@@ -5841,9 +5881,17 @@ fn test_run_notes_migration_sanitization_cli_and_exports() {
         &profile,
         false,
         Some("+100 note"),
+        (Some(284.5), Some(318.2), Some(140.0), Some(162.5)),
+        (Some(8), Some(6)),
     );
-    assert!(cli_csv.lines().next().unwrap().ends_with(",edge,note"));
-    assert!(cli_csv.lines().nth(1).unwrap().ends_with(",'+100 note"));
+    assert!(cli_csv.lines().next().unwrap().ends_with(
+        ",edge,down_min_mbps,down_max_mbps,up_min_mbps,up_max_mbps,download_stream_count,upload_stream_count,note"
+    ));
+    assert!(cli_csv
+        .lines()
+        .nth(1)
+        .unwrap()
+        .ends_with(",284.50,318.20,140.00,162.50,8,6,'+100 note"));
 
     // 5. update_note & run_cli_edit_note (update, clear, missing ID)
     assert_eq!(
@@ -5876,6 +5924,187 @@ fn test_run_notes_migration_sanitization_cli_and_exports() {
     assert_eq!(wrapped.len(), 2);
     assert!(wrapped[1].ends_with("..."));
     assert!(wrapped.iter().all(|l| l.chars().count() <= 20));
+
+    let _ = std::fs::remove_file(&db_path);
+}
+
+#[test]
+fn test_speed_range_windows_trends_cycle_and_sqlite_migration() {
+    use crate::cli::format_speed_range_compact;
+    use crate::constants::SpeedUnit;
+    use crate::engine::{compute_down_speed_range, compute_up_speed_range};
+    use crate::export::{render_export, ExportFormat};
+    use crate::history::{DelayMetrics, HistoryStore};
+    use crate::tui::{step_header_view, TrendsMode};
+    use rusqlite::Connection;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    // 1. TrendsMode cycles strictly Health -> Latency -> Speed -> Health, defaulting to Health;
+    //    latest run in the current session has an extra sticky Live cycle (Live -> Health -> Latency -> Speed -> Live).
+    assert_eq!(TrendsMode::from_pref(None), TrendsMode::Health);
+    assert_eq!(TrendsMode::from_pref(Some("health")), TrendsMode::Health);
+    assert_eq!(TrendsMode::from_pref(Some("latency")), TrendsMode::Latency);
+    assert_eq!(TrendsMode::from_pref(Some("speed")), TrendsMode::Speed);
+    assert_eq!(TrendsMode::Health.next(), TrendsMode::Latency);
+    assert_eq!(TrendsMode::Latency.next(), TrendsMode::Speed);
+    assert_eq!(TrendsMode::Speed.next(), TrendsMode::Health);
+
+    let mut prefer_live = true;
+    let mut mode = TrendsMode::Health;
+    // Moving to an older run and cycling [T] preserves sticky Live for when user returns to latest run.
+    step_header_view(false, &mut prefer_live, &mut mode);
+    assert_eq!((prefer_live, mode), (true, TrendsMode::Latency));
+    // Returning to latest run and pressing [T] moves Live -> Health -> Latency -> Speed -> Live.
+    step_header_view(true, &mut prefer_live, &mut mode);
+    assert_eq!((prefer_live, mode), (false, TrendsMode::Health));
+    step_header_view(true, &mut prefer_live, &mut mode);
+    assert_eq!((prefer_live, mode), (false, TrendsMode::Latency));
+    step_header_view(true, &mut prefer_live, &mut mode);
+    assert_eq!((prefer_live, mode), (false, TrendsMode::Speed));
+    step_header_view(true, &mut prefer_live, &mut mode);
+    assert_eq!((prefer_live, mode), (true, TrendsMode::Health));
+
+    // 2. Download steady-state 500ms window range excludes warmup (<1.2s) and 100ms noise
+    let mut dl_slices: Vec<(f64, f64)> = vec![
+        (0.2, 12.0), // slow-start warmup (must be excluded!)
+        (0.6, 80.0),
+        (1.0, 190.0),
+    ];
+    // Window 1 (1.2..1.7s): avg ~280 Mbps
+    for i in 0..5 {
+        dl_slices.push((1.2 + i as f64 * 0.1, 280.0));
+    }
+    // Window 2 (1.7..2.2s): avg ~340 Mbps
+    for i in 0..5 {
+        dl_slices.push((1.7 + i as f64 * 0.1, 340.0));
+    }
+    // Window 3 (2.2..2.7s): avg ~310 Mbps
+    for i in 0..5 {
+        dl_slices.push((2.2 + i as f64 * 0.1, 310.0));
+    }
+    let (d_lo, d_hi) = compute_down_speed_range(&dl_slices, 1.2, 310.0).unwrap();
+    assert!(
+        (275.0..=285.0).contains(&d_lo),
+        "expected warmup excluded, got lo={d_lo}"
+    );
+    assert!((335.0..=345.0).contains(&d_hi), "got hi={d_hi}");
+    assert_eq!(
+        compute_down_speed_range(&[(1.3, 100.0), (1.4, 105.0)], 1.2, 100.0),
+        None
+    );
+
+    // 3. Upload steady-state >=500ms server-ACK windows
+    // Warmup ACK at 0.5s (ignored), then steady windows:
+    // 1.2 -> 1.8s (+6 MB = 80 Mbps), 1.8 -> 2.4s (+9 MB = 120 Mbps), 2.4 -> 3.0s (+7.5 MB = 100 Mbps)
+    let ack_events = vec![
+        (0.5, 2_000_000u64),
+        (1.2, 10_000_000),
+        (1.8, 16_000_000),
+        (2.4, 25_000_000),
+        (3.0, 32_500_000),
+    ];
+    let (u_lo, u_hi) = compute_up_speed_range(&ack_events, 1.2, 100.0).unwrap();
+    assert!((u_lo - 80.0).abs() < 0.5, "got u_lo={u_lo}");
+    assert!((u_hi - 120.0).abs() < 0.5, "got u_hi={u_hi}");
+    // Fewer than 2 steady windows returns None cleanly
+    assert_eq!(
+        compute_up_speed_range(&[(1.2, 1_000_000), (1.8, 5_000_000)], 1.2, 50.0),
+        None
+    );
+
+    // 4. Compact range formatter respects SpeedUnit
+    let r_mbps = format_speed_range_compact(Some(284.1), Some(338.4), SpeedUnit::Mbps).unwrap();
+    assert!(r_mbps.starts_with("284") && r_mbps.ends_with("338"));
+    let r_auto_g =
+        format_speed_range_compact(Some(11200.0), Some(13400.0), SpeedUnit::Auto).unwrap();
+    assert!(r_auto_g.starts_with("11.2") && r_auto_g.ends_with("13.4G"));
+    assert_eq!(
+        format_speed_range_compact(None, Some(100.0), SpeedUnit::Mbps),
+        None
+    );
+
+    // 5. SQLite legacy migration + round-trip + CSV/JSON exports
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db_path = std::env::temp_dir().join(format!("blip_speed_range_{nonce}.db"));
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tested_at TEXT NOT NULL,
+                ping_ms REAL NOT NULL,
+                download_mbps REAL NOT NULL,
+                upload_mbps REAL NOT NULL
+            )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO results (tested_at, ping_ms, download_mbps, upload_mbps)
+             VALUES ('2026-12-01 10:00', 12.0, 200.0, 100.0)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let store = HistoryStore::open(&db_path).unwrap();
+    let legacy = store.fetch_all().unwrap();
+    assert_eq!(legacy[0].down_min_mbps, None);
+    assert_eq!(legacy[0].up_max_mbps, None);
+    assert_eq!(legacy[0].download_stream_count, None);
+    assert_eq!(legacy[0].upload_stream_count, None);
+
+    let metrics = DelayMetrics {
+        down_min_mbps: Some(284.12),
+        down_max_mbps: Some(338.45),
+        up_min_mbps: Some(91.25),
+        up_max_mbps: Some(104.88),
+        download_stream_count: Some(8),
+        upload_stream_count: Some(6),
+        ..Default::default()
+    };
+    store
+        .save_with_metrics(
+            14.2,
+            312.55,
+            98.12,
+            "Fiber ISP",
+            "Austin, TX",
+            "203.0.113.55",
+            "Wi-Fi (en0)",
+            "",
+            250.0,
+            80.0,
+            "DFW (Dallas, US)",
+            "cloudflare",
+            &metrics,
+        )
+        .unwrap();
+
+    let rows = store.fetch_all().unwrap();
+    assert_eq!(rows[0].down_min_mbps, Some(284.12));
+    assert_eq!(rows[0].down_max_mbps, Some(338.45));
+    assert_eq!(rows[0].up_min_mbps, Some(91.25));
+    assert_eq!(rows[0].up_max_mbps, Some(104.88));
+    assert_eq!(rows[0].download_stream_count, Some(8));
+    assert_eq!(rows[0].upload_stream_count, Some(6));
+
+    let csv = render_export(&[&rows[0]], ExportFormat::Csv, false);
+    assert!(csv
+        .lines()
+        .next()
+        .unwrap()
+        .contains(",upload_mbps,down_min_mbps,down_max_mbps,up_min_mbps,up_max_mbps,down_mb,up_mb,download_stream_count,upload_stream_count,"));
+    assert!(csv.contains(",312.55,98.12,284.12,338.45,91.25,104.88,250.0,80.0,8,6,"));
+
+    let json = render_export(&[&rows[0]], ExportFormat::Json, false);
+    assert!(json.contains("\"down_min_mbps\": 284.12"));
+    assert!(json.contains("\"up_max_mbps\": 104.88"));
+    assert!(json.contains("\"download_stream_count\": 8"));
+    assert!(json.contains("\"upload_stream_count\": 6"));
 
     let _ = std::fs::remove_file(&db_path);
 }

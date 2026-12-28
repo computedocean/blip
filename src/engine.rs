@@ -104,6 +104,16 @@ pub struct RunnerState {
     pub up_val: String,
     pub live_down_samples: Vec<f64>,
     pub live_up_samples: Vec<f64>,
+    pub live_ping_samples: Vec<f64>,
+    pub live_loaded_lat_samples: Vec<f64>,
+    pub live_run_loaded_samples: Vec<f64>,
+    pub live_idle_ping_ms: Option<f64>,
+    pub live_loaded_bloat_ms: Option<f64>,
+    pub live_active_streams: usize,
+    pub live_phase_mb: f64,
+    pub live_phase_remaining_secs: f64,
+    pub live_ping_done: usize,
+    pub live_ping_total: usize,
 
     pub isp: String,
     pub asn: String,
@@ -147,6 +157,16 @@ impl Default for RunnerState {
             up_val: "--".to_string(),
             live_down_samples: Vec::new(),
             live_up_samples: Vec::new(),
+            live_ping_samples: Vec::new(),
+            live_loaded_lat_samples: Vec::new(),
+            live_run_loaded_samples: Vec::new(),
+            live_idle_ping_ms: None,
+            live_loaded_bloat_ms: None,
+            live_active_streams: 0,
+            live_phase_mb: 0.0,
+            live_phase_remaining_secs: 0.0,
+            live_ping_done: 0,
+            live_ping_total: 16,
             isp: "Detecting ISP...".to_string(),
             asn: String::new(),
             location: "Detecting location...".to_string(),
@@ -192,6 +212,10 @@ pub struct TestResult {
     pub ping_ms: f64,
     pub down_mbps: f64,
     pub up_mbps: f64,
+    pub down_min_mbps: Option<f64>,
+    pub down_max_mbps: Option<f64>,
+    pub up_min_mbps: Option<f64>,
+    pub up_max_mbps: Option<f64>,
     pub actual_down_mb: f64,
     pub actual_up_mb: f64,
     pub jitter_ms: Option<f64>,
@@ -713,6 +737,16 @@ impl SpeedTestRunner {
                 format!("{} — Measuring latency...", server.name)
             };
             st.progress = 0.12;
+            st.live_ping_samples.clear();
+            st.live_loaded_lat_samples.clear();
+            st.live_run_loaded_samples.clear();
+            st.live_idle_ping_ms = None;
+            st.live_loaded_bloat_ms = None;
+            st.live_active_streams = 0;
+            st.live_phase_mb = 0.0;
+            st.live_phase_remaining_secs = 0.0;
+            st.live_ping_done = 0;
+            st.live_ping_total = 16;
             st.edge_server = server.edge_label();
             st.tls_version = if server.down_url.starts_with("http://") {
                 "Plaintext".to_string()
@@ -870,6 +904,13 @@ impl SpeedTestRunner {
                         st.jitter_val = format!("{jit:.1}");
                         st.loss_val = format!("{loss:.1}");
                         st.loss_source = "http".to_string();
+                        st.live_idle_ping_ms = Some(med);
+                        st.live_ping_done = i + 1;
+                        st.live_ping_samples.push(ms);
+                        if st.live_ping_samples.len() > 64 {
+                            let drain = st.live_ping_samples.len() - 64;
+                            st.live_ping_samples.drain(0..drain);
+                        }
                         st.progress = 0.14 + (i as f64 + 1.0) * (0.14 / HTTP_PING_PROBES as f64);
                     }
                 }
@@ -891,6 +932,7 @@ impl SpeedTestRunner {
                         let mut st = self.state.lock().unwrap();
                         st.loss_val = format!("{loss:.1}");
                         st.loss_source = "http".to_string();
+                        st.live_ping_done = i + 1;
                         st.progress = 0.14 + (i as f64 + 1.0) * (0.14 / HTTP_PING_PROBES as f64);
                     }
                 }
@@ -984,6 +1026,8 @@ impl SpeedTestRunner {
             st.jitter_val = format!("{jitter_ms:.1}");
             st.loss_val = format!("{packet_loss_pct:.1}");
             st.loss_source = loss_source.clone();
+            st.live_idle_ping_ms = Some(ping_ms);
+            st.live_ping_done = HTTP_PING_PROBES;
             st.progress = 0.30;
         }
 
@@ -1006,6 +1050,11 @@ impl SpeedTestRunner {
         {
             let mut st = self.state.lock().unwrap();
             st.phase = TestPhase::Download;
+            st.live_loaded_lat_samples.clear();
+            st.live_loaded_bloat_ms = None;
+            st.live_active_streams = opts.streams.unwrap_or(2);
+            st.live_phase_mb = 0.0;
+            st.live_phase_remaining_secs = duration_secs as f64;
             st.status = if opts.bufferbloat_mode {
                 format!("Bufferbloat download soak ({duration_secs}s)...")
             } else {
@@ -1078,6 +1127,8 @@ impl SpeedTestRunner {
 
         let (
             up_mbps,
+            up_min_mbps,
+            up_max_mbps,
             actual_up_mb,
             up_streams,
             up_latency_ms,
@@ -1099,6 +1150,8 @@ impl SpeedTestRunner {
             }
             (
                 0.0,
+                None,
+                None,
                 0.0,
                 None,
                 None,
@@ -1116,6 +1169,13 @@ impl SpeedTestRunner {
             {
                 let mut st = self.state.lock().unwrap();
                 st.phase = TestPhase::Upload;
+                st.live_loaded_lat_samples.clear();
+                st.live_loaded_bloat_ms = None;
+                st.live_active_streams =
+                    opts.streams
+                        .unwrap_or(if down_mbps >= 500.0 { 4 } else { 2 });
+                st.live_phase_mb = 0.0;
+                st.live_phase_remaining_secs = duration_secs as f64;
                 st.status = if opts.bufferbloat_mode {
                     format!("Bufferbloat upload soak ({duration_secs}s)...")
                 } else {
@@ -1190,6 +1250,8 @@ impl SpeedTestRunner {
             }
             (
                 up_phase.mbps,
+                up_phase.min_mbps,
+                up_phase.max_mbps,
                 up_phase.actual_mb,
                 Some(up_phase.streams),
                 up_latency_ms,
@@ -1284,6 +1346,10 @@ impl SpeedTestRunner {
             ping_ms,
             down_mbps,
             up_mbps,
+            down_min_mbps: down_phase.min_mbps,
+            down_max_mbps: down_phase.max_mbps,
+            up_min_mbps,
+            up_max_mbps,
             actual_down_mb,
             actual_up_mb,
             jitter_ms: Some(jitter_ms),
@@ -1558,10 +1624,14 @@ impl SpeedTestRunner {
                 warmup_secs,
             );
             let frac = (elapsed_secs / duration.as_secs_f64()).min(1.0);
+            let rem_secs = (duration.as_secs_f64() - elapsed_secs).max(0.0);
             {
                 let mut st = self.state.lock().unwrap();
                 st.down_val = format!("{live_mbps:.2}");
                 st.progress = 0.30 + frac * 0.35;
+                st.live_active_streams = handles.len();
+                st.live_phase_mb = cur_bytes as f64 / 1_000_000.0;
+                st.live_phase_remaining_secs = rem_secs;
             }
 
             if live_mbps >= 1500.0 {
@@ -1652,8 +1722,14 @@ impl SpeedTestRunner {
         } else {
             None
         };
+        let (min_mbps, max_mbps) = match compute_down_speed_range(&slices, warmup_secs, down_mbps) {
+            Some((lo, hi)) => (Some(lo), Some(hi)),
+            None => (None, None),
+        };
         Ok(PhaseTransferResult {
             mbps: down_mbps,
+            min_mbps,
+            max_mbps,
             actual_mb: actual_down_mb,
             streams: used_streams,
             active_secs,
@@ -1885,10 +1961,16 @@ impl SpeedTestRunner {
                 },
             };
             let frac = (elapsed_secs / duration.as_secs_f64()).min(1.0);
+            let rem_secs = (duration.as_secs_f64() - elapsed_secs).max(0.0);
+            let cur_acked = acked_bytes.load(Ordering::Relaxed);
+            let live_up_bytes = if cur_acked > 0 { cur_acked } else { cur_bytes };
             {
                 let mut st = self.state.lock().unwrap();
                 st.up_val = format!("{live_mbps:.2}");
                 st.progress = 0.65 + frac * 0.33;
+                st.live_active_streams = handles.len();
+                st.live_phase_mb = live_up_bytes as f64 / 1_000_000.0;
+                st.live_phase_remaining_secs = rem_secs;
             }
             let recent_drain_mbps = stage2_mark
                 .or(stage1_mark)
@@ -2078,8 +2160,15 @@ impl SpeedTestRunner {
         } else {
             None
         };
+        let (min_mbps, max_mbps) =
+            match compute_up_speed_range(&ack_events_snapshot, warmup_target_secs, up_mbps) {
+                Some((lo, hi)) => (Some(lo), Some(hi)),
+                None => (None, None),
+            };
         Ok(PhaseTransferResult {
             mbps: up_mbps,
+            min_mbps,
+            max_mbps,
             actual_mb: actual_up_mb,
             streams: used_streams,
             active_secs,
@@ -2092,6 +2181,8 @@ impl SpeedTestRunner {
 
 struct PhaseTransferResult {
     mbps: f64,
+    min_mbps: Option<f64>,
+    max_mbps: Option<f64>,
     actual_mb: f64,
     streams: usize,
     active_secs: f64,
@@ -2503,6 +2594,116 @@ pub fn compute_steady_state_mbps_with_warmup(
         return (total_bytes as f64 * 8.0) / (total_secs.max(0.001) * 1_000_000.0);
     }
     slice.iter().sum::<f64>() / slice.len() as f64
+}
+
+/// Compute honest steady-state download `(min_mbps, max_mbps)` by grouping post-warmup
+/// 100 ms `(elapsed_secs, inst_mbps)` slices into `>= 500 ms` windows. Excludes TCP
+/// slow-start warmup and 100 ms socket-buffer burst noise, and returns `None` if fewer
+/// than 2 steady-state windows exist.
+pub(crate) fn compute_down_speed_range(
+    slices: &[(f64, f64)],
+    warmup_secs: f64,
+    headline_mbps: f64,
+) -> Option<(f64, f64)> {
+    let mut steady: Vec<(f64, f64)> = slices
+        .iter()
+        .copied()
+        .filter(|&(t, m)| t >= warmup_secs && m.is_finite() && m >= 0.0)
+        .collect();
+    if steady.len() < 5 {
+        let all_valid: Vec<(f64, f64)> = slices
+            .iter()
+            .copied()
+            .filter(|&(_, m)| m.is_finite() && m >= 0.0)
+            .collect();
+        if all_valid.len() >= 6 {
+            let skip = (all_valid.len() * 3) / 10;
+            steady = all_valid[skip..].to_vec();
+        } else {
+            return None;
+        }
+    }
+    if steady.len() < 4 {
+        return None;
+    }
+
+    let mut buckets: Vec<f64> = Vec::new();
+    let mut win_t0 = steady[0].0;
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for &(t, m) in &steady {
+        sum += m;
+        count += 1;
+        if (t - win_t0) >= 0.48 || count >= 5 {
+            buckets.push(sum / count as f64);
+            sum = 0.0;
+            count = 0;
+            win_t0 = t;
+        }
+    }
+    if count >= 3 {
+        buckets.push(sum / count as f64);
+    }
+    if buckets.len() < 2 {
+        return None;
+    }
+    let mut lo = buckets.iter().copied().fold(f64::INFINITY, f64::min);
+    let mut hi = buckets.iter().copied().fold(0.0_f64, f64::max);
+    if headline_mbps.is_finite() && headline_mbps > 0.0 {
+        lo = lo.min(headline_mbps);
+        hi = hi.max(headline_mbps);
+    }
+    Some(((lo * 100.0).round() / 100.0, (hi * 100.0).round() / 100.0))
+}
+
+/// Compute honest steady-state upload `(min_mbps, max_mbps)` strictly from server-confirmed
+/// (`HTTP 200 OK`) cumulative ACK timestamps grouped into `>= 500 ms` windows after warmup.
+/// Never reads client-side socket buffer `write()` slices; returns `None` when fewer than
+/// 2 steady-state server-ACK windows exist.
+pub(crate) fn compute_up_speed_range(
+    ack_events: &[(f64, u64)],
+    warmup_secs: f64,
+    headline_mbps: f64,
+) -> Option<(f64, f64)> {
+    let mut steady: Vec<(f64, u64)> = ack_events
+        .iter()
+        .copied()
+        .filter(|&(t, _)| t >= warmup_secs)
+        .collect();
+    if steady.len() < 3 && warmup_secs > 0.8 {
+        steady = ack_events
+            .iter()
+            .copied()
+            .filter(|&(t, _)| t >= 0.8)
+            .collect();
+    }
+    if steady.len() < 3 {
+        return None;
+    }
+    steady.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut windows: Vec<f64> = Vec::new();
+    let mut anchor = steady[0];
+    for &ev in &steady[1..] {
+        let dt = ev.0 - anchor.0;
+        if dt >= 0.5 && ev.1 > anchor.1 {
+            let mbps = ((ev.1 - anchor.1) as f64 * 8.0) / (dt * 1_000_000.0);
+            if mbps.is_finite() && mbps >= 0.0 {
+                windows.push(mbps);
+            }
+            anchor = ev;
+        }
+    }
+    if windows.len() < 2 {
+        return None;
+    }
+    let mut lo = windows.iter().copied().fold(f64::INFINITY, f64::min);
+    let mut hi = windows.iter().copied().fold(0.0_f64, f64::max);
+    if headline_mbps.is_finite() && headline_mbps > 0.0 {
+        lo = lo.min(headline_mbps);
+        hi = hi.max(headline_mbps);
+    }
+    Some(((lo * 100.0).round() / 100.0, (hi * 100.0).round() / 100.0))
 }
 
 /// Extract Cloudflare edge IATA code and display string from a `cf-ray` header.
@@ -3939,6 +4140,19 @@ impl LoadedLatencyProbe {
                             st.down_latency_val = format!("{med:.1}");
                         } else {
                             st.up_latency_val = format!("{med:.1}");
+                        }
+                        st.live_loaded_lat_samples.push(ms);
+                        if st.live_loaded_lat_samples.len() > 64 {
+                            let drain = st.live_loaded_lat_samples.len() - 64;
+                            st.live_loaded_lat_samples.drain(0..drain);
+                        }
+                        st.live_run_loaded_samples.push(ms);
+                        if st.live_run_loaded_samples.len() > 128 {
+                            let drain = st.live_run_loaded_samples.len() - 128;
+                            st.live_run_loaded_samples.drain(0..drain);
+                        }
+                        if let Some(idle) = st.live_idle_ping_ms {
+                            st.live_loaded_bloat_ms = Some((med - idle).max(0.0));
                         }
                     }
                 }
