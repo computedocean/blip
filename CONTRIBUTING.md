@@ -18,7 +18,7 @@ By participating in this project, you agree to abide by our [Code of Conduct](CO
 
 - **Rust toolchain** (`1.75+` with `cargo`, `rustfmt`, and `clippy`)
 - **Python 3** (for running `scripts/verify_release.py` and the `blip-bench/` 3-Stage Benchmark Suite)
-- **Optional:** [VHS](https://github.com/charmbracelet/vhs) (`vhs`, `ttyd`, `ffmpeg`) if you modify TUI/CLI visuals and need to regenerate the README demo GIFs
+- **Optional:** [VHS](https://github.com/charmbracelet/vhs) (`vhs`, `ttyd`, `ffmpeg`, `tmux`, `gifsicle`) if you modify TUI/CLI visuals and need to regenerate the README demo GIFs
 
 ---
 

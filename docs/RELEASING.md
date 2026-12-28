@@ -16,11 +16,13 @@
 
 ## Pre-Release (`RC` → `Stable`)
 
-1. **Bump the version once** in all three manifests and add the `## [vX.Y.Z]` section in `CHANGELOG.md`:
-   - `Cargo.toml` (`version = "X.Y.Z"`)
-   - `pyproject.toml` (`version = "X.Y.Z"`)
-   - `npm/blip/package.json` (`"version": "X.Y.Z"`, plus `optionalDependencies` or let CI stage them)
-   - `CHANGELOG.md` (`## [vX.Y.Z]` — embedded into `--changelog` and extracted as `RELEASE_NOTES.md` by CI)
+1. **Bump the version once** via `scripts/bump_version.py` and promote `## [Unreleased]` to `## [vX.Y.Z] - YYYY-MM-DD` in `CHANGELOG.md` (keeping a short user-friendly `### Highlights` section with zero raw URLs on top, followed by detailed `### Added` / `### Fixed` sections):
+   ```bash
+   python3 scripts/bump_version.py X.Y.Z
+   cargo check   # refreshes Cargo.lock
+   ```
+   - Updates `Cargo.toml`, `pyproject.toml`, `npm/blip/package.json`, and pinned version snippets in `README.md`.
+   - `scripts/verify_release.py` enforces parity across manifests, `README.md`, `CHANGELOG.md` (`### Highlights`), `docs/methodology.md`, and `docs/benchmarks/index.html`.
 2. **Verify locally:**
    ```bash
    cargo test
@@ -59,7 +61,8 @@
    - Verifies the tag matches `Cargo.toml`, `pyproject.toml`, and `npm/blip/package.json`.
    - Exports `BLIP_BUILD_VERSION` (tag without leading `v`) so `blip --version`, the TUI header, `--doctor`, `--json`, and the update checker all match the exact git tag.
    - Builds `blip-macos-arm64`, `blip-macos-x86_64`, `blip-linux-x86_64`, `blip-linux-aarch64`, and `blip-windows-x86_64.exe`.
-   - Extracts the matching section from `CHANGELOG.md` into `RELEASE_NOTES.md`, generates `SHA256SUMS` and `blip-speedtest.rb` (Homebrew formula), attaches `install.sh`, `install.ps1`, and `RELEASE_NOTES.md`, and publishes the GitHub Release (marking `-rc` / `-alpha` / `-beta` tags as prereleases).
+   - Extracts the matching section from `CHANGELOG.md` into `RELEASE_NOTES.md` (full details attached as a release asset and parsed by `[U]`) and `RELEASE_BODY.md` (friendly `### Highlights` + install snippet used as the GitHub Release body), generates `SHA256SUMS` and `blip-speedtest.rb` (Homebrew formula), attaches `install.sh`, `install.ps1`, and `RELEASE_NOTES.md`, and publishes the GitHub Release (marking `-rc` / `-alpha` / `-beta` tags as prereleases).
+   - *(Note on CI speed: pull-request CI runs `ubuntu-latest` and `windows-latest` for fast ~2 min turnaround, while every `push` to `main` and release tag runs all three OSes including `macos-latest`.)*
    - On stable tags (no `-` suffix):
      - **PyPI (`publish-pypi`):** Builds `maturin` binary wheels for all four targets plus an `sdist`, and publishes `blip-speedtest` via Trusted Publishing (`pypi` GitHub environment).
      - **crates.io (`publish-crates`):** Runs `cargo publish --locked` when `CARGO_REGISTRY_TOKEN` is set.

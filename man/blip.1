@@ -1,4 +1,4 @@
-.TH BLIP 1 "2026-12-20" "blip @VERSION@" "User Commands"
+.TH BLIP 1 "2026-12-29" "blip @VERSION@" "User Commands"
 .SH NAME
 blip \- fast, self-contained terminal bandwidth & latency monitor
 .SH SYNOPSIS
@@ -103,6 +103,19 @@ for all runs).
 Filterable by server ID or edge node IATA with
 .BR \-\-server .
 .TP
+.BI \-\-export " PATH"
+Export saved test history atomically to
+.I PATH
+.RB ( .csv ", " .json ", or " .md ;
+respects
+.BR \-\-history ", " \-\-server ", " \-\-privacy ", and " \-\-db ).
+.TP
+.B \-\-md
+Output saved history as a Markdown table (use with
+.B \-\-history
+or
+.BR \-\-export ).
+.TP
 .BI \-\-unit " UNIT"
 Speed display unit for
 .BR \-\-history :
@@ -124,7 +137,8 @@ Select the test preset (legacy MB alias):
 Target duration per transfer phase in seconds (2\-60; overrides preset).
 .TP
 .BI \-\-streams " N"
-Parallel TCP streams per phase (1\-16; default: adaptive auto-scaling from 2 to 16 streams).
+Parallel TCP streams per phase (1\-16; default: adaptive auto-scaling
+from 2 to 16 streams).
 .TP
 .BI \-\-max\-bytes " MB"
 Hard transfer ceiling per phase in megabytes (10\-10000). Without this flag,
@@ -331,7 +345,8 @@ and
 (stored in SQLite preferences).
 .TP
 .BI \-\-ca\-cert " PATH"
-Path to a custom PEM CA certificate bundle added alongside the OS system trust store and bundled
+Path to a custom PEM CA certificate bundle added alongside the OS system
+trust store and bundled
 .B webpki\-roots
 (overrides
 .B BLIP_CA_CERT
@@ -380,7 +395,8 @@ or
 .B X\-Blip\-Token
 authentication token for
 .B \-\-serve
-(overrides the default auto-generated 4-character case-insensitive pairing code and
+(overrides the default auto-generated 4-character case-insensitive
+pairing code and
 .BR BLIP_SERVER_TOKEN )
 or for client mode with
 .BR \-\-server .
@@ -473,11 +489,13 @@ before closing.
 Open the two-step Export Preview modal (CSV, JSON, or Markdown tabs with
 syntax coloring, visual rendered Markdown preview by default with
 .B R
-to toggle raw GFM syntax, scope selector, privacy toggle, save, and clipboard copy).
+to toggle raw GFM syntax, scope selector, privacy toggle, save, and
+clipboard copy).
 .TP
 .B Enter
 Open the full run-details modal showing steady-state min\-max speed ranges,
-per-direction stream counts, loaded latency percentiles, app readiness, dual-stack IPv4/IPv6, and notes
+per-direction stream counts, loaded latency percentiles, app readiness,
+dual-stack IPv4/IPv6, and notes
 .RB ( Esc ", " Enter ", " Q ", or " C " to close; "
 .BR Left / Right " or " Up / Down " to step between runs; " N " to edit note; " E " to export)."
 .TP
@@ -493,7 +511,8 @@ by default
 .B T
 Cycle the top-right header box between
 .B Link Health
-(selected run's blip Score, loss, loaded bloat / p95, and steady-state min\-max speed range),
+(selected run's blip Score, loss, loaded bloat / p95, and steady-state
+min\-max speed range),
 .B Latency Trends
 .RB ( P / J ),
 and
@@ -556,7 +575,11 @@ Toggle Privacy Mode.
 Delete the selected run from SQLite history (with confirmation prompt).
 .TP
 .B Ctrl+K\fR / \fBCtrl+P\fR / \fBCtrl+/
-Open the floating Spotlight universal search & command palette from the main TUI or non-text modals to jump directly to actions, settings (all 10 themes with live background preview, duration, header view, glyphs, font weight, units), servers, history runs (respecting Privacy Mode), or Help entries. Press
+Open the floating Spotlight universal search & command palette from the
+main TUI or non-text modals to jump directly to actions, settings
+(all 10 themes with live background preview, duration, header view,
+glyphs, font weight, units), servers, history runs (respecting Privacy
+Mode), or Help entries. Press
 .B Tab
 or type leading prefixes
 .RB ( > " actions/settings, " @ " servers, " # " runs, " ? " help)"
