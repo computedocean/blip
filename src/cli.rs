@@ -748,6 +748,7 @@ pub fn format_csv_result(
         false,
         None,
         (None, None, None, None),
+        (None, None),
     )
 }
 
@@ -763,9 +764,10 @@ pub fn format_csv_result_ext(
     download_only: bool,
     note: Option<&str>,
     speed_bounds: (Option<f64>, Option<f64>, Option<f64>, Option<f64>),
+    stream_counts: (Option<usize>, Option<usize>),
 ) -> String {
     let header =
-        "tested_at,ping_ms,download_mbps,upload_mbps,down_mb,up_mb,isp,location,ip,ipv4,ipv6,iface,vpn,edge,down_min_mbps,down_max_mbps,up_min_mbps,up_max_mbps,note";
+        "tested_at,ping_ms,download_mbps,upload_mbps,down_mb,up_mb,isp,location,ip,ipv4,ipv6,iface,vpn,edge,down_min_mbps,down_max_mbps,up_min_mbps,up_max_mbps,download_stream_count,upload_stream_count,note";
     let up_mbps_cell = if download_only {
         String::new()
     } else {
@@ -777,7 +779,9 @@ pub fn format_csv_result_ext(
         format!("{:.1}", up_mb)
     };
     let fmt_opt2 = |v: Option<f64>| v.map(|x| format!("{x:.2}")).unwrap_or_default();
+    let fmt_opt_u = |v: Option<usize>| v.map(|x| x.to_string()).unwrap_or_default();
     let (d_min, d_max, u_min, u_max) = speed_bounds;
+    let (d_streams, u_streams) = stream_counts;
     let row = [
         csv_escape(tested_at),
         format!("{:.1}", ping_ms),
@@ -804,6 +808,12 @@ pub fn format_csv_result_ext(
             String::new()
         } else {
             fmt_opt2(u_max)
+        },
+        fmt_opt_u(d_streams),
+        if download_only {
+            String::new()
+        } else {
+            fmt_opt_u(u_streams)
         },
         csv_escape(note.unwrap_or("")),
     ]
@@ -1279,6 +1289,12 @@ pub fn run_cli_test(
                 } else {
                     res.up_max_mbps
                 },
+                download_stream_count: res.down_streams,
+                upload_stream_count: if res.download_only {
+                    None
+                } else {
+                    res.up_streams
+                },
             };
             let _ = store.save_with_metrics(
                 res.ping_ms,
@@ -1491,6 +1507,14 @@ pub fn run_cli_test(
                         res.up_min_mbps,
                         res.up_max_mbps,
                     ),
+                    (
+                        res.down_streams,
+                        if res.download_only {
+                            None
+                        } else {
+                            res.up_streams
+                        },
+                    ),
                 )
             );
             return 0;
@@ -1578,12 +1602,28 @@ pub fn run_cli_test(
             up_disp,
             if res.download_only { "muted" } else { "up" },
         ),
-        (
-            "Edge",
-            format!("{} • {}", final_meta.edge, final_meta.server),
-            "accent",
-        ),
     ]);
+    let streams_summary = match (
+        res.down_streams,
+        if res.download_only {
+            None
+        } else {
+            res.up_streams
+        },
+    ) {
+        (Some(d), Some(u)) => Some(to_ascii(&format!("↓ {d}  ↑ {u}"))),
+        (Some(d), None) => Some(to_ascii(&format!("↓ {d}"))),
+        (None, Some(u)) => Some(to_ascii(&format!("↑ {u}"))),
+        (None, None) => None,
+    };
+    if let Some(s) = streams_summary {
+        summary_lines.push(("Streams", s, "accent"));
+    }
+    summary_lines.push((
+        "Edge",
+        format!("{} • {}", final_meta.edge, final_meta.server),
+        "accent",
+    ));
     if let Some(ref n) = clean_note {
         summary_lines.push(("Note", n.clone(), "white"));
     }
@@ -2312,6 +2352,8 @@ pub fn run_cli_history(
         up_max_mbps: Option<f64>,
         down_mb: f64,
         up_mb: f64,
+        download_stream_count: Option<usize>,
+        upload_stream_count: Option<usize>,
         iface: Option<String>,
         vpn: Option<String>,
         edge: Option<String>,
@@ -2407,6 +2449,8 @@ pub fn run_cli_history(
                 up_max_mbps: r.up_max_mbps.map(|x| (x * 100.0).round() / 100.0),
                 down_mb: (r.down_mb * 10.0).round() / 10.0,
                 up_mb: (r.up_mb * 10.0).round() / 10.0,
+                download_stream_count: r.download_stream_count,
+                upload_stream_count: r.upload_stream_count,
                 iface,
                 vpn,
                 edge,

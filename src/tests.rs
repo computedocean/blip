@@ -743,6 +743,8 @@ fn test_check_expected_edge_and_history_server_filter() {
         down_max_mbps: None,
         up_min_mbps: None,
         up_max_mbps: None,
+        download_stream_count: None,
+        upload_stream_count: None,
     };
 
     let rows = vec![
@@ -1297,6 +1299,8 @@ fn test_export_formats_privacy_and_atomic_write() {
         down_max_mbps: Some(332.1),
         up_min_mbps: Some(91.0),
         up_max_mbps: Some(104.8),
+        download_stream_count: Some(8),
+        upload_stream_count: Some(6),
     };
 
     // CSV (unmasked) checks escaping of comma in ISP name & loaded jitter columns
@@ -2798,6 +2802,8 @@ fn test_csv_formula_neutralization() {
         down_max_mbps: None,
         up_min_mbps: None,
         up_max_mbps: None,
+        download_stream_count: None,
+        upload_stream_count: None,
     };
     let csv = render_export(&[&row], ExportFormat::Csv, false);
     assert!(csv.contains("\"'=HYPERLINK(\"\"https://evil.example\"\")\""));
@@ -4164,7 +4170,9 @@ fn test_download_only_engine_run_skips_upload_offline() {
         true,
         None,
         (Some(480.0), Some(520.0), None, None),
+        (Some(4), Some(2)),
     );
+    let hdr_cols: Vec<&str> = csv.lines().next().unwrap().split(',').collect();
     let data_row = csv.lines().nth(1).unwrap();
     let cols: Vec<&str> = data_row.split(',').collect();
     assert_eq!(
@@ -4172,6 +4180,19 @@ fn test_download_only_engine_run_skips_upload_offline() {
         "upload_mbps CSV cell should be blank when skipped"
     );
     assert_eq!(cols[5], "", "up_mb CSV cell should be blank when skipped");
+    let d_strm_idx = hdr_cols
+        .iter()
+        .position(|&c| c == "download_stream_count")
+        .unwrap();
+    let u_strm_idx = hdr_cols
+        .iter()
+        .position(|&c| c == "upload_stream_count")
+        .unwrap();
+    assert_eq!(cols[d_strm_idx], "4");
+    assert_eq!(
+        cols[u_strm_idx], "",
+        "upload_stream_count CSV cell should be blank when download-only"
+    );
 }
 
 #[test]
@@ -5250,6 +5271,8 @@ fn test_tui_history_scoping_serve_vs_regular() {
         down_max_mbps: None,
         up_min_mbps: None,
         up_max_mbps: None,
+        download_stream_count: None,
+        upload_stream_count: None,
     };
 
     let rows = vec![
@@ -5859,17 +5882,16 @@ fn test_run_notes_migration_sanitization_cli_and_exports() {
         false,
         Some("+100 note"),
         (Some(284.5), Some(318.2), Some(140.0), Some(162.5)),
+        (Some(8), Some(6)),
     );
-    assert!(cli_csv
-        .lines()
-        .next()
-        .unwrap()
-        .ends_with(",edge,down_min_mbps,down_max_mbps,up_min_mbps,up_max_mbps,note"));
+    assert!(cli_csv.lines().next().unwrap().ends_with(
+        ",edge,down_min_mbps,down_max_mbps,up_min_mbps,up_max_mbps,download_stream_count,upload_stream_count,note"
+    ));
     assert!(cli_csv
         .lines()
         .nth(1)
         .unwrap()
-        .ends_with(",284.50,318.20,140.00,162.50,'+100 note"));
+        .ends_with(",284.50,318.20,140.00,162.50,8,6,'+100 note"));
 
     // 5. update_note & run_cli_edit_note (update, clear, missing ID)
     assert_eq!(
@@ -6032,12 +6054,16 @@ fn test_speed_range_windows_trends_cycle_and_sqlite_migration() {
     let legacy = store.fetch_all().unwrap();
     assert_eq!(legacy[0].down_min_mbps, None);
     assert_eq!(legacy[0].up_max_mbps, None);
+    assert_eq!(legacy[0].download_stream_count, None);
+    assert_eq!(legacy[0].upload_stream_count, None);
 
     let metrics = DelayMetrics {
         down_min_mbps: Some(284.12),
         down_max_mbps: Some(338.45),
         up_min_mbps: Some(91.25),
         up_max_mbps: Some(104.88),
+        download_stream_count: Some(8),
+        upload_stream_count: Some(6),
         ..Default::default()
     };
     store
@@ -6063,18 +6089,22 @@ fn test_speed_range_windows_trends_cycle_and_sqlite_migration() {
     assert_eq!(rows[0].down_max_mbps, Some(338.45));
     assert_eq!(rows[0].up_min_mbps, Some(91.25));
     assert_eq!(rows[0].up_max_mbps, Some(104.88));
+    assert_eq!(rows[0].download_stream_count, Some(8));
+    assert_eq!(rows[0].upload_stream_count, Some(6));
 
     let csv = render_export(&[&rows[0]], ExportFormat::Csv, false);
     assert!(csv
         .lines()
         .next()
         .unwrap()
-        .contains(",upload_mbps,down_min_mbps,down_max_mbps,up_min_mbps,up_max_mbps,"));
-    assert!(csv.contains(",312.55,98.12,284.12,338.45,91.25,104.88,"));
+        .contains(",upload_mbps,down_min_mbps,down_max_mbps,up_min_mbps,up_max_mbps,down_mb,up_mb,download_stream_count,upload_stream_count,"));
+    assert!(csv.contains(",312.55,98.12,284.12,338.45,91.25,104.88,250.0,80.0,8,6,"));
 
     let json = render_export(&[&rows[0]], ExportFormat::Json, false);
     assert!(json.contains("\"down_min_mbps\": 284.12"));
     assert!(json.contains("\"up_max_mbps\": 104.88"));
+    assert!(json.contains("\"download_stream_count\": 8"));
+    assert!(json.contains("\"upload_stream_count\": 6"));
 
     let _ = std::fs::remove_file(&db_path);
 }

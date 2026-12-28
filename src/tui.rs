@@ -1633,6 +1633,8 @@ impl BlipTuiApp {
                             down_max_mbps: r.down_max_mbps,
                             up_min_mbps: if r.download_only { None } else { r.up_min_mbps },
                             up_max_mbps: if r.download_only { None } else { r.up_max_mbps },
+                            download_stream_count: r.down_streams,
+                            upload_stream_count: if r.download_only { None } else { r.up_streams },
                         };
                         let _ = self.store.save_with_metrics(
                             r.ping_ms,
@@ -5991,11 +5993,19 @@ impl BlipTuiApp {
         } else {
             wrap_text_lines(&row.note, note_budget, 2, true)
         };
+        let streams_detail: Option<String> =
+            match (row.download_stream_count, row.upload_stream_count) {
+                (Some(d), Some(u)) => Some(to_ascii(&format!("↓ {d}  ↑ {u}"))),
+                (Some(d), None) => Some(to_ascii(&format!("↓ {d}"))),
+                (None, Some(u)) => Some(to_ascii(&format!("↑ {u}"))),
+                (None, None) => None,
+            };
         let note_rows_h = wrapped_note.len() as u16;
         let h = if two_col {
             (21u16 + note_rows_h).min(area.height.saturating_sub(2))
         } else {
-            (22u16 + u16::from(has_dual_ip) + note_rows_h).min(area.height.saturating_sub(2))
+            (22u16 + u16::from(has_dual_ip) + u16::from(streams_detail.is_some()) + note_rows_h)
+                .min(area.height.saturating_sub(2))
         };
         let rect = Rect::new(
             area.width.saturating_sub(w) / 2,
@@ -6338,6 +6348,11 @@ impl BlipTuiApp {
                         Style::default().fg(colors.up).add_modifier(Modifier::BOLD),
                     ),
                 ]),
+            ];
+            if let Some(ref strm) = streams_detail {
+                left_lines.push(kv("Streams", fit_left(strm.clone()), colors.accent));
+            }
+            left_lines.extend([
                 Line::from(""),
                 kv("ISP", fit_left(disp_isp.to_string()), colors.white),
                 kv("Location", fit_left(disp_loc.to_string()), colors.white),
@@ -6345,7 +6360,7 @@ impl BlipTuiApp {
                 kv("Edge Node", fit_left(disp_edge), colors.accent),
                 kv("Interface", fit_left(disp_iface), colors.accent),
                 kv("VPN", fit_left(disp_vpn), colors.accent),
-            ];
+            ]);
             if show_dual_ip {
                 if let (Some(ref v4), Some(ref v6)) = (&row_ipv4, &row_ipv6) {
                     left_lines.push(kv("Public IPv4", fit_left(v4.clone()), colors.white));
@@ -6446,13 +6461,18 @@ impl BlipTuiApp {
                 kv("Loaded", loaded_compact, colors.accent),
                 kv("Download", down_compact_txt, colors.down),
                 kv("Upload", up_compact_txt, colors.up),
+            ];
+            if let Some(ref strm) = streams_detail {
+                lines.push(kv("Streams", strm.clone(), colors.accent));
+            }
+            lines.extend([
                 kv("ISP", disp_isp.to_string(), colors.white),
                 kv("Location", disp_loc.to_string(), colors.white),
                 kv("Server", srv_disp, colors.accent),
                 kv("Edge Node", disp_edge, colors.accent),
                 kv("Interface", disp_iface, colors.accent),
                 kv("VPN", disp_vpn, colors.accent),
-            ];
+            ]);
             if show_dual_ip {
                 if let (Some(ref v4), Some(ref v6)) = (&row_ipv4, &row_ipv6) {
                     lines.push(kv("Public IPv4", v4.clone(), colors.white));

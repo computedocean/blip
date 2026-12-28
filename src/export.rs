@@ -82,6 +82,8 @@ pub struct ExportRow {
     pub up_max_mbps: Option<f64>,
     pub down_mb: f64,
     pub up_mb: f64,
+    pub download_stream_count: Option<usize>,
+    pub upload_stream_count: Option<usize>,
     pub blip_score: Option<String>,
     pub down_bloat_ms: Option<f64>,
     pub up_bloat_ms: Option<f64>,
@@ -120,7 +122,7 @@ struct ExportPayload {
     results: Vec<ExportRow>,
 }
 
-const CSV_HEADER: &str = "id,tested_at,ping_ms,jitter_ms,packet_loss_pct,loss_source,download_mbps,upload_mbps,down_min_mbps,down_max_mbps,up_min_mbps,up_max_mbps,down_mb,up_mb,blip_score,down_bloat_ms,up_bloat_ms,down_lat_ms,down_lat_mean_ms,down_lat_p95_ms,down_lat_max_ms,down_lat_jitter_ms,up_lat_ms,up_lat_mean_ms,up_lat_p95_ms,up_lat_max_ms,up_lat_jitter_ms,gw_idle_ms,gw_down_ms,gw_up_ms,diagnosis,isp,location,ip,ipv4,ipv6,iface,vpn,edge,server,note";
+const CSV_HEADER: &str = "id,tested_at,ping_ms,jitter_ms,packet_loss_pct,loss_source,download_mbps,upload_mbps,down_min_mbps,down_max_mbps,up_min_mbps,up_max_mbps,down_mb,up_mb,download_stream_count,upload_stream_count,blip_score,down_bloat_ms,up_bloat_ms,down_lat_ms,down_lat_mean_ms,down_lat_p95_ms,down_lat_max_ms,down_lat_jitter_ms,up_lat_ms,up_lat_mean_ms,up_lat_p95_ms,up_lat_max_ms,up_lat_jitter_ms,gw_idle_ms,gw_down_ms,gw_up_ms,diagnosis,isp,location,ip,ipv4,ipv6,iface,vpn,edge,server,note";
 
 pub fn normalize_export_row(row: &HistoryRow, privacy: bool) -> ExportRow {
     let score_obj = compute_blip_score(
@@ -181,6 +183,8 @@ pub fn normalize_export_row(row: &HistoryRow, privacy: bool) -> ExportRow {
         up_max_mbps: row.up_max_mbps,
         down_mb: row.down_mb,
         up_mb: row.up_mb,
+        download_stream_count: row.download_stream_count,
+        upload_stream_count: row.upload_stream_count,
         blip_score,
         down_bloat_ms,
         up_bloat_ms,
@@ -215,12 +219,16 @@ fn fmt_opt_f64(v: Option<f64>, prec: usize) -> String {
     v.map(|x| format!("{x:.prec$}")).unwrap_or_default()
 }
 
+fn fmt_opt_usize(v: Option<usize>) -> String {
+    v.map(|x| x.to_string()).unwrap_or_default()
+}
+
 fn render_csv(rows: &[ExportRow]) -> String {
     let mut out = String::from(CSV_HEADER);
     out.push('\n');
     for r in rows {
         let line = format!(
-            "{},{},{:.1},{},{},{},{:.2},{:.2},{},{},{},{},{:.1},{:.1},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{:.1},{},{},{},{:.2},{:.2},{},{},{},{},{:.1},{:.1},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             r.id,
             csv_escape(&r.tested_at),
             r.ping_ms,
@@ -235,6 +243,8 @@ fn render_csv(rows: &[ExportRow]) -> String {
             fmt_opt_f64(r.up_max_mbps, 2),
             r.down_mb,
             r.up_mb,
+            fmt_opt_usize(r.download_stream_count),
+            fmt_opt_usize(r.upload_stream_count),
             csv_escape(r.blip_score.as_deref().unwrap_or("")),
             fmt_opt_f64(r.down_bloat_ms, 1),
             fmt_opt_f64(r.up_bloat_ms, 1),
