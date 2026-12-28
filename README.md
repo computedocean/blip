@@ -267,6 +267,7 @@ Requires a terminal of at least **80×24** characters (smaller windows display a
 | `M` | Toggle speed units (`Mbps` / `Auto`: `Kbps` / `Mbps` / `Gbps` / `Tbps`) |
 | `P` | Toggle Privacy Mode |
 | `U` | Open Update / Release Notes & Changelog modal (`[C]` copy command, `[O]` open release page, `[D]` toggle Highlights / Full Details, `[R]` remind) |
+| `Ctrl+K` / `Ctrl+P` / `Ctrl+/` | Open **Spotlight** universal search & command palette from main TUI or modals (fuzzy-search actions, direct settings & 10 themes with live preview, servers, history runs, and help; `Tab` or `>` / `@` / `#` / `?` scopes) |
 | `Esc` | Cancel a running test (also closes modals) |
 | `?` | Open tabbed Help & Guide modal (`Keys`, `Metrics`, `Tips & CLI`; press `/` to filter the active tab in place with live match counts per tab) |
 | `Q` | Quit `blip` |

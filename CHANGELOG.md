@@ -12,10 +12,14 @@ All notable changes to `blip` — including pre-releases — are documented in t
 - **Redesigned header & richer run metrics:** `LINK HEALTH` / sticky `LIVE QUALITY` panel, steady-state min-max speed ranges, and per-direction stream counts.
 - **Multi-instance auto-refresh:** Open TUI sessions automatically sync when another `blip` window or CLI run updates history.
 - **Corporate TLS support:** Native OS CA trust store plus `--ca-cert` for private PEM bundles.
+- **Spotlight universal search (`Ctrl+K` / `Ctrl+P` / `Ctrl+/`):** Floating command palette to jump straight to any action, server, history run, Help entry, or setting (including live background preview across all 10 color themes).
 - **Friendly `[U]` release notes, Rendered Markdown export & `[?]` tab filter:** Clean Highlights view in `[U]` with `[D]` Details toggle, visual rendered tables on the `[E]` Export Markdown tab with `[R]` Raw toggle, and `/` in-place fuzzy filtering in the refreshed `[?]` Help & Guide modal.
 - **Contributor shout-out:** Thanks `@vinzify` for fixing unsaved note handling on SQLite errors or deleted runs (#69)!
 
 ### Added
+- **Spotlight Universal Search & Command Palette ([#77](https://github.com/picogeeks/blip/issues/77)):**
+  - Added a floating `Ctrl+K` (`Ctrl+P` / `Ctrl+/`) Spotlight palette openable from the main TUI and non-text modals (`Detail`, `Help`, `Export`, `Servers`, `Update`; ignored inside text inputs and delete confirmation) with curated Quick Actions on empty query, `Tab`/`Shift+Tab` scope pills, and leading power prefixes (`>` Actions/Settings, `@` Servers, `#` Runs, `?` Help).
+  - Supports fuzzy search across Actions, Direct Settings (all 10 themes with **live background preview** reverting on `Esc` and persisting on `Enter`, durations, header views, glyphs, font weight, speed units), Servers (pinned first with RTT/capacity), History Runs (respecting `[P]` Privacy Mode), and Help/Glossary entries. Configuration actions (settings, privacy, server switch) apply in place with confirmation while keeping Spotlight open for chained tweaks; launch and modal actions auto-close Spotlight.
 - **Refreshed `[?]` Help & Guide with In-Place Tab-Scoped Fuzzy Filter ([#75](https://github.com/picogeeks/blip/issues/75)):**
   - Added `/` (`Ctrl+F`) in-place fuzzy filtering inside `[?]` Help & Guide that preserves each tab's exact sections and 2-column layout while showing only matching rows (with character match highlighting, live per-tab match counts on the tab bar, `Tab`/`1-3` tab switching keeping the query active, `Enter` lock-to-scroll, and `Esc` clear).
   - Updated all three `[?]` tabs to full `v0.12.0` parity (Modal & Serve shortcuts, `@type` filter field, Speed Range / Streams / Dual-Stack IP / Link Capacity metrics, fixed `--download-only` column spacing, and `--export` / `--max-bytes` / `--changelog` / `--serve` client / multi-instance sync tips).
