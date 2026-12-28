@@ -45,7 +45,7 @@ use crate::servers::{
     serialize_pinned_servers, spawn_server_rtt_probes, FastestOptions, ProviderKind, ServerSpec,
     TrustTier,
 };
-use crate::theme::{next_theme, normalize_theme_name, TuiColors};
+use crate::theme::{next_theme, normalize_theme_name, TuiColors, THEME_ORDER};
 use crate::update::{
     auto_update_check_enabled, channel_label, check_for_update, copy_to_clipboard,
     current_version_changelog, default_update_cache_path, detect_install_channel,
@@ -65,6 +65,7 @@ enum ModalKind {
     Explain,
     Export,
     ConfirmDelete,
+    Spotlight,
 }
 
 type FastestProbeResult = (ServerSpec, Vec<(String, f64)>);
@@ -802,6 +803,12 @@ pub struct BlipTuiApp {
     help_scroll: usize,
     help_query: String,
     help_searching: bool,
+    spotlight_query: String,
+    spotlight_scope: SpotlightScope,
+    spotlight_selected: usize,
+    spotlight_scroll: usize,
+    spotlight_preview_theme: Option<String>,
+    glyph_mode: &'static str,
     text_weight: u8,
     speed_unit: SpeedUnit,
     live_row: Option<LiveRunRow>,
@@ -1533,6 +1540,11 @@ const HELP_RIGHT_KEYS: &[HelpRowSpec] = &[
         keywords: "remove trash",
     },
     HelpRowSpec {
+        col1: "Ctrl+K",
+        col2: "Spotlight search (^P / ^/)",
+        keywords: "spotlight command palette quick jump universal search",
+    },
+    HelpRowSpec {
         col1: "?",
         col2: "Open / close this help",
         keywords: "help shortcuts manual guide",
@@ -1569,6 +1581,11 @@ const HELP_MODAL_KEYS: &[HelpRowSpec] = &[
         col1: "[U] Update",
         col2: "C Copy upgrade  O Open release  D Highlights/Details  R Remind",
         keywords: "update changelog highlights details copy",
+    },
+    HelpRowSpec {
+        col1: "[Ctrl+K] Spot.",
+        col2: "↑/↓ Select  Tab Scope  >Act @Srv #Run ?Hlp  Enter Run  Esc Close",
+        keywords: "spotlight palette command search universal theme preview",
     },
     HelpRowSpec {
         col1: "blip --serve",
@@ -1775,7 +1792,7 @@ fn is_word_boundary(chars: &[char], idx: usize) -> bool {
     idx == 0
         || matches!(
             chars[idx - 1],
-            ' ' | '-' | '_' | '/' | '[' | '(' | ':' | '.' | '+' | ','
+            ' ' | '-' | '_' | '/' | '[' | '(' | ':' | '.' | '+' | ',' | '"' | '\''
         )
 }
 
@@ -1968,6 +1985,263 @@ fn highlight_matched_spans(
         ));
     }
     spans
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpotlightKind {
+    Action,
+    Setting,
+    Server,
+    Run,
+    Help,
+}
+
+impl SpotlightKind {
+    fn badge(self) -> &'static str {
+        match self {
+            SpotlightKind::Action => "ACT",
+            SpotlightKind::Setting => "SET",
+            SpotlightKind::Server => "SRV",
+            SpotlightKind::Run => "RUN",
+            SpotlightKind::Help => "HLP",
+        }
+    }
+
+    fn order(self) -> u8 {
+        match self {
+            SpotlightKind::Action => 0,
+            SpotlightKind::Setting => 1,
+            SpotlightKind::Server => 2,
+            SpotlightKind::Run => 3,
+            SpotlightKind::Help => 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SpotlightScope {
+    #[default]
+    All,
+    Action,
+    Setting,
+    Server,
+    Run,
+    Help,
+}
+
+impl SpotlightScope {
+    pub(crate) fn next(self) -> Self {
+        match self {
+            SpotlightScope::All => SpotlightScope::Action,
+            SpotlightScope::Action => SpotlightScope::Setting,
+            SpotlightScope::Setting => SpotlightScope::Server,
+            SpotlightScope::Server => SpotlightScope::Run,
+            SpotlightScope::Run => SpotlightScope::Help,
+            SpotlightScope::Help => SpotlightScope::All,
+        }
+    }
+
+    pub(crate) fn prev(self) -> Self {
+        match self {
+            SpotlightScope::All => SpotlightScope::Help,
+            SpotlightScope::Action => SpotlightScope::All,
+            SpotlightScope::Setting => SpotlightScope::Action,
+            SpotlightScope::Server => SpotlightScope::Setting,
+            SpotlightScope::Run => SpotlightScope::Server,
+            SpotlightScope::Help => SpotlightScope::Run,
+        }
+    }
+
+    fn pill_label(self) -> &'static str {
+        match self {
+            SpotlightScope::All => "All",
+            SpotlightScope::Action => ">Act",
+            SpotlightScope::Setting => "Set",
+            SpotlightScope::Server => "@Srv",
+            SpotlightScope::Run => "#Run",
+            SpotlightScope::Help => "?Hlp",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SpotlightAction {
+    RunSpeedTest,
+    RunBufferbloat,
+    CancelTest,
+    OpenServers,
+    PickFastestServer,
+    OpenExport(Option<ExportFormat>),
+    TogglePrivacy,
+    EditSelectedNote,
+    OpenUpdate,
+    OpenHelp { tab: u8, query: Option<String> },
+    Quit,
+    SetTheme(&'static str),
+    SetDuration(usize),
+    SetHeaderView(TrendsMode),
+    SetLiveHeader,
+    SetGlyphs(&'static str),
+    SetWeight(u8),
+    SetUnit(SpeedUnit),
+    SelectServer(String),
+    OpenRunDetail(i64),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SpotlightEntry {
+    pub(crate) kind: SpotlightKind,
+    pub(crate) title: String,
+    pub(crate) right: String,
+    pub(crate) preview: String,
+    pub(crate) keywords: String,
+    pub(crate) action: SpotlightAction,
+    pub(crate) quick_action: bool,
+    pub(crate) disabled_reason: Option<&'static str>,
+    pub(crate) is_active: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SpotlightHit {
+    pub(crate) entry: SpotlightEntry,
+    pub(crate) score: i32,
+    pub(crate) title_hl: Vec<usize>,
+}
+
+/// Detect Spotlight toggle triggers: `Ctrl+K`, `Ctrl+P`, or `Ctrl+/` (including Unix `0x1f`
+/// which crossterm maps to `Ctrl+7`, plus `Ctrl+_` and raw `\x1f`).
+pub(crate) fn is_spotlight_trigger(code: KeyCode, modifiers: KeyModifiers) -> bool {
+    let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+    match code {
+        KeyCode::Char('k' | 'K' | 'p' | 'P' | '/' | '_' | '7') if ctrl => true,
+        KeyCode::Char('\x1f') => true,
+        _ => false,
+    }
+}
+
+/// Filter and rank Spotlight entries against `query` (supporting `>`, `@`, `#`, `?` prefixes).
+pub(crate) fn filter_spotlight_entries(
+    entries: Vec<SpotlightEntry>,
+    query: &str,
+    scope: SpotlightScope,
+) -> (SpotlightScope, Vec<SpotlightHit>) {
+    let trimmed = query.trim();
+    let (effective_scope, include_settings_with_action, clean_q) =
+        if let Some(rest) = trimmed.strip_prefix('>') {
+            (SpotlightScope::Action, true, rest.trim())
+        } else if let Some(rest) = trimmed.strip_prefix('@') {
+            (SpotlightScope::Server, false, rest.trim())
+        } else if let Some(rest) = trimmed.strip_prefix('#') {
+            (SpotlightScope::Run, false, rest.trim())
+        } else if let Some(rest) = trimmed.strip_prefix('?') {
+            (SpotlightScope::Help, false, rest.trim())
+        } else {
+            (scope, false, trimmed)
+        };
+
+    let matches_scope = |kind: SpotlightKind| -> bool {
+        match effective_scope {
+            SpotlightScope::All => true,
+            SpotlightScope::Action => {
+                kind == SpotlightKind::Action
+                    || (include_settings_with_action && kind == SpotlightKind::Setting)
+            }
+            SpotlightScope::Setting => kind == SpotlightKind::Setting,
+            SpotlightScope::Server => kind == SpotlightKind::Server,
+            SpotlightScope::Run => kind == SpotlightKind::Run,
+            SpotlightScope::Help => kind == SpotlightKind::Help,
+        }
+    };
+
+    if clean_q.is_empty() {
+        let mut hits: Vec<SpotlightHit> = entries
+            .into_iter()
+            .filter(|e| matches_scope(e.kind))
+            .filter(|e| effective_scope != SpotlightScope::All || e.quick_action)
+            .take(50)
+            .map(|entry| SpotlightHit {
+                entry,
+                score: 0,
+                title_hl: Vec::new(),
+            })
+            .collect();
+        if effective_scope == SpotlightScope::All && hits.is_empty() {
+            hits.clear();
+        }
+        return (effective_scope, hits);
+    }
+
+    let tokens: Vec<&str> = clean_q.split_whitespace().collect();
+    let mut hits: Vec<SpotlightHit> = Vec::new();
+    for entry in entries {
+        if !matches_scope(entry.kind) {
+            continue;
+        }
+        let disp_title = to_ascii(&entry.title);
+        let disp_prev = to_ascii(&entry.preview);
+        let mut total_score = 0i32;
+        let mut hl_pos: Vec<usize> = Vec::new();
+        let mut all_ok = true;
+        for tok in &tokens {
+            let mt = fuzzy_match_token(&disp_title, tok, true);
+            let mp = fuzzy_match_token(&disp_prev, tok, false);
+            let mk = fuzzy_match_token(&entry.keywords, tok, true);
+            if mt.is_none() && mp.is_none() && mk.is_none() {
+                all_ok = false;
+                break;
+            }
+            let best = mt
+                .as_ref()
+                .map(|(s, _)| s + 40)
+                .unwrap_or(0)
+                .max(mp.as_ref().map(|(s, _)| *s).unwrap_or(0))
+                .max(mk.as_ref().map(|(s, _)| *s + 5).unwrap_or(0));
+            total_score += best;
+            if let Some((_, pos)) = mt {
+                hl_pos.extend(pos);
+            }
+        }
+        if all_ok {
+            if entry.is_active {
+                total_score += 8;
+            }
+            if entry.disabled_reason.is_some() {
+                total_score -= 30;
+            }
+            hl_pos.sort_unstable();
+            hl_pos.dedup();
+            hits.push(SpotlightHit {
+                entry,
+                score: total_score,
+                title_hl: hl_pos,
+            });
+        }
+    }
+
+    hits.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.entry.kind.order().cmp(&b.entry.kind.order()))
+    });
+    hits.truncate(60);
+    (effective_scope, hits)
+}
+
+fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    let ell = if use_unicode() { "…" } else { "..." };
+    let ell_len = ell.chars().count();
+    if max_chars <= ell_len {
+        return s.chars().take(max_chars).collect();
+    }
+    let prefix: String = s.chars().take(max_chars - ell_len).collect();
+    format!("{prefix}{ell}")
 }
 
 fn render_tab_bar(
@@ -2164,15 +2438,18 @@ impl BlipTuiApp {
             theme
         };
         let trends_mode = TrendsMode::from_pref(store.get_pref("trends_mode").as_deref());
+        let mut glyph_mode: &'static str = if use_unicode() { "unicode" } else { "ascii" };
         if use_unicode() {
             match store.get_pref("glyphs").as_deref() {
                 Some("nerd") => {
                     set_unicode(true);
                     set_nerd_font(true);
+                    glyph_mode = "nerd";
                 }
                 Some("ascii") => {
                     set_unicode(false);
                     set_nerd_font(false);
+                    glyph_mode = "ascii";
                 }
                 _ => {}
             }
@@ -2335,6 +2612,12 @@ impl BlipTuiApp {
             help_scroll: 0,
             help_query: String::new(),
             help_searching: false,
+            spotlight_query: String::new(),
+            spotlight_scope: SpotlightScope::All,
+            spotlight_selected: 0,
+            spotlight_scroll: 0,
+            spotlight_preview_theme: None,
+            glyph_mode,
             text_weight,
             speed_unit,
             live_row: None,
@@ -2617,6 +2900,805 @@ impl BlipTuiApp {
         self.export_result = None;
         self.clipboard_msg = None;
         self.modal = ModalKind::Export;
+    }
+
+    fn start_fastest_server_probe(&mut self) {
+        if self.server_fastest_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let catalog = self.servers_catalog.clone();
+        let pinned = self.pinned_servers.clone();
+        let user_cc = {
+            let c = self.runner.snapshot().user_country;
+            if c.is_empty() {
+                None
+            } else {
+                Some(c)
+            }
+        };
+        self.server_fastest_rx = Some(rx);
+        self.set_server_modal_msg("Probing fastest verified servers...", false);
+        if !self.testing {
+            if let Ok(mut st) = self.runner.state.lock() {
+                st.status = "Probing fastest verified servers...".to_string();
+            }
+        }
+        std::thread::spawn(move || {
+            let opts = FastestOptions {
+                include_community: false,
+                include_custom: false,
+                pinned_ids: pinned,
+                user_country: user_cc,
+            };
+            let res = pick_fastest_server_with_options(&catalog, None, &opts);
+            let _ = tx.send(res);
+        });
+    }
+
+    fn open_spotlight(&mut self) {
+        if self.modal == ModalKind::Servers {
+            self.stop_server_rtt_probes();
+        }
+        self.spotlight_query.clear();
+        self.spotlight_scope = SpotlightScope::All;
+        self.spotlight_selected = 0;
+        self.spotlight_scroll = 0;
+        self.spotlight_preview_theme = None;
+        self.modal = ModalKind::Spotlight;
+    }
+
+    fn close_spotlight(&mut self) {
+        self.spotlight_preview_theme = None;
+        self.modal = ModalKind::None;
+    }
+
+    fn build_spotlight_entries(&self) -> Vec<SpotlightEntry> {
+        let mut items = Vec::with_capacity(96);
+        let test_lock = if self.testing {
+            Some("test running")
+        } else {
+            None
+        };
+        let empty_hist = if self.rows.is_empty() {
+            Some("no history")
+        } else {
+            None
+        };
+        let vis_empty = self.visible_row_indices().is_empty();
+
+        // 1. Actions
+        if self.testing {
+            items.push(SpotlightEntry {
+                kind: SpotlightKind::Action,
+                title: "Cancel Running Test".to_string(),
+                right: "[Esc]".to_string(),
+                preview: "Abort the currently running speed or bufferbloat test".to_string(),
+                keywords: "stop abort cancel test".to_string(),
+                action: SpotlightAction::CancelTest,
+                quick_action: true,
+                disabled_reason: None,
+                is_active: false,
+            });
+        }
+        items.push(SpotlightEntry {
+            kind: SpotlightKind::Action,
+            title: "Run Speed Test".to_string(),
+            right: "[R]".to_string(),
+            preview: "Start an adaptive multi-stream download, upload & latency test".to_string(),
+            keywords: "start test measure speed benchmark run".to_string(),
+            action: SpotlightAction::RunSpeedTest,
+            quick_action: !self.testing,
+            disabled_reason: test_lock,
+            is_active: false,
+        });
+        items.push(SpotlightEntry {
+            kind: SpotlightKind::Action,
+            title: "Run Bufferbloat Soak Test".to_string(),
+            right: "[B]".to_string(),
+            preview: "Run extended loaded-latency soak + LAN gateway diagnosis".to_string(),
+            keywords: "bloat soak latency lag gateway diagnosis".to_string(),
+            action: SpotlightAction::RunBufferbloat,
+            quick_action: !self.testing,
+            disabled_reason: test_lock,
+            is_active: false,
+        });
+        items.push(SpotlightEntry {
+            kind: SpotlightKind::Action,
+            title: "Open Server Picker".to_string(),
+            right: "[G]".to_string(),
+            preview: "Browse verified 10G/25G registry, probe RTT, pin or add custom URLs"
+                .to_string(),
+            keywords: "servers registry rtt pin custom node switch".to_string(),
+            action: SpotlightAction::OpenServers,
+            quick_action: !self.testing,
+            disabled_reason: test_lock,
+            is_active: false,
+        });
+        items.push(SpotlightEntry {
+            kind: SpotlightKind::Action,
+            title: "Pick Fastest Verified Server".to_string(),
+            right: "[G] -> F".to_string(),
+            preview: "Geo-aware RTT probe across verified servers and switch to lowest latency"
+                .to_string(),
+            keywords: "fastest auto server rtt probe lowest ping".to_string(),
+            action: SpotlightAction::PickFastestServer,
+            quick_action: false,
+            disabled_reason: test_lock,
+            is_active: false,
+        });
+        items.push(SpotlightEntry {
+            kind: SpotlightKind::Action,
+            title: "Export History Preview".to_string(),
+            right: "[E]".to_string(),
+            preview: "Preview CSV, JSON, or rendered Markdown and save or copy to clipboard"
+                .to_string(),
+            keywords: "export save copy csv json markdown preview".to_string(),
+            action: SpotlightAction::OpenExport(None),
+            quick_action: !self.rows.is_empty(),
+            disabled_reason: empty_hist,
+            is_active: false,
+        });
+        items.push(SpotlightEntry {
+            kind: SpotlightKind::Action,
+            title: "Export as Markdown (Rendered)".to_string(),
+            right: "[E] -> M".to_string(),
+            preview: "Open Export Preview directly on the styled Markdown table ([R] for raw)"
+                .to_string(),
+            keywords: "export markdown md table rendered raw copy".to_string(),
+            action: SpotlightAction::OpenExport(Some(ExportFormat::Markdown)),
+            quick_action: false,
+            disabled_reason: empty_hist,
+            is_active: false,
+        });
+        items.push(SpotlightEntry {
+            kind: SpotlightKind::Action,
+            title: "Export as CSV".to_string(),
+            right: "[E] -> C".to_string(),
+            preview: "Open Export Preview directly on CSV format (Excel/Sheets safe)".to_string(),
+            keywords: "export csv spreadsheet save copy".to_string(),
+            action: SpotlightAction::OpenExport(Some(ExportFormat::Csv)),
+            quick_action: false,
+            disabled_reason: empty_hist,
+            is_active: false,
+        });
+        items.push(SpotlightEntry {
+            kind: SpotlightKind::Action,
+            title: "Export as JSON".to_string(),
+            right: "[E] -> J".to_string(),
+            preview: "Open Export Preview directly on structured JSON format".to_string(),
+            keywords: "export json structured api save copy".to_string(),
+            action: SpotlightAction::OpenExport(Some(ExportFormat::Json)),
+            quick_action: false,
+            disabled_reason: empty_hist,
+            is_active: false,
+        });
+        items.push(SpotlightEntry {
+            kind: SpotlightKind::Action,
+            title: if self.privacy {
+                "Disable Privacy Mode".to_string()
+            } else {
+                "Enable Privacy Mode".to_string()
+            },
+            right: "[P]".to_string(),
+            preview: "Mask public IPv4/IPv6, ISP, location & edge in TUI and exports".to_string(),
+            keywords: "privacy mask hide redact screenshot pii".to_string(),
+            action: SpotlightAction::TogglePrivacy,
+            quick_action: true,
+            disabled_reason: None,
+            is_active: self.privacy,
+        });
+        items.push(SpotlightEntry {
+            kind: SpotlightKind::Action,
+            title: "Add / Edit Note on Selected Run".to_string(),
+            right: "[N]".to_string(),
+            preview: "Attach or edit a note on the currently highlighted history row".to_string(),
+            keywords: "note comment annotate label memo".to_string(),
+            action: SpotlightAction::EditSelectedNote,
+            quick_action: false,
+            disabled_reason: if vis_empty { Some("no run") } else { None },
+            is_active: false,
+        });
+        items.push(SpotlightEntry {
+            kind: SpotlightKind::Action,
+            title: "Updates & Release Highlights".to_string(),
+            right: "[U]".to_string(),
+            preview: "View friendly release highlights, changelog details, and upgrade command"
+                .to_string(),
+            keywords: "update upgrade version changelog release notes".to_string(),
+            action: SpotlightAction::OpenUpdate,
+            quick_action: false,
+            disabled_reason: None,
+            is_active: false,
+        });
+        items.push(SpotlightEntry {
+            kind: SpotlightKind::Action,
+            title: "Open Help & Guide".to_string(),
+            right: "[?]".to_string(),
+            preview: "Browse Keys, Metrics, and Tips & CLI with in-place tab filtering".to_string(),
+            keywords: "help manual shortcuts glossary guide".to_string(),
+            action: SpotlightAction::OpenHelp {
+                tab: 0,
+                query: None,
+            },
+            quick_action: true,
+            disabled_reason: None,
+            is_active: false,
+        });
+        items.push(SpotlightEntry {
+            kind: SpotlightKind::Action,
+            title: "Quit blip".to_string(),
+            right: "[Q]".to_string(),
+            preview: "Exit the blip terminal UI".to_string(),
+            keywords: "quit exit close".to_string(),
+            action: SpotlightAction::Quit,
+            quick_action: false,
+            disabled_reason: None,
+            is_active: false,
+        });
+
+        // 2. Settings (all 10 themes, durations, header views, glyphs, weight, units)
+        for &name in &THEME_ORDER {
+            let active = self.theme == name;
+            items.push(SpotlightEntry {
+                kind: SpotlightKind::Setting,
+                title: format!("Theme: {name}"),
+                right: if active {
+                    to_ascii("● active")
+                } else {
+                    "[C] cycle".to_string()
+                },
+                preview: "Live-preview palette behind Spotlight · Enter saves, Esc reverts"
+                    .to_string(),
+                keywords: format!("theme color palette appearance {name}"),
+                action: SpotlightAction::SetTheme(name),
+                quick_action: false,
+                disabled_reason: None,
+                is_active: active,
+            });
+        }
+        for (idx, preset) in SIZE_PRESETS.iter().enumerate() {
+            let active = self.size_idx == idx && self.duration_override.is_none();
+            items.push(SpotlightEntry {
+                kind: SpotlightKind::Setting,
+                title: format!("Test Duration: {}", preset.label),
+                right: if active {
+                    to_ascii("● active")
+                } else {
+                    "[S] cycle".to_string()
+                },
+                preview: "Set per-phase download/upload duration preset (saved to preferences)"
+                    .to_string(),
+                keywords: format!("duration size seconds phase preset {}", preset.short_label),
+                action: SpotlightAction::SetDuration(idx),
+                quick_action: false,
+                disabled_reason: test_lock,
+                is_active: active,
+            });
+        }
+        for (mode, label, kw) in [
+            (
+                TrendsMode::Health,
+                "Link Health",
+                "health score grade loss bloat",
+            ),
+            (
+                TrendsMode::Latency,
+                "Latency & Jitter",
+                "latency ping jitter sparkline",
+            ),
+            (
+                TrendsMode::Speed,
+                "Download & Upload",
+                "speed throughput sparkline",
+            ),
+        ] {
+            let active = !self.prefer_live_on_latest && self.trends_mode == mode;
+            items.push(SpotlightEntry {
+                kind: SpotlightKind::Setting,
+                title: format!("Header View: {label}"),
+                right: if active {
+                    to_ascii("● active")
+                } else {
+                    "[T] cycle".to_string()
+                },
+                preview: "Switch the top-right header summary box immediately".to_string(),
+                keywords: format!("header trend view card {kw}"),
+                action: SpotlightAction::SetHeaderView(mode),
+                quick_action: false,
+                disabled_reason: None,
+                is_active: active,
+            });
+        }
+        if self.last_live_run.is_some() || self.testing {
+            let active =
+                self.prefer_live_on_latest || (self.testing && self.live_peek_mode.is_none());
+            items.push(SpotlightEntry {
+                kind: SpotlightKind::Setting,
+                title: "Header View: Live Quality".to_string(),
+                right: if active {
+                    to_ascii("● active")
+                } else {
+                    "[T] cycle".to_string()
+                },
+                preview: "Show live or latest-run quality summary in the top-right header card"
+                    .to_string(),
+                keywords: "header trend view card live quality latest".to_string(),
+                action: SpotlightAction::SetLiveHeader,
+                quick_action: false,
+                disabled_reason: None,
+                is_active: active,
+            });
+        }
+        for (mode, label, kw) in [
+            ("unicode", "Unicode", "unicode default icons"),
+            ("nerd", "Nerd Font", "nerd font powerline icons"),
+            ("ascii", "ASCII", "ascii plain terminal"),
+        ] {
+            let active = self.glyph_mode == mode;
+            items.push(SpotlightEntry {
+                kind: SpotlightKind::Setting,
+                title: format!("Glyphs: {label}"),
+                right: if active {
+                    to_ascii("● active")
+                } else {
+                    "[Y] cycle".to_string()
+                },
+                preview: "Switch symbol & border glyph set immediately".to_string(),
+                keywords: format!("glyphs symbols icons {kw}"),
+                action: SpotlightAction::SetGlyphs(mode),
+                quick_action: false,
+                disabled_reason: None,
+                is_active: active,
+            });
+        }
+        for (w, label, kw) in [
+            (0u8, "Crisp (bold)", "crisp bold default"),
+            (1u8, "Soft (no bold)", "soft regular"),
+            (2u8, "Light (dim muted)", "light dim thin"),
+        ] {
+            let active = self.text_weight == w;
+            items.push(SpotlightEntry {
+                kind: SpotlightKind::Setting,
+                title: format!("Font Weight: {label}"),
+                right: if active {
+                    to_ascii("● active")
+                } else {
+                    "[W] cycle".to_string()
+                },
+                preview: "Adjust terminal text boldness and contrast".to_string(),
+                keywords: format!("font weight text contrast {kw}"),
+                action: SpotlightAction::SetWeight(w),
+                quick_action: false,
+                disabled_reason: None,
+                is_active: active,
+            });
+        }
+        for (unit, label, kw) in [
+            (
+                SpeedUnit::Auto,
+                "Auto (Kbps / Mbps / Gbps)",
+                "auto gbps kbps scaling",
+            ),
+            (SpeedUnit::Mbps, "Mbps (fixed)", "mbps fixed"),
+        ] {
+            let active = self.speed_unit == unit;
+            items.push(SpotlightEntry {
+                kind: SpotlightKind::Setting,
+                title: format!("Speed Units: {label}"),
+                right: if active {
+                    to_ascii("● active")
+                } else {
+                    "[M] toggle".to_string()
+                },
+                preview: "Toggle between adaptive Auto units and fixed Mbps display".to_string(),
+                keywords: format!("units speed format {kw}"),
+                action: SpotlightAction::SetUnit(unit),
+                quick_action: false,
+                disabled_reason: None,
+                is_active: active,
+            });
+        }
+
+        // 3. Servers (pinned first, then catalog order)
+        let mut srv_indices: Vec<usize> = (0..self.servers_catalog.len()).collect();
+        srv_indices.sort_by_key(|&i| {
+            let s = &self.servers_catalog[i];
+            let active_rank = u8::from(s.id != self.server.id);
+            let pin_rank = u8::from(!is_server_pinned(&self.pinned_servers, &s.id));
+            (active_rank, pin_rank, i)
+        });
+        for i in srv_indices {
+            let s = &self.servers_catalog[i];
+            let active = s.id == self.server.id;
+            let pinned = is_server_pinned(&self.pinned_servers, &s.id);
+            let pin_pfx = if pinned {
+                if use_unicode() {
+                    "★ "
+                } else {
+                    "* "
+                }
+            } else {
+                ""
+            };
+            let cap = s.capacity.as_deref().unwrap_or(match s.trust {
+                TrustTier::Verified => "Verified",
+                TrustTier::Custom => "Custom",
+                TrustTier::Community => "Community",
+            });
+            let rtt_str = self
+                .server_rtts
+                .get(&s.id)
+                .and_then(|v| *v)
+                .map(|ms| format!("{ms:.0} ms"));
+            let right = match (active, rtt_str.as_deref()) {
+                (true, Some(r)) => to_ascii(&format!("● active · {r}")),
+                (true, None) => to_ascii("● active"),
+                (false, Some(r)) => to_ascii(&format!("{cap} · {r}")),
+                (false, None) => cap.to_string(),
+            };
+            let trust_lbl = match s.trust {
+                TrustTier::Verified => "Verified registry",
+                TrustTier::Custom => "Custom server",
+                TrustTier::Community => "Community mirror",
+            };
+            let loc = if s.location.is_empty() {
+                s.country.as_str()
+            } else {
+                s.location.as_str()
+            };
+            items.push(SpotlightEntry {
+                kind: SpotlightKind::Server,
+                title: format!("{pin_pfx}{}", s.name),
+                right,
+                preview: to_ascii(&format!("{loc} · {trust_lbl} · Enter switches server")),
+                keywords: format!(
+                    "server node {} {} {} {} {}",
+                    s.id, s.name, s.location, s.country, cap
+                ),
+                action: SpotlightAction::SelectServer(s.id.clone()),
+                quick_action: false,
+                disabled_reason: test_lock,
+                is_active: active,
+            });
+        }
+
+        // 4. History Runs (newest first, capped to 200 most recent for instant typing)
+        let mut run_indices: Vec<usize> = (0..self.rows.len()).collect();
+        run_indices.sort_by(|&a, &b| self.rows[b].id.cmp(&self.rows[a].id));
+        for idx in run_indices.into_iter().take(200) {
+            let r = &self.rows[idx];
+            let (dn, du) = format_speed_parts(r.download_mbps, self.speed_unit, true);
+            let (un, uu) = format_speed_parts(r.upload_mbps, self.speed_unit, true);
+            let grade = r.bufferbloat_grade.as_deref().unwrap_or("-");
+            let note_part = if r.note.is_empty() {
+                String::new()
+            } else {
+                format!(" · \"{}\"", r.note)
+            };
+            let title = to_ascii(&format!(
+                "#{} · {dn}{du}↓ {un}{uu}↑ · {grade}{note_part}",
+                r.id
+            ));
+            let date_short: String = r.tested_at.chars().take(16).collect();
+            let (preview, keywords) = if self.privacy {
+                (
+                    to_ascii(&format!(
+                        "Server: {MASK_VISUAL_SHORT} · Ping: {:.1} ms · Enter opens Run Details",
+                        r.ping_ms
+                    )),
+                    format!("run history #{} {} {} {}", r.id, r.id, grade, r.note),
+                )
+            } else {
+                let srv = if r.server.is_empty() {
+                    "Cloudflare"
+                } else {
+                    r.server.as_str()
+                };
+                (
+                    to_ascii(&format!(
+                        "Server: {srv} · ISP: {} · Ping: {:.1} ms · Enter opens Run Details",
+                        r.isp, r.ping_ms
+                    )),
+                    format!(
+                        "run history #{} {} {} {} {} {} {} {}",
+                        r.id, r.id, grade, r.note, srv, r.isp, r.location, r.edge
+                    ),
+                )
+            };
+            items.push(SpotlightEntry {
+                kind: SpotlightKind::Run,
+                title,
+                right: date_short,
+                preview,
+                keywords,
+                action: SpotlightAction::OpenRunDetail(r.id),
+                quick_action: false,
+                disabled_reason: None,
+                is_active: false,
+            });
+        }
+
+        // 5. Help & Glossary (reuses structured HELP_* specs directly)
+        for h in HELP_METRIC_ROWS.iter().chain(HELP_SUITABILITY_ROWS.iter()) {
+            items.push(SpotlightEntry {
+                kind: SpotlightKind::Help,
+                title: h.col1.to_string(),
+                right: "Metrics [?]".to_string(),
+                preview: to_ascii(h.col2),
+                keywords: format!("help glossary metric {} {}", h.col1, h.keywords),
+                action: SpotlightAction::OpenHelp {
+                    tab: 1,
+                    query: Some(h.col1.to_string()),
+                },
+                quick_action: false,
+                disabled_reason: None,
+                is_active: false,
+            });
+        }
+        for h in HELP_CLI_ROWS.iter().chain(HELP_PRIVACY_ROWS.iter()) {
+            items.push(SpotlightEntry {
+                kind: SpotlightKind::Help,
+                title: h.col1.to_string(),
+                right: "Tips & CLI [?]".to_string(),
+                preview: to_ascii(h.col2),
+                keywords: format!("help cli flag tips {} {}", h.col1, h.keywords),
+                action: SpotlightAction::OpenHelp {
+                    tab: 2,
+                    query: Some(h.col1.to_string()),
+                },
+                quick_action: false,
+                disabled_reason: None,
+                is_active: false,
+            });
+        }
+
+        items
+    }
+
+    fn spotlight_results(&self) -> (SpotlightScope, Vec<SpotlightHit>) {
+        filter_spotlight_entries(
+            self.build_spotlight_entries(),
+            &self.spotlight_query,
+            self.spotlight_scope,
+        )
+    }
+
+    fn sync_spotlight_preview_theme(&mut self) {
+        if self.modal != ModalKind::Spotlight {
+            self.spotlight_preview_theme = None;
+            return;
+        }
+        let (_, hits) = self.spotlight_results();
+        if hits.is_empty() {
+            self.spotlight_selected = 0;
+            self.spotlight_scroll = 0;
+            self.spotlight_preview_theme = None;
+            return;
+        }
+        if self.spotlight_selected >= hits.len() {
+            self.spotlight_selected = hits.len() - 1;
+        }
+        if let Some(hit) = hits.get(self.spotlight_selected) {
+            if let SpotlightAction::SetTheme(name) = hit.entry.action {
+                self.spotlight_preview_theme = Some(name.to_string());
+                return;
+            }
+        }
+        self.spotlight_preview_theme = None;
+    }
+
+    fn execute_spotlight_action(&mut self, action: SpotlightAction) -> bool {
+        self.spotlight_preview_theme = None;
+        self.modal = ModalKind::None;
+        match action {
+            SpotlightAction::RunSpeedTest => {
+                self.start_test();
+            }
+            SpotlightAction::RunBufferbloat => {
+                self.start_test_mode(true);
+            }
+            SpotlightAction::CancelTest => {
+                if self.testing {
+                    self.runner.cancel();
+                    if let Ok(mut st) = self.runner.state.lock() {
+                        st.status = "Cancelling test...".to_string();
+                    }
+                }
+            }
+            SpotlightAction::OpenServers => {
+                if !self.testing {
+                    self.server_filter.clear();
+                    self.server_filtering = false;
+                    self.server_scroll = 0;
+                    let visible = self.filtered_servers_owned();
+                    self.server_selected_idx = visible
+                        .iter()
+                        .position(|s| s.id == self.server.id)
+                        .unwrap_or(0);
+                    self.modal = ModalKind::Servers;
+                    self.start_server_rtt_probes(false);
+                }
+            }
+            SpotlightAction::PickFastestServer => {
+                if !self.testing {
+                    self.start_fastest_server_probe();
+                }
+            }
+            SpotlightAction::OpenExport(fmt) => {
+                self.open_export_modal(ExportScope::Visible);
+                if let Some(f) = fmt {
+                    self.export_format = f;
+                }
+            }
+            SpotlightAction::TogglePrivacy => {
+                self.privacy = !self.privacy;
+                let _ = self
+                    .store
+                    .set_pref("privacy", if self.privacy { "true" } else { "false" });
+                if !self.testing {
+                    if let Ok(mut st) = self.runner.state.lock() {
+                        st.status = if self.privacy {
+                            "Privacy Mode enabled (PII masked)".to_string()
+                        } else {
+                            "Privacy Mode disabled".to_string()
+                        };
+                    }
+                }
+            }
+            SpotlightAction::EditSelectedNote => {
+                self.open_note_modal(false);
+            }
+            SpotlightAction::OpenUpdate => {
+                let needs_fetch = self.update_info.as_ref().is_none_or(|i| i.latest.is_none());
+                if self.check_updates && needs_fetch && self.update_rx.is_none() {
+                    let (tx, rx) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        let info = check_for_update(true, true, &default_update_cache_path(), None);
+                        let _ = tx.send(info);
+                    });
+                    self.update_rx = Some(rx);
+                }
+                self.update_scroll = 0;
+                self.update_show_details = false;
+                self.clipboard_msg = None;
+                self.modal = ModalKind::Update;
+            }
+            SpotlightAction::OpenHelp { tab, query } => {
+                self.help_tab = tab;
+                self.help_scroll = 0;
+                self.help_searching = false;
+                self.help_query = query.unwrap_or_default();
+                self.modal = ModalKind::Explain;
+            }
+            SpotlightAction::Quit => return true,
+            SpotlightAction::SetTheme(name) => {
+                self.theme = name.to_string();
+                let _ = self.store.set_pref("theme", &self.theme);
+                if !self.testing {
+                    if let Ok(mut st) = self.runner.state.lock() {
+                        st.status = format!("Theme: {}", self.theme);
+                    }
+                }
+            }
+            SpotlightAction::SetDuration(idx) => {
+                if !self.testing && idx < SIZE_PRESETS.len() {
+                    self.size_idx = idx;
+                    self.duration_override = None;
+                    let p = SIZE_PRESETS[idx];
+                    let _ = self.store.set_pref("size", &p.compat_mb.to_string());
+                    if let Ok(mut st) = self.runner.state.lock() {
+                        st.status = to_ascii(&format!("Test duration set to {}", p.label));
+                    }
+                }
+            }
+            SpotlightAction::SetHeaderView(mode) => {
+                if self.testing {
+                    self.live_peek_mode = Some(mode);
+                } else {
+                    self.prefer_live_on_latest = false;
+                    self.trends_mode = mode;
+                    let _ = self.store.set_pref("trends_mode", mode.as_pref());
+                    if let Ok(mut st) = self.runner.state.lock() {
+                        let lbl = match mode {
+                            TrendsMode::Health => "Link Health",
+                            TrendsMode::Latency => "Latency & Jitter",
+                            TrendsMode::Speed => "Download & Upload",
+                        };
+                        st.status = format!("Header view: {lbl}");
+                    }
+                }
+            }
+            SpotlightAction::SetLiveHeader => {
+                if self.testing {
+                    self.live_peek_mode = None;
+                } else {
+                    self.prefer_live_on_latest = true;
+                    if let Ok(mut st) = self.runner.state.lock() {
+                        st.status = "Header view: Live Quality (latest run)".to_string();
+                    }
+                }
+            }
+            SpotlightAction::SetGlyphs(mode) => {
+                match mode {
+                    "nerd" => {
+                        set_unicode(true);
+                        set_nerd_font(true);
+                    }
+                    "ascii" => {
+                        set_unicode(false);
+                        set_nerd_font(false);
+                    }
+                    _ => {
+                        set_unicode(true);
+                        set_nerd_font(false);
+                    }
+                }
+                self.glyph_mode = mode;
+                let _ = self.store.set_pref("glyphs", mode);
+                if !self.testing {
+                    if let Ok(mut st) = self.runner.state.lock() {
+                        st.status = match mode {
+                            "nerd" => "Glyphs: Nerd Font (requires a Nerd Font)".to_string(),
+                            "ascii" => "Glyphs: ASCII".to_string(),
+                            _ => "Glyphs: Unicode".to_string(),
+                        };
+                    }
+                }
+            }
+            SpotlightAction::SetWeight(w) => {
+                self.text_weight = w.min(2);
+                let pref = match self.text_weight {
+                    1 => "soft",
+                    2 => "light",
+                    _ => "crisp",
+                };
+                let _ = self.store.set_pref("text_weight", pref);
+                if !self.testing {
+                    if let Ok(mut st) = self.runner.state.lock() {
+                        st.status = match self.text_weight {
+                            1 => "Text weight: Soft (no bold)".to_string(),
+                            2 => "Text weight: Light (no bold + dim muted)".to_string(),
+                            _ => "Text weight: Crisp (default bold)".to_string(),
+                        };
+                    }
+                }
+            }
+            SpotlightAction::SetUnit(unit) => {
+                self.speed_unit = unit;
+                let _ = self.store.set_pref("speed_unit", unit.as_str());
+                if !self.testing {
+                    if let Ok(mut st) = self.runner.state.lock() {
+                        st.status = match unit {
+                            SpeedUnit::Auto => {
+                                "Speed units: Auto (Kbps / Mbps / Gbps / Tbps)".to_string()
+                            }
+                            SpeedUnit::Mbps => "Speed units: Mbps (fixed)".to_string(),
+                        };
+                    }
+                }
+            }
+            SpotlightAction::SelectServer(id) => {
+                if !self.testing {
+                    if let Some(srv) = self.servers_catalog.iter().find(|s| s.id == id).cloned() {
+                        self.apply_selected_server(srv, true);
+                    }
+                }
+            }
+            SpotlightAction::OpenRunDetail(run_id) => {
+                let mut vis = self.visible_row_indices();
+                if !vis.iter().any(|&idx| self.rows[idx].id == run_id) {
+                    self.hist_filter.clear();
+                    self.hist_filtering = false;
+                    vis = self.visible_row_indices();
+                }
+                if let Some(pos) = vis.iter().position(|&idx| self.rows[idx].id == run_id) {
+                    self.selected_idx = pos;
+                    self.modal = ModalKind::Detail;
+                }
+            }
+        }
+        false
     }
 
     fn export_rows(&self) -> Vec<&HistoryRow> {
@@ -3131,7 +4213,12 @@ impl BlipTuiApp {
                 if let Some(pos) = visible.iter().position(|s| s.id == winner.id) {
                     self.server_selected_idx = pos;
                 }
-                self.set_server_modal_msg(msg, false);
+                self.set_server_modal_msg(msg.clone(), false);
+                if !self.testing {
+                    if let Ok(mut st) = self.runner.state.lock() {
+                        st.status = to_ascii(&msg);
+                    }
+                }
             }
         }
 
@@ -3210,6 +4297,137 @@ impl BlipTuiApp {
     }
 
     fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> bool {
+        if is_spotlight_trigger(code, modifiers) {
+            if self.modal == ModalKind::Spotlight {
+                self.close_spotlight();
+                return false;
+            }
+            let in_text_or_confirm = self.hist_filtering
+                || matches!(
+                    self.modal,
+                    ModalKind::EditNote | ModalKind::ServerForm | ModalKind::ConfirmDelete
+                )
+                || (self.modal == ModalKind::Explain && self.help_searching)
+                || (self.modal == ModalKind::Servers && self.server_filtering);
+            if !in_text_or_confirm {
+                self.open_spotlight();
+                return false;
+            }
+        }
+
+        if self.modal == ModalKind::Spotlight {
+            match code {
+                KeyCode::Esc => {
+                    self.close_spotlight();
+                }
+                KeyCode::Enter => {
+                    let (_, hits) = self.spotlight_results();
+                    if let Some(hit) = hits.get(self.spotlight_selected) {
+                        if hit.entry.disabled_reason.is_none() {
+                            return self.execute_spotlight_action(hit.entry.action.clone());
+                        }
+                    }
+                }
+                KeyCode::Up => {
+                    let (_, hits) = self.spotlight_results();
+                    if !hits.is_empty() {
+                        self.spotlight_selected = if self.spotlight_selected == 0 {
+                            hits.len() - 1
+                        } else {
+                            self.spotlight_selected - 1
+                        };
+                    }
+                    self.sync_spotlight_preview_theme();
+                }
+                KeyCode::Down => {
+                    let (_, hits) = self.spotlight_results();
+                    if !hits.is_empty() {
+                        self.spotlight_selected = (self.spotlight_selected + 1) % hits.len();
+                    }
+                    self.sync_spotlight_preview_theme();
+                }
+                KeyCode::PageUp => {
+                    self.spotlight_selected = self.spotlight_selected.saturating_sub(6);
+                    self.sync_spotlight_preview_theme();
+                }
+                KeyCode::PageDown => {
+                    let (_, hits) = self.spotlight_results();
+                    if !hits.is_empty() {
+                        self.spotlight_selected = (self.spotlight_selected + 6).min(hits.len() - 1);
+                    }
+                    self.sync_spotlight_preview_theme();
+                }
+                KeyCode::Home => {
+                    self.spotlight_selected = 0;
+                    self.spotlight_scroll = 0;
+                    self.sync_spotlight_preview_theme();
+                }
+                KeyCode::End => {
+                    let (_, hits) = self.spotlight_results();
+                    if !hits.is_empty() {
+                        self.spotlight_selected = hits.len() - 1;
+                    }
+                    self.sync_spotlight_preview_theme();
+                }
+                KeyCode::Tab => {
+                    self.spotlight_scope = self.spotlight_scope.next();
+                    if self
+                        .spotlight_query
+                        .trim_start()
+                        .starts_with(['>', '@', '#', '?'])
+                    {
+                        let rest = self.spotlight_query.trim_start()[1..]
+                            .trim_start()
+                            .to_string();
+                        self.spotlight_query = rest;
+                    }
+                    self.spotlight_selected = 0;
+                    self.spotlight_scroll = 0;
+                    self.sync_spotlight_preview_theme();
+                }
+                KeyCode::BackTab => {
+                    self.spotlight_scope = self.spotlight_scope.prev();
+                    if self
+                        .spotlight_query
+                        .trim_start()
+                        .starts_with(['>', '@', '#', '?'])
+                    {
+                        let rest = self.spotlight_query.trim_start()[1..]
+                            .trim_start()
+                            .to_string();
+                        self.spotlight_query = rest;
+                    }
+                    self.spotlight_selected = 0;
+                    self.spotlight_scroll = 0;
+                    self.sync_spotlight_preview_theme();
+                }
+                KeyCode::Char('u' | 'U') if modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.spotlight_query.clear();
+                    self.spotlight_selected = 0;
+                    self.spotlight_scroll = 0;
+                    self.sync_spotlight_preview_theme();
+                }
+                KeyCode::Backspace => {
+                    self.spotlight_query.pop();
+                    self.spotlight_selected = 0;
+                    self.spotlight_scroll = 0;
+                    self.sync_spotlight_preview_theme();
+                }
+                KeyCode::Char(c)
+                    if !c.is_control()
+                        && !modifiers.contains(KeyModifiers::CONTROL)
+                        && self.spotlight_query.chars().count() < 64 =>
+                {
+                    self.spotlight_query.push(c);
+                    self.spotlight_selected = 0;
+                    self.spotlight_scroll = 0;
+                    self.sync_spotlight_preview_theme();
+                }
+                _ => {}
+            }
+            return false;
+        }
+
         let is_ctrl_f =
             modifiers.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('f' | 'F'));
         if self.hist_filtering {
@@ -4090,31 +5308,7 @@ impl BlipTuiApp {
                     self.start_server_rtt_probes(false);
                 }
                 KeyCode::Char('f' | 'F') => {
-                    if self.server_fastest_rx.is_none() {
-                        let (tx, rx) = mpsc::channel();
-                        let catalog = self.servers_catalog.clone();
-                        let pinned = self.pinned_servers.clone();
-                        let user_cc = {
-                            let c = self.runner.snapshot().user_country;
-                            if c.is_empty() {
-                                None
-                            } else {
-                                Some(c)
-                            }
-                        };
-                        self.server_fastest_rx = Some(rx);
-                        self.set_server_modal_msg("Probing fastest verified servers...", false);
-                        std::thread::spawn(move || {
-                            let opts = FastestOptions {
-                                include_community: false,
-                                include_custom: false,
-                                pinned_ids: pinned,
-                                user_country: user_cc,
-                            };
-                            let res = pick_fastest_server_with_options(&catalog, None, &opts);
-                            let _ = tx.send(res);
-                        });
-                    }
+                    self.start_fastest_server_probe();
                 }
                 KeyCode::Char('a' | 'A') => {
                     self.server_form.reset_new();
@@ -4253,6 +5447,7 @@ impl BlipTuiApp {
             }
             KeyCode::Char('y' | 'Y') => {
                 let mode = cycle_glyph_mode();
+                self.glyph_mode = mode;
                 let _ = self.store.set_pref("glyphs", mode);
                 if !self.testing {
                     if let Ok(mut st) = self.runner.state.lock() {
@@ -4418,7 +5613,11 @@ impl BlipTuiApp {
 
     fn render(&mut self, f: &mut Frame) {
         let area = f.area();
-        let colors = TuiColors::from_theme(&self.theme, self.no_color);
+        let active_theme = self
+            .spotlight_preview_theme
+            .as_deref()
+            .unwrap_or(&self.theme);
+        let colors = TuiColors::from_theme(active_theme, self.no_color);
         let border_type = if use_unicode() {
             BorderType::Rounded
         } else {
@@ -4581,6 +5780,7 @@ impl BlipTuiApp {
             ModalKind::ConfirmDelete => {
                 self.render_delete_confirm_modal(f, area, &colors, border_type)
             }
+            ModalKind::Spotlight => self.render_spotlight_modal(f, area, &colors, border_type),
             ModalKind::None => {}
         }
 
@@ -4711,13 +5911,30 @@ impl BlipTuiApp {
                     Rect::new(meta_x, area.y, meta_max_w, 1),
                 );
             } else {
+                let disp_theme = self
+                    .spotlight_preview_theme
+                    .as_deref()
+                    .unwrap_or(&self.theme);
+                let is_preview = self
+                    .spotlight_preview_theme
+                    .as_deref()
+                    .is_some_and(|p| p != self.theme);
+                let theme_label = if is_preview {
+                    format!("{} {disp_theme} (preview)", glyph("theme"))
+                } else {
+                    format!("{} {disp_theme}", glyph("theme"))
+                };
                 f.render_widget(
                     Paragraph::new(Line::from(vec![
                         Span::styled(format!("v{VERSION}"), Style::default().fg(colors.muted)),
                         Span::styled(to_ascii("  • "), Style::default().fg(colors.muted)),
                         Span::styled(
-                            format!("{} {}", glyph("theme"), self.theme),
-                            Style::default().fg(colors.accent),
+                            theme_label,
+                            Style::default().fg(if is_preview {
+                                colors.warn
+                            } else {
+                                colors.accent
+                            }),
                         ),
                     ])),
                     Rect::new(meta_x, area.y, meta_max_w, 1),
@@ -7302,6 +8519,9 @@ impl BlipTuiApp {
             if !self.testing {
                 keys.push(("[G]", "Server".to_string(), colors.accent));
             }
+            if inner_w >= 158 {
+                keys.push(("[^K]", "Search".to_string(), colors.accent));
+            }
             keys.push(("[?]", "Help".to_string(), colors.accent));
         }
         keys.push(("[Q]", "Quit".to_string(), colors.accent));
@@ -8838,6 +10058,370 @@ impl BlipTuiApp {
             "/ Edit filter   Tab / 1-3 Switch tab   ↑/↓ Scroll   Esc Clear filter"
         } else {
             "Tab / 1-3 Switch   / Filter   ↑/↓ Scroll   Esc / ? Close"
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                to_ascii(footer_txt),
+                Style::default().fg(colors.muted),
+            )))
+            .centered(),
+            Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+        );
+    }
+
+    fn render_spotlight_modal(
+        &mut self,
+        f: &mut Frame,
+        area: Rect,
+        colors: &TuiColors,
+        border_type: BorderType,
+    ) {
+        let w = 78u16.min(area.width.saturating_sub(2));
+        let h = 21u16.min(area.height.saturating_sub(2));
+        if w < 44 || h < 12 {
+            return;
+        }
+        let x = area.width.saturating_sub(w) / 2;
+        let y = area.height.saturating_sub(h) / 3;
+        let rect = Rect::new(x, y, w, h);
+        f.render_widget(Clear, rect);
+
+        let uni = use_unicode();
+        let rail_ch = if uni { "─" } else { "-" };
+        let sel_rail = if uni { "▎" } else { "|" };
+        let cursor_ch = if uni { "█" } else { "_" };
+
+        let (effective_scope, hits) = self.spotlight_results();
+        if hits.is_empty() {
+            self.spotlight_selected = 0;
+            self.spotlight_scroll = 0;
+        } else if self.spotlight_selected >= hits.len() {
+            self.spotlight_selected = hits.len() - 1;
+        }
+
+        let is_previewing_theme = self
+            .spotlight_preview_theme
+            .as_deref()
+            .is_some_and(|p| p != self.theme);
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(border_type)
+            .border_style(Style::default().fg(colors.accent))
+            .title(Span::styled(
+                " SPOTLIGHT ",
+                Style::default()
+                    .fg(colors.accent)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
+        let iw = inner.width as usize;
+
+        // Row 0: Scope pills + optional LIVE PREVIEW badge
+        let mut scope_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+        let mut used_w = 1usize;
+        for sc in [
+            SpotlightScope::All,
+            SpotlightScope::Action,
+            SpotlightScope::Setting,
+            SpotlightScope::Server,
+            SpotlightScope::Run,
+            SpotlightScope::Help,
+        ] {
+            let lbl = sc.pill_label();
+            let active = sc == effective_scope;
+            let st = if active {
+                if self.no_color {
+                    Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                } else {
+                    Style::default()
+                        .fg(colors.select_fg)
+                        .bg(colors.select_bg)
+                        .add_modifier(Modifier::BOLD)
+                }
+            } else {
+                Style::default().fg(colors.muted)
+            };
+            let pill = format!(" {lbl} ");
+            used_w += pill.chars().count() + 1;
+            scope_spans.push(Span::styled(pill, st));
+            scope_spans.push(Span::raw(" "));
+        }
+        if is_previewing_theme {
+            let badge = " LIVE PREVIEW ";
+            let bw = badge.chars().count();
+            if iw > used_w + bw + 1 {
+                scope_spans.push(Span::raw(" ".repeat(iw - used_w - bw - 1)));
+                let b_st = if self.no_color {
+                    Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                } else {
+                    Style::default()
+                        .fg(colors.select_fg)
+                        .bg(colors.warn)
+                        .add_modifier(Modifier::BOLD)
+                };
+                scope_spans.push(Span::styled(badge, b_st));
+            }
+        }
+        f.render_widget(
+            Paragraph::new(Line::from(scope_spans)),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
+
+        // Row 1: Search input line + right-aligned match counter
+        let count_lbl =
+            if self.spotlight_query.trim().is_empty() && effective_scope == SpotlightScope::All {
+                "Quick Actions ".to_string()
+            } else if hits.len() == 1 {
+                "1 match ".to_string()
+            } else {
+                format!("{} matches ", hits.len())
+            };
+        let count_w = count_lbl.chars().count();
+        let max_q_w = iw.saturating_sub(count_w + 6);
+        let mut input_spans: Vec<Span<'static>> = vec![
+            Span::raw("  "),
+            Span::styled(
+                "> ",
+                Style::default()
+                    .fg(colors.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ];
+        let input_used = if self.spotlight_query.is_empty() {
+            let ph = truncate_ellipsis("Search actions, themes, servers, runs, help...", max_q_w);
+            let len = ph.chars().count();
+            input_spans.push(Span::styled(cursor_ch, Style::default().fg(colors.accent)));
+            input_spans.push(Span::styled(ph, Style::default().fg(colors.muted)));
+            4 + 1 + len
+        } else {
+            let shown_q = if self.spotlight_query.chars().count() > max_q_w.saturating_sub(1) {
+                let skip = self
+                    .spotlight_query
+                    .chars()
+                    .count()
+                    .saturating_sub(max_q_w.saturating_sub(1));
+                self.spotlight_query.chars().skip(skip).collect::<String>()
+            } else {
+                self.spotlight_query.clone()
+            };
+            let len = shown_q.chars().count();
+            input_spans.push(Span::styled(
+                shown_q,
+                Style::default()
+                    .fg(colors.white)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            input_spans.push(Span::styled(cursor_ch, Style::default().fg(colors.accent)));
+            4 + len + 1
+        };
+        if iw > input_used + count_w {
+            input_spans.push(Span::raw(" ".repeat(iw - input_used - count_w)));
+            input_spans.push(Span::styled(count_lbl, Style::default().fg(colors.muted)));
+        }
+        f.render_widget(
+            Paragraph::new(Line::from(input_spans)),
+            Rect::new(inner.x, inner.y + 1, inner.width, 1),
+        );
+
+        // Row 2: Top separator
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                rail_ch.repeat(iw),
+                Style::default().fg(colors.muted),
+            )),
+            Rect::new(inner.x, inner.y + 2, inner.width, 1),
+        );
+
+        // Rows 3 .. inner.height - 3: Results list
+        let list_h = inner.height.saturating_sub(6) as usize;
+        if list_h > 0 {
+            if self.spotlight_selected < self.spotlight_scroll {
+                self.spotlight_scroll = self.spotlight_selected;
+            } else if self.spotlight_selected >= self.spotlight_scroll + list_h {
+                self.spotlight_scroll = self.spotlight_selected + 1 - list_h;
+            }
+            let max_scroll = hits.len().saturating_sub(list_h);
+            self.spotlight_scroll = self.spotlight_scroll.min(max_scroll);
+
+            let mut list_lines: Vec<Line<'static>> = Vec::with_capacity(list_h);
+            if hits.is_empty() {
+                list_lines.push(Line::from(""));
+                list_lines.push(Line::from(Span::styled(
+                    format!(
+                        "  No matches for \"{}\" — try Tab to change scope, or Esc to close.",
+                        truncate_ellipsis(self.spotlight_query.trim(), iw.saturating_sub(56))
+                    ),
+                    Style::default().fg(colors.warn),
+                )));
+            } else {
+                for (offset, hit) in hits
+                    .iter()
+                    .skip(self.spotlight_scroll)
+                    .take(list_h)
+                    .enumerate()
+                {
+                    let abs_idx = self.spotlight_scroll + offset;
+                    let is_sel = abs_idx == self.spotlight_selected;
+                    let disabled = hit.entry.disabled_reason.is_some();
+
+                    let row_bg = if is_sel && !self.no_color {
+                        Some(colors.select_bg)
+                    } else {
+                        None
+                    };
+                    let apply_bg = |mut st: Style| -> Style {
+                        if let Some(bg) = row_bg {
+                            st = st.bg(bg);
+                        } else if is_sel && self.no_color {
+                            st = st.add_modifier(Modifier::REVERSED);
+                        }
+                        st
+                    };
+
+                    let kind_col = match hit.entry.kind {
+                        SpotlightKind::Action => colors.accent,
+                        SpotlightKind::Setting => colors.up,
+                        SpotlightKind::Server => colors.down,
+                        SpotlightKind::Run => colors.warn,
+                        SpotlightKind::Help => colors.muted,
+                    };
+                    let right_raw = if let Some(reason) = hit.entry.disabled_reason {
+                        format!("({reason})")
+                    } else {
+                        hit.entry.right.clone()
+                    };
+                    let right_w = right_raw.chars().count();
+                    // Layout: " " (1) + rail (1) + " " (1) + badge (3) + "  " (2) + title + gap + right + " " (1)
+                    let title_budget = iw.saturating_sub(9 + right_w + 2);
+                    let disp_title_full = to_ascii(&hit.entry.title);
+                    let disp_title = truncate_ellipsis(&disp_title_full, title_budget);
+                    let title_w = disp_title.chars().count();
+                    let clipped_hl: Vec<usize> = hit
+                        .title_hl
+                        .iter()
+                        .copied()
+                        .filter(|&p| p < title_w)
+                        .collect();
+
+                    let title_base = if disabled {
+                        apply_bg(Style::default().fg(colors.muted))
+                    } else if is_sel {
+                        apply_bg(
+                            Style::default()
+                                .fg(colors.select_fg)
+                                .add_modifier(Modifier::BOLD),
+                        )
+                    } else {
+                        apply_bg(Style::default().fg(colors.white))
+                    };
+                    let hi_st = apply_bg(
+                        Style::default()
+                            .fg(colors.accent)
+                            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                    );
+                    let right_st = if disabled {
+                        apply_bg(Style::default().fg(colors.warn))
+                    } else if hit.entry.is_active {
+                        apply_bg(
+                            Style::default()
+                                .fg(colors.down)
+                                .add_modifier(Modifier::BOLD),
+                        )
+                    } else {
+                        apply_bg(Style::default().fg(colors.muted))
+                    };
+
+                    let mut spans = vec![
+                        Span::styled(" ", apply_bg(Style::default())),
+                        Span::styled(
+                            if is_sel { sel_rail } else { " " },
+                            apply_bg(
+                                Style::default()
+                                    .fg(colors.accent)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                        ),
+                        Span::styled(" ", apply_bg(Style::default())),
+                        Span::styled(
+                            hit.entry.kind.badge(),
+                            apply_bg(
+                                Style::default()
+                                    .fg(if disabled { colors.muted } else { kind_col })
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                        ),
+                        Span::styled("  ", apply_bg(Style::default())),
+                    ];
+                    spans.extend(highlight_matched_spans(
+                        &disp_title,
+                        &clipped_hl,
+                        title_base,
+                        hi_st,
+                    ));
+                    let left_used = 8 + title_w;
+                    let pad = iw.saturating_sub(left_used + right_w + 1);
+                    if pad > 0 {
+                        spans.push(Span::styled(" ".repeat(pad), apply_bg(Style::default())));
+                    }
+                    spans.push(Span::styled(right_raw, right_st));
+                    spans.push(Span::styled(" ", apply_bg(Style::default())));
+                    list_lines.push(Line::from(spans));
+                }
+            }
+            f.render_widget(
+                Paragraph::new(list_lines),
+                Rect::new(inner.x, inner.y + 3, inner.width, list_h as u16),
+            );
+        }
+
+        // Bottom separator with scroll indicator
+        let sep_y = inner.y + inner.height - 3;
+        render_bottom_sep_with_scroll(
+            f,
+            inner.x,
+            sep_y,
+            inner.width,
+            self.spotlight_scroll,
+            list_h,
+            hits.len(),
+            colors,
+        );
+
+        // Contextual 1-line preview strip
+        let prev_y = inner.y + inner.height - 2;
+        let (prev_txt, prev_col) = if let Some(hit) = hits.get(self.spotlight_selected) {
+            if let Some(reason) = hit.entry.disabled_reason {
+                (
+                    format!("Unavailable while {reason} · {}", hit.entry.preview),
+                    colors.warn,
+                )
+            } else {
+                (hit.entry.preview.clone(), colors.muted)
+            }
+        } else {
+            (
+                "Prefixes: > actions/settings  @ servers  # runs  ? help".to_string(),
+                colors.muted,
+            )
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(
+                    "  {}",
+                    truncate_ellipsis(&to_ascii(&prev_txt), iw.saturating_sub(3))
+                ),
+                Style::default().fg(prev_col),
+            ))),
+            Rect::new(inner.x, prev_y, inner.width, 1),
+        );
+
+        // Footer
+        let footer_txt = if is_previewing_theme {
+            "↑/↓ Preview   Enter Save theme   Tab Scope   Ctrl+U Clear   Esc Revert"
+        } else {
+            "↑/↓ Select   Enter Run   Tab Scope   Ctrl+U Clear   Esc Close"
         };
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(

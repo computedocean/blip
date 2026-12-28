@@ -6485,3 +6485,199 @@ fn test_help_modal_tab_scoped_fuzzy_search() {
     // Gibberish returns 0 across all tabs
     assert_eq!(help_tab_match_counts("qzxzq"), [0, 0, 0]);
 }
+
+#[test]
+fn test_spotlight_triggers_scopes_and_fuzzy_ranking() {
+    use crate::tui::{
+        filter_spotlight_entries, is_spotlight_trigger, SpotlightAction, SpotlightEntry,
+        SpotlightKind, SpotlightScope,
+    };
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    // Triggers: Ctrl+K, Ctrl+P, Ctrl+/ (including xterm Ctrl+_ and raw \x1f)
+    assert!(is_spotlight_trigger(
+        KeyCode::Char('k'),
+        KeyModifiers::CONTROL
+    ));
+    assert!(is_spotlight_trigger(
+        KeyCode::Char('K'),
+        KeyModifiers::CONTROL
+    ));
+    assert!(is_spotlight_trigger(
+        KeyCode::Char('p'),
+        KeyModifiers::CONTROL
+    ));
+    assert!(is_spotlight_trigger(
+        KeyCode::Char('/'),
+        KeyModifiers::CONTROL
+    ));
+    assert!(is_spotlight_trigger(
+        KeyCode::Char('7'),
+        KeyModifiers::CONTROL
+    ));
+    assert!(is_spotlight_trigger(
+        KeyCode::Char('_'),
+        KeyModifiers::CONTROL
+    ));
+    assert!(is_spotlight_trigger(
+        KeyCode::Char('\x1f'),
+        KeyModifiers::NONE
+    ));
+    // Non-triggers
+    assert!(!is_spotlight_trigger(
+        KeyCode::Char('k'),
+        KeyModifiers::NONE
+    ));
+    assert!(!is_spotlight_trigger(
+        KeyCode::Char('p'),
+        KeyModifiers::NONE
+    ));
+    assert!(!is_spotlight_trigger(
+        KeyCode::Char('/'),
+        KeyModifiers::NONE
+    ));
+    assert!(!is_spotlight_trigger(
+        KeyCode::Char('f'),
+        KeyModifiers::CONTROL
+    ));
+    assert!(!is_spotlight_trigger(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL
+    ));
+
+    // Scope round-trip cycling
+    let mut sc = SpotlightScope::All;
+    for _ in 0..6 {
+        sc = sc.next();
+    }
+    assert_eq!(sc, SpotlightScope::All);
+    assert_eq!(SpotlightScope::All.prev(), SpotlightScope::Help);
+
+    let sample_entries = || {
+        vec![
+            SpotlightEntry {
+                kind: SpotlightKind::Action,
+                title: "Run Speed Test".to_string(),
+                right: "[R]".to_string(),
+                preview: "Start multi-stream speed test".to_string(),
+                keywords: "start test benchmark".to_string(),
+                action: SpotlightAction::RunSpeedTest,
+                quick_action: true,
+                disabled_reason: None,
+                is_active: false,
+            },
+            SpotlightEntry {
+                kind: SpotlightKind::Action,
+                title: "Export as Markdown (Rendered)".to_string(),
+                right: "[E] -> M".to_string(),
+                preview: "Open styled Markdown table".to_string(),
+                keywords: "export markdown md rendered".to_string(),
+                action: SpotlightAction::OpenExport(Some(crate::export::ExportFormat::Markdown)),
+                quick_action: false,
+                disabled_reason: None,
+                is_active: false,
+            },
+            SpotlightEntry {
+                kind: SpotlightKind::Setting,
+                title: "Theme: gruvbox".to_string(),
+                right: "[C] cycle".to_string(),
+                preview: "Live-preview palette".to_string(),
+                keywords: "theme color palette gruvbox".to_string(),
+                action: SpotlightAction::SetTheme("gruvbox"),
+                quick_action: false,
+                disabled_reason: None,
+                is_active: false,
+            },
+            SpotlightEntry {
+                kind: SpotlightKind::Server,
+                title: "Hetzner Helsinki".to_string(),
+                right: "10G · 38 ms".to_string(),
+                preview: "Helsinki, FI · Verified".to_string(),
+                keywords: "server hetzner helsinki fi 10g".to_string(),
+                action: SpotlightAction::SelectServer("hetzner-hel".to_string()),
+                quick_action: false,
+                disabled_reason: None,
+                is_active: false,
+            },
+            SpotlightEntry {
+                kind: SpotlightKind::Run,
+                title: "#168 · 914M↓ 462M↑ · A+ · \"Fiber baseline\"".to_string(),
+                right: "2026-12-28 21:40".to_string(),
+                preview: "Server: Cloudflare · Ping: 11.2 ms".to_string(),
+                keywords: "run #168 168 a+ fiber baseline cloudflare".to_string(),
+                action: SpotlightAction::OpenRunDetail(168),
+                quick_action: false,
+                disabled_reason: None,
+                is_active: false,
+            },
+            SpotlightEntry {
+                kind: SpotlightKind::Help,
+                title: "Bufferbloat +Δ".to_string(),
+                right: "Metrics [?]".to_string(),
+                preview: "Loaded Latency minus Idle Ping".to_string(),
+                keywords: "help bloat latency grade".to_string(),
+                action: SpotlightAction::OpenHelp {
+                    tab: 1,
+                    query: Some("Bufferbloat +Δ".to_string()),
+                },
+                quick_action: false,
+                disabled_reason: None,
+                is_active: false,
+            },
+        ]
+    };
+
+    // Empty query in All scope shows curated Quick Actions only
+    let (eff, quick) = filter_spotlight_entries(sample_entries(), "", SpotlightScope::All);
+    assert_eq!(eff, SpotlightScope::All);
+    assert_eq!(quick.len(), 1);
+    assert_eq!(quick[0].entry.title, "Run Speed Test");
+
+    // Prefix ">" includes Actions + Settings only
+    let (eff_act, act_hits) = filter_spotlight_entries(sample_entries(), ">", SpotlightScope::All);
+    assert_eq!(eff_act, SpotlightScope::Action);
+    assert_eq!(act_hits.len(), 3);
+
+    // Prefix "@" scopes to Servers only
+    let (eff_srv, srv_hits) =
+        filter_spotlight_entries(sample_entries(), "@hetz", SpotlightScope::All);
+    assert_eq!(eff_srv, SpotlightScope::Server);
+    assert_eq!(srv_hits.len(), 1);
+    assert_eq!(srv_hits[0].entry.title, "Hetzner Helsinki");
+    assert_eq!(srv_hits[0].title_hl, vec![0, 1, 2, 3]);
+
+    // Prefix "#" scopes to Runs only
+    let (eff_run, run_hits) =
+        filter_spotlight_entries(sample_entries(), "#fiber", SpotlightScope::All);
+    assert_eq!(eff_run, SpotlightScope::Run);
+    assert_eq!(run_hits.len(), 1);
+    assert_eq!(
+        run_hits[0].entry.action,
+        SpotlightAction::OpenRunDetail(168)
+    );
+
+    // Prefix "?" scopes to Help only and supports fuzzy subsequence "blt" -> bloat
+    let (eff_hlp, hlp_hits) =
+        filter_spotlight_entries(sample_entries(), "?blt", SpotlightScope::All);
+    assert_eq!(eff_hlp, SpotlightScope::Help);
+    assert_eq!(hlp_hits.len(), 1);
+    assert_eq!(hlp_hits[0].entry.title, "Bufferbloat +Δ");
+
+    // Multi-word AND across title + keywords: "theme gruv" -> Theme: gruvbox
+    let (_, theme_hits) =
+        filter_spotlight_entries(sample_entries(), "theme gruv", SpotlightScope::All);
+    assert_eq!(theme_hits.len(), 1);
+    assert_eq!(
+        theme_hits[0].entry.action,
+        SpotlightAction::SetTheme("gruvbox")
+    );
+
+    // Multi-word AND: "export md" -> Export as Markdown
+    let (_, md_hits) = filter_spotlight_entries(sample_entries(), "export md", SpotlightScope::All);
+    assert_eq!(md_hits.len(), 1);
+    assert_eq!(md_hits[0].entry.title, "Export as Markdown (Rendered)");
+
+    // Gibberish returns zero matches
+    let (_, none) = filter_spotlight_entries(sample_entries(), "qzxzq", SpotlightScope::All);
+    assert!(none.is_empty());
+}
