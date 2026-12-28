@@ -5712,6 +5712,42 @@ fn test_sqlite_ip_v6_migration_privacy_and_local_scope() {
 }
 
 #[test]
+fn test_tui_note_save_failure_retry_and_missing_run() {
+    use crate::tui::{save_note_draft, NoteSaveError};
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("history.db");
+    let store = HistoryStore::open(&path).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "INSERT INTO results (tested_at, ping_ms, download_mbps, upload_mbps)
+         VALUES ('2026-12-28 12:00', 8, 201, 60);
+         CREATE TRIGGER reject_note BEFORE UPDATE OF note ON results
+         BEGIN SELECT RAISE(FAIL, 'write failed'); END;",
+    )
+    .unwrap();
+    let id = conn.last_insert_rowid();
+    let draft = "After router reboot";
+    assert_eq!(
+        save_note_draft(&store, id, draft),
+        Err(NoteSaveError::WriteFailed)
+    );
+    assert_eq!(store.fetch_all().unwrap()[0].note, "");
+
+    conn.execute_batch("DROP TRIGGER reject_note").unwrap();
+    save_note_draft(&store, id, draft).unwrap();
+    assert_eq!(store.fetch_all().unwrap()[0].note, draft);
+    save_note_draft(&store, id, "  ").unwrap();
+    assert_eq!(store.fetch_all().unwrap()[0].note, "");
+
+    store.delete(id).unwrap();
+    assert_eq!(
+        save_note_draft(&store, id, draft),
+        Err(NoteSaveError::MissingRun)
+    );
+}
+
+#[test]
 fn test_run_notes_migration_sanitization_cli_and_exports() {
     use crate::cli::{format_csv_result_ext, run_cli_edit_note, CliArgs, ProfileFields};
     use crate::export::{render_export, ExportFormat};

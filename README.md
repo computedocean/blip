@@ -254,7 +254,7 @@ Requires a terminal of at least **80×24** characters (smaller windows display a
 | `S` | Cycle duration preset (`Quick (4s)` → `Standard (8s)` → `Extended (12s)`) |
 | `↑` / `↓` | Browse test history rows |
 | `Enter` | Open run details modal (`Esc`, `Enter`, `Q`, or `C` to close; `←`/`→` or `↑`/`↓` to step runs; `N` to edit note; `E` to export) |
-| `N` | Add or edit a note on the selected run (works from `HISTORY` and Run Details; `Ctrl+U` clears) |
+| `N` | Add or edit a note on the selected run from `HISTORY` or Run Details. `Ctrl+U` clears the text. If saving fails, the draft stays open. |
 | `o` / `O` | Cycle sort column / reverse sort direction in `HISTORY` |
 | `f` / `/` / `Ctrl+F` | Filter `HISTORY` (free text, `#id` jump, `@field:value` with `Tab` autocomplete, `@type:bloat`/`normal`, `@note:<text>` / `@note:*`) |
 | `E` | Open two-step Export Preview modal (`CSV`, `JSON`, `Markdown` tabs, live preview, save/copy) |

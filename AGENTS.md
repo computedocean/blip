@@ -168,7 +168,7 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
   - `B`: Start bufferbloat soak test (`◆` icon + gateway diagnosis)
   - `S`: Cycle duration preset (`Quick (4s)` → `Standard (8s)` → `Extended (12s)`)
   - `Enter`: Open run details modal (`Esc`/`Enter`/`Q`/`C` close; `N` note; `E` export)
-  - `N`: Add / edit note on selected run (works in `HISTORY` & Details; `Ctrl+U` clears; visible in Privacy Mode)
+  - `N`: Add / edit note on selected run (works in `HISTORY` & Details; `Ctrl+U` clears; visible in Privacy Mode). Keep the draft open if saving fails.
   - `↑` / `↓`: Browse history rows (`←` / `→` also step runs inside modal)
   - `o` / `O`: Cycle sort column / reverse sort direction in `HISTORY`
   - `f` / `F` / `/` / `Ctrl+F`: Filter `HISTORY` (free text, `#id`, `@field:value` with `Tab` autocomplete, `@type:bloat`/`normal`, `@note:<q>`/`@note:*`)
