@@ -800,6 +800,8 @@ pub struct BlipTuiApp {
     export_result: Option<ExportFeedback>,
     help_tab: u8,
     help_scroll: usize,
+    help_query: String,
+    help_searching: bool,
     text_weight: u8,
     speed_unit: SpeedUnit,
     live_row: Option<LiveRunRow>,
@@ -1424,6 +1426,550 @@ pub(crate) fn render_markdown_export_preview(
     out
 }
 
+#[derive(Debug, Clone, Copy)]
+struct HelpRowSpec {
+    col1: &'static str,
+    col2: &'static str,
+    keywords: &'static str,
+}
+
+const HELP_LEFT_KEYS: &[HelpRowSpec] = &[
+    HelpRowSpec {
+        col1: "R",
+        col2: "Run speed test",
+        keywords: "start benchmark download upload ping",
+    },
+    HelpRowSpec {
+        col1: "B",
+        col2: "Bufferbloat soak test",
+        keywords: "bloat gateway loaded latency soak",
+    },
+    HelpRowSpec {
+        col1: "S",
+        col2: "Cycle duration (4/8/12s)",
+        keywords: "size time phase seconds preset",
+    },
+    HelpRowSpec {
+        col1: "G",
+        col2: "Server picker (RTT/pin/add)",
+        keywords: "servers node cloudflare hetzner librespeed",
+    },
+    HelpRowSpec {
+        col1: "T",
+        col2: "Header (Live/Hlth/Lat/Spd)",
+        keywords: "trends sparkline live quality health",
+    },
+    HelpRowSpec {
+        col1: "C",
+        col2: "Cycle color theme",
+        keywords: "colors palette dark light",
+    },
+    HelpRowSpec {
+        col1: "Y",
+        col2: "Glyphs (Uni/Nerd/ASCII)",
+        keywords: "icons font symbols ascii",
+    },
+    HelpRowSpec {
+        col1: "W",
+        col2: "Font weight (Crisp/Soft/Light)",
+        keywords: "weight contrast bold",
+    },
+    HelpRowSpec {
+        col1: "M",
+        col2: "Units (Mbps / Auto)",
+        keywords: "gbps kbps unit format",
+    },
+    HelpRowSpec {
+        col1: "P",
+        col2: "Toggle Privacy Mode",
+        keywords: "mask hide redact screenshot pii",
+    },
+    HelpRowSpec {
+        col1: "U",
+        col2: "Updates & release notes",
+        keywords: "upgrade version changelog highlights",
+    },
+    HelpRowSpec {
+        col1: "Esc",
+        col2: "Cancel test / close modal",
+        keywords: "stop abort back clear",
+    },
+];
+
+const HELP_RIGHT_KEYS: &[HelpRowSpec] = &[
+    HelpRowSpec {
+        col1: "↑ / ↓",
+        col2: "Select run",
+        keywords: "up down browse navigate history",
+    },
+    HelpRowSpec {
+        col1: "Enter",
+        col2: "Open run details",
+        keywords: "inspect info breakdown modal",
+    },
+    HelpRowSpec {
+        col1: "o / O",
+        col2: "Sort / reverse column",
+        keywords: "order ascending descending",
+    },
+    HelpRowSpec {
+        col1: "f / / / ^F",
+        col2: "Filter history",
+        keywords: "search find query scoped",
+    },
+    HelpRowSpec {
+        col1: "N",
+        col2: "Add / edit run note",
+        keywords: "comment annotate label memo",
+    },
+    HelpRowSpec {
+        col1: "E",
+        col2: "Export preview modal",
+        keywords: "save copy export csv json markdown",
+    },
+    HelpRowSpec {
+        col1: "D",
+        col2: "Delete run (confirm)",
+        keywords: "remove trash",
+    },
+    HelpRowSpec {
+        col1: "?",
+        col2: "Open / close this help",
+        keywords: "help shortcuts manual guide",
+    },
+    HelpRowSpec {
+        col1: "Q",
+        col2: "Quit blip",
+        keywords: "exit close",
+    },
+];
+
+const HELP_MODAL_KEYS: &[HelpRowSpec] = &[
+    HelpRowSpec {
+        col1: "[Enter] Detail",
+        col2: "←/→ Prev/Next  N Note  E Export  P Privacy  ? Help",
+        keywords: "run details modal left right browse",
+    },
+    HelpRowSpec {
+        col1: "[N] Note",
+        col2: "←/→/Home/End/Del Edit  Ctrl+Y Copy  Ctrl+U Clear  Enter Save",
+        keywords: "note comment cursor clipboard copy",
+    },
+    HelpRowSpec {
+        col1: "[G] Servers",
+        col2: "/ Filter  o/O RTT  F Fastest  */P Pin  V Trusted  A/E/D Custom  ^R Refresh",
+        keywords: "server picker sort rtt pin favorite custom registry",
+    },
+    HelpRowSpec {
+        col1: "[E] Export",
+        col2: "Tab/C/J/M Format  1-3 Scope  R Raw/Rendered MD  S Save  Y Copy  P Privacy",
+        keywords: "export preview markdown raw rendered copy save",
+    },
+    HelpRowSpec {
+        col1: "[U] Update",
+        col2: "C Copy upgrade  O Open release  D Highlights/Details  R Remind",
+        keywords: "update changelog highlights details copy",
+    },
+    HelpRowSpec {
+        col1: "blip --serve",
+        col2: "V Grouped/Raw log  P Mask IP/code  ↑↓/PgUp/PgDn/Home/End Scroll",
+        keywords: "serve monitor server log scroll lan",
+    },
+];
+
+const HELP_FILTER_ROWS: &[HelpRowSpec] = &[
+    HelpRowSpec { col1: "text", col2: "Instant search across id, date, ISP, loc, server, edge, score, note", keywords: "filter search free text" },
+    HelpRowSpec { col1: "#168", col2: "Jump/filter by run ID (exact floated first, then contains)", keywords: "id run number jump" },
+    HelpRowSpec { col1: "@col:val", col2: "Scoped filter (Tab autocompletes; @type:bloat, @note:* for noted runs)", keywords: "scoped autocomplete type bloat note" },
+    HelpRowSpec { col1: "fields", col2: "id date type ping jitter down up mb bloat p95 loss score hint isp loc server edge iface vpn note", keywords: "columns filter fields bloat" },
+];
+
+const HELP_METRIC_ROWS: &[HelpRowSpec] = &[
+    HelpRowSpec {
+        col1: "Idle Ping",
+        col2: "Median RTT (ms) when quiet. Lower = snappier calls & gaming.",
+        keywords: "latency rtt ms",
+    },
+    HelpRowSpec {
+        col1: "Bufferbloat +Δ",
+        col2: "Loaded Latency minus Idle Ping; lag added when link is busy.",
+        keywords: "bloat delay queue",
+    },
+    HelpRowSpec {
+        col1: "Jitter",
+        col2: "Bounce between consecutive pings. High = choppy voice/video.",
+        keywords: "stability variance",
+    },
+    HelpRowSpec {
+        col1: "Packet Loss",
+        col2: "% of probes lost (UDP STUN, ICMP/HTTP fallback). Causes freezes.",
+        keywords: "loss stun icmp udp drop",
+    },
+    HelpRowSpec {
+        col1: "p95 (95th %ile)",
+        col2: "Linear-interpolated loaded ping; catches tail spikes.",
+        keywords: "percentile spike tail",
+    },
+    HelpRowSpec {
+        col1: "Hint (Local?)",
+        col2: "LAN gateway probe separates router/Wi-Fi lag vs ISP queue.",
+        keywords: "diagnosis router wifi upstream",
+    },
+    HelpRowSpec {
+        col1: "Speed Range",
+        col2: "500 ms post-warmup min-max steady bounds (excludes TCP slow-start).",
+        keywords: "min max stability steady",
+    },
+    HelpRowSpec {
+        col1: "Streams (↓/↑)",
+        col2: "Adaptive parallel TCP streams used per direction (2 up to 16).",
+        keywords: "parallel connections tcp stream count",
+    },
+    HelpRowSpec {
+        col1: "Dual-Stack IP",
+        col2: "Reports both Public IPv4 & IPv6 automatically (masked in [P]).",
+        keywords: "ipv4 ipv6 public ip address",
+    },
+    HelpRowSpec {
+        col1: "Link Capacity",
+        col2: "Published server tier (Anycast, 10G, 25G) shown in [G] picker.",
+        keywords: "10g 25g tier bandwidth server",
+    },
+];
+
+const HELP_SUITABILITY_ROWS: &[HelpRowSpec] = &[
+    HelpRowSpec {
+        col1: "Web / 4K",
+        col2: ">=25 Mbps down, <=1% loss.",
+        keywords: "suitability streaming video",
+    },
+    HelpRowSpec {
+        col1: "Calls",
+        col2: ">=5/3 Mbps, idle <150, bloat <60, jit <25, loss <1%.",
+        keywords: "suitability zoom voice video",
+    },
+    HelpRowSpec {
+        col1: "Gaming",
+        col2: ">=5/1 Mbps, idle <50, bloat <30, p95 <60, jit <15, 0%.",
+        keywords: "suitability fps online",
+    },
+    HelpRowSpec {
+        col1: "SSH / RDP",
+        col2: "Idle <100, bloat <30, p95 <60, jit <20, loss <0.5%.",
+        keywords: "suitability terminal remote desktop",
+    },
+];
+
+const HELP_CLI_ROWS: &[HelpRowSpec] = &[
+    HelpRowSpec {
+        col1: "blip --bufferbloat",
+        col2: "Full bloat soak + gateway diagnosis (add --plan DOWN/UP)",
+        keywords: "bloat soak diagnosis saturation",
+    },
+    HelpRowSpec {
+        col1: "blip --fastest",
+        col2: "Geo-aware lowest-RTT verified server (opt-in --include-community)",
+        keywords: "auto server ping rtt",
+    },
+    HelpRowSpec {
+        col1: "blip --list-servers",
+        col2: "List servers (--trusted-only, --ping, --server-add/--pin)",
+        keywords: "registry servers catalog",
+    },
+    HelpRowSpec {
+        col1: "blip --download-only",
+        col2: "Skip upload phase (auto on static HTTP without --up-url)",
+        keywords: "static http mirror dl",
+    },
+    HelpRowSpec {
+        col1: "blip --serve",
+        col2: "Start server (port 5210, auto code; --lan, --cli --json)",
+        keywords: "server lan homelab tailscale iperf",
+    },
+    HelpRowSpec {
+        col1: "blip --server URL",
+        col2: "Run against custom/LAN server (add --token CODE)",
+        keywords: "client token custom",
+    },
+    HelpRowSpec {
+        col1: "blip --note TEXT",
+        col2: "Attach note (alias --comment); --edit-note ID updates/clears",
+        keywords: "comment annotate history",
+    },
+    HelpRowSpec {
+        col1: "blip --history",
+        col2: "Print history (--json, --md, --privacy, --server, --db)",
+        keywords: "sqlite table log",
+    },
+    HelpRowSpec {
+        col1: "blip --export PATH",
+        col2: "Export history atomically to .csv, .json, or .md",
+        keywords: "save csv json markdown",
+    },
+    HelpRowSpec {
+        col1: "blip --max-bytes MB",
+        col2: "Lock transfer ceiling (1G+ auto-stretches up to 10 GB)",
+        keywords: "cap data usage limit bandwidth",
+    },
+    HelpRowSpec {
+        col1: "blip --ca-cert PATH",
+        col2: "Trust custom PEM CA bundle (OS CAs trusted by default)",
+        keywords: "tls ssl corporate proxy certificate",
+    },
+    HelpRowSpec {
+        col1: "blip --changelog",
+        col2: "Print bundled release changelog (--check-update for latest)",
+        keywords: "release notes version update",
+    },
+    HelpRowSpec {
+        col1: "blip --doctor",
+        col2: "Check TLS, DNS, endpoints, SQLite, config & cache",
+        keywords: "troubleshoot check health",
+    },
+    HelpRowSpec {
+        col1: "blip --explain",
+        col2: "Print glossary & formulas in terminal",
+        keywords: "methodology formulas metrics",
+    },
+];
+
+const HELP_PRIVACY_ROWS: &[HelpRowSpec] = &[
+    HelpRowSpec {
+        col1: "Auto-refresh",
+        col2: "Open TUI sessions auto-sync history.db changes every ~1.5s",
+        keywords: "multi instance sqlite sync refresh",
+    },
+    HelpRowSpec {
+        col1: "TUI / Details",
+        col2: "Visual mask using block glyphs (****** in ASCII mode)",
+        keywords: "privacy mask hide redact",
+    },
+    HelpRowSpec {
+        col1: "JSON / CSV / MD",
+        col2: "null in JSON, blank in CSV, `******` in Markdown",
+        keywords: "privacy export mask",
+    },
+    HelpRowSpec {
+        col1: "Run notes",
+        col2: "User-written notes stay visible in Privacy Mode for screenshots",
+        keywords: "privacy note comment",
+    },
+];
+
+const HELP_TROUBLESHOOT_STEPS: &[(&str, &str)] = &[
+    (
+        "1. Open Details [Enter] on [B] bloat run: Hint 'Local' = router/Wi-Fi, 'Upstream' = ISP.",
+        "poor grade c d f bloat local upstream router wifi isp hint",
+    ),
+    (
+        "2. Plug in an Ethernet cable and retest to rule out Wi-Fi lag.",
+        "poor grade ethernet cable wifi lag",
+    ),
+    (
+        "3. Restart your router/modem, then enable SQM (CAKE / fq_codel) if available.",
+        "poor grade restart router modem sqm cake fq_codel",
+    ),
+];
+
+fn is_word_boundary(chars: &[char], idx: usize) -> bool {
+    idx == 0
+        || matches!(
+            chars[idx - 1],
+            ' ' | '-' | '_' | '/' | '[' | '(' | ':' | '.' | '+' | ','
+        )
+}
+
+/// Match a single lowercase token against `text`, returning `(score, matched_char_indices)`.
+/// When `allow_subseq` is true (used for labels and curated keywords), also allows single-word
+/// prefix fuzzy subsequences (e.g. `srv` -> `server`, `blt` -> `bloat`) without crossing words.
+fn fuzzy_match_token(text: &str, token: &str, allow_subseq: bool) -> Option<(i32, Vec<usize>)> {
+    let hay: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
+    let ned: Vec<char> = token.chars().flat_map(char::to_lowercase).collect();
+    if ned.is_empty() || hay.len() < ned.len() {
+        return None;
+    }
+
+    // Tier 1: Contiguous substring match (prefer exact / word-boundary start)
+    let mut best_sub: Option<(i32, usize)> = None;
+    for start in 0..=hay.len() - ned.len() {
+        if hay[start..start + ned.len()] == ned[..] {
+            let mut sc = 90;
+            if start == 0 && hay.len() == ned.len() {
+                sc = 250;
+            } else if is_word_boundary(&hay, start) {
+                sc = 140;
+            }
+            if best_sub.is_none_or(|(b, _)| sc > b) {
+                best_sub = Some((sc, start));
+            }
+        }
+    }
+    if let Some((sc, start)) = best_sub {
+        return Some((sc, (start..start + ned.len()).collect()));
+    }
+
+    // Tier 2: Word-prefix fuzzy subsequence match within a single alphanumeric word
+    // (e.g. `srv` -> `server`/`serve`, `blt` -> `bloat`, `flt` -> `filter`) without
+    // jumping across unrelated words or matching noisy prose words like `copy` -> `choppy`.
+    if !allow_subseq || ned.len() < 2 {
+        return None;
+    }
+    let mut best_word: Option<(i32, Vec<usize>)> = None;
+    let mut i = 0usize;
+    while i < hay.len() {
+        if !hay[i].is_alphanumeric() {
+            i += 1;
+            continue;
+        }
+        let ws = i;
+        while i < hay.len() && hay[i].is_alphanumeric() {
+            i += 1;
+        }
+        let we = i;
+        if we - ws < ned.len() || hay[ws] != ned[0] {
+            continue;
+        }
+        let mut positions = Vec::with_capacity(ned.len());
+        positions.push(ws);
+        let mut hi = ws + 1;
+        let mut matched = true;
+        for &nc in &ned[1..] {
+            if let Some(rel) = hay[hi..we].iter().position(|&hc| hc == nc) {
+                let pos = hi + rel;
+                positions.push(pos);
+                hi = pos + 1;
+            } else {
+                matched = false;
+                break;
+            }
+        }
+        if !matched {
+            continue;
+        }
+        let span = positions[positions.len() - 1] - positions[0] + 1;
+        if span > ned.len() * 2 + 2 {
+            continue;
+        }
+        let mut score = 60i32;
+        for k in 1..positions.len() {
+            let gap = positions[k] - positions[k - 1] - 1;
+            if gap == 0 {
+                score += 15;
+            } else {
+                score -= (gap as i32) * 3;
+            }
+        }
+        let sc = score.max(1);
+        if best_word.as_ref().is_none_or(|(b, _)| sc > *b) {
+            best_word = Some((sc, positions));
+        }
+    }
+    best_word
+}
+
+/// Match a multi-word query against a Help row `(col1, col2, keywords)`.
+/// Returns `Some((col1_highlight_positions, col2_highlight_positions))` if every token matches.
+pub(crate) fn match_help_row(
+    query: &str,
+    col1: &str,
+    col2: &str,
+    keywords: &str,
+) -> Option<(Vec<usize>, Vec<usize>)> {
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Some((Vec::new(), Vec::new()));
+    }
+    let c1 = to_ascii(col1);
+    let c2 = to_ascii(col2);
+    let mut p1: Vec<usize> = Vec::new();
+    let mut p2: Vec<usize> = Vec::new();
+    for tok in &tokens {
+        let m1 = fuzzy_match_token(&c1, tok, true);
+        let m2 = fuzzy_match_token(&c2, tok, false);
+        let mkw = fuzzy_match_token(keywords, tok, true);
+        if m1.is_none() && m2.is_none() && mkw.is_none() {
+            return None;
+        }
+        if let Some((_, pos)) = m1 {
+            p1.extend(pos);
+        }
+        if let Some((_, pos)) = m2 {
+            p2.extend(pos);
+        }
+    }
+    p1.sort_unstable();
+    p1.dedup();
+    p2.sort_unstable();
+    p2.dedup();
+    Some((p1, p2))
+}
+
+/// Count matching rows per Help tab (`[Keys, Metrics, Tips & CLI]`) for live tab-bar badges.
+pub(crate) fn help_tab_match_counts(query: &str) -> [usize; 3] {
+    let q = query.trim();
+    if q.is_empty() {
+        return [0, 0, 0];
+    }
+    let count_slice = |rows: &[HelpRowSpec]| -> usize {
+        rows.iter()
+            .filter(|r| match_help_row(q, r.col1, r.col2, r.keywords).is_some())
+            .count()
+    };
+    let keys_n = count_slice(HELP_LEFT_KEYS)
+        + count_slice(HELP_RIGHT_KEYS)
+        + count_slice(HELP_MODAL_KEYS)
+        + count_slice(HELP_FILTER_ROWS);
+    let score_pill_hit = usize::from(
+        match_help_row(
+            q,
+            "BLIP SCORE",
+            "Added latency under load A+ A B C D F",
+            "grade score rating bloat bufferbloat",
+        )
+        .is_some(),
+    );
+    let metrics_n =
+        score_pill_hit + count_slice(HELP_METRIC_ROWS) + count_slice(HELP_SUITABILITY_ROWS);
+    let trouble_n = HELP_TROUBLESHOOT_STEPS
+        .iter()
+        .filter(|(txt, kw)| match_help_row(q, "", txt, kw).is_some())
+        .count();
+    let tips_n = trouble_n + count_slice(HELP_CLI_ROWS) + count_slice(HELP_PRIVACY_ROWS);
+    [keys_n, metrics_n, tips_n]
+}
+
+fn highlight_matched_spans(
+    text: &str,
+    positions: &[usize],
+    base_style: Style,
+    hi_style: Style,
+) -> Vec<Span<'static>> {
+    if positions.is_empty() {
+        return vec![Span::styled(text.to_string(), base_style)];
+    }
+    let mut spans = Vec::new();
+    let mut buf = String::new();
+    let mut cur_hi = false;
+    for (idx, ch) in text.chars().enumerate() {
+        let is_hi = positions.binary_search(&idx).is_ok();
+        if !buf.is_empty() && is_hi != cur_hi {
+            spans.push(Span::styled(
+                std::mem::take(&mut buf),
+                if cur_hi { hi_style } else { base_style },
+            ));
+        }
+        cur_hi = is_hi;
+        buf.push(ch);
+    }
+    if !buf.is_empty() {
+        spans.push(Span::styled(
+            buf,
+            if cur_hi { hi_style } else { base_style },
+        ));
+    }
+    spans
+}
+
 fn render_tab_bar(
     f: &mut Frame,
     area: Rect,
@@ -1787,6 +2333,8 @@ impl BlipTuiApp {
             export_result: None,
             help_tab: 0,
             help_scroll: 0,
+            help_query: String::new(),
+            help_searching: false,
             text_weight,
             speed_unit,
             live_row: None,
@@ -2050,6 +2598,13 @@ impl BlipTuiApp {
             }
         }
         None
+    }
+
+    fn open_help_modal(&mut self) {
+        self.help_scroll = 0;
+        self.help_searching = false;
+        self.help_query.clear();
+        self.modal = ModalKind::Explain;
     }
 
     fn open_export_modal(&mut self, scope: ExportScope) {
@@ -2784,7 +3339,7 @@ impl BlipTuiApp {
                         .set_pref("privacy", if self.privacy { "true" } else { "false" });
                 }
                 KeyCode::Char('?') => {
-                    self.modal = ModalKind::Explain;
+                    self.open_help_modal();
                 }
                 KeyCode::Char('e' | 'E') => {
                     self.open_export_modal(ExportScope::Selected);
@@ -3067,8 +3622,81 @@ impl BlipTuiApp {
         }
 
         if self.modal == ModalKind::Explain {
+            if self.help_searching {
+                match code {
+                    KeyCode::Esc => {
+                        self.help_query.clear();
+                        self.help_searching = false;
+                        self.help_scroll = 0;
+                    }
+                    KeyCode::Enter => {
+                        self.help_searching = false;
+                    }
+                    KeyCode::Tab => {
+                        self.help_tab = (self.help_tab + 1) % 3;
+                        self.help_scroll = 0;
+                    }
+                    KeyCode::BackTab => {
+                        self.help_tab = if self.help_tab == 0 {
+                            2
+                        } else {
+                            self.help_tab - 1
+                        };
+                        self.help_scroll = 0;
+                    }
+                    KeyCode::Char('u' | 'U') if modifiers.contains(KeyModifiers::CONTROL) => {
+                        self.help_query.clear();
+                        self.help_scroll = 0;
+                    }
+                    KeyCode::Backspace => {
+                        self.help_query.pop();
+                        self.help_scroll = 0;
+                    }
+                    KeyCode::Up => {
+                        self.help_scroll = self.help_scroll.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        self.help_scroll = self.help_scroll.saturating_add(1);
+                    }
+                    KeyCode::PageUp => {
+                        self.help_scroll = self.help_scroll.saturating_sub(6);
+                    }
+                    KeyCode::PageDown => {
+                        self.help_scroll = self.help_scroll.saturating_add(6);
+                    }
+                    KeyCode::Char(c)
+                        if !c.is_control()
+                            && !modifiers.contains(KeyModifiers::CONTROL)
+                            && self.help_query.chars().count() < 48 =>
+                    {
+                        self.help_query.push(c);
+                        self.help_scroll = 0;
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+
             match code {
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | 'Q' | '?') => {
+                KeyCode::Char('/') => {
+                    self.help_searching = true;
+                    self.help_scroll = 0;
+                }
+                KeyCode::Char('f' | 'F') if modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.help_searching = true;
+                    self.help_scroll = 0;
+                }
+                KeyCode::Esc => {
+                    if !self.help_query.is_empty() {
+                        self.help_query.clear();
+                        self.help_scroll = 0;
+                    } else {
+                        self.modal = ModalKind::None;
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char('q' | 'Q' | '?') => {
+                    self.help_query.clear();
+                    self.help_searching = false;
                     self.modal = ModalKind::None;
                 }
                 KeyCode::Char('1') => {
@@ -3100,6 +3728,12 @@ impl BlipTuiApp {
                 }
                 KeyCode::Down | KeyCode::Char('j' | 'J') => {
                     self.help_scroll = self.help_scroll.saturating_add(1);
+                }
+                KeyCode::PageUp => {
+                    self.help_scroll = self.help_scroll.saturating_sub(6);
+                }
+                KeyCode::PageDown => {
+                    self.help_scroll = self.help_scroll.saturating_add(6);
                 }
                 _ => {}
             }
@@ -3757,7 +4391,7 @@ impl BlipTuiApp {
                 self.scroll_offset = 0;
             }
             KeyCode::Char('?') => {
-                self.modal = ModalKind::Explain;
+                self.open_help_modal();
             }
             KeyCode::Char('e' | 'E') => {
                 self.open_export_modal(ExportScope::Visible);
@@ -7697,8 +8331,8 @@ impl BlipTuiApp {
         colors: &TuiColors,
         border_type: BorderType,
     ) {
-        let w = (area.width.saturating_sub(4)).clamp(74, 96);
-        let h = (area.height.saturating_sub(2)).clamp(20, 24);
+        let w = (area.width.saturating_sub(4)).clamp(74, 100);
+        let h = (area.height.saturating_sub(2)).clamp(20, 26);
         let rect = Rect::new(
             area.width.saturating_sub(w) / 2,
             area.height.saturating_sub(h) / 2,
@@ -7725,16 +8359,79 @@ impl BlipTuiApp {
             return;
         }
 
+        let uni = use_unicode();
+        let q = self.help_query.trim();
+        let filtering = !q.is_empty();
+        let tab_counts = help_tab_match_counts(q);
+
+        let tab_labels_owned: [String; 3] = if filtering {
+            [
+                format!("Keys ({})", tab_counts[0]),
+                format!("Metrics ({})", tab_counts[1]),
+                format!("Tips & CLI ({})", tab_counts[2]),
+            ]
+        } else {
+            [
+                "Keys".to_string(),
+                "Metrics".to_string(),
+                "Tips & CLI".to_string(),
+            ]
+        };
+        let tab_refs: [&str; 3] = [
+            tab_labels_owned[0].as_str(),
+            tab_labels_owned[1].as_str(),
+            tab_labels_owned[2].as_str(),
+        ];
+
+        let right_controls: Vec<Span<'static>> = if self.help_searching || filtering {
+            let caret = if self.help_searching {
+                if uni {
+                    "█"
+                } else {
+                    "_"
+                }
+            } else {
+                ""
+            };
+            let mut spans = vec![
+                Span::styled(
+                    "/ ",
+                    Style::default()
+                        .fg(colors.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    self.help_query.clone(),
+                    Style::default()
+                        .fg(colors.white)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(caret, Style::default().fg(colors.accent)),
+            ];
+            if !filtering {
+                spans.push(Span::styled(
+                    " (type to filter)",
+                    Style::default().fg(colors.muted),
+                ));
+            }
+            spans.push(Span::raw(" "));
+            spans
+        } else {
+            vec![Span::styled(
+                "[/] Filter ",
+                Style::default().fg(colors.muted),
+            )]
+        };
+
         render_tab_bar(
             f,
             Rect::new(inner.x, inner.y, inner.width, 2),
-            &["Keys", "Metrics", "Tips & CLI"],
+            &tab_refs,
             self.help_tab as usize,
-            Vec::new(),
+            right_controls,
             colors,
         );
 
-        let uni = use_unicode();
         let key_st = Style::default()
             .fg(colors.accent)
             .add_modifier(Modifier::BOLD);
@@ -7743,116 +8440,186 @@ impl BlipTuiApp {
         let head_st = Style::default()
             .fg(colors.white)
             .add_modifier(Modifier::BOLD);
+        let hi_st = if self.no_color {
+            Style::default()
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::UNDERLINED)
+        } else {
+            Style::default()
+                .fg(colors.warn)
+                .add_modifier(Modifier::BOLD)
+        };
 
-        let content_lines: Vec<Line<'static>> = match self.help_tab {
+        let pad_spans =
+            |text: &str, pos: &[usize], base: Style, width: usize| -> Vec<Span<'static>> {
+                let disp = to_ascii(text);
+                let len = disp.chars().count();
+                let mut out = highlight_matched_spans(&disp, pos, base, hi_st);
+                if len < width {
+                    out.push(Span::raw(" ".repeat(width - len)));
+                }
+                out
+            };
+
+        let filter_specs =
+            |specs: &'static [HelpRowSpec]| -> Vec<(&'static HelpRowSpec, Vec<usize>, Vec<usize>)> {
+                specs
+                    .iter()
+                    .filter_map(|s| {
+                        match_help_row(q, s.col1, s.col2, s.keywords).map(|(p1, p2)| (s, p1, p2))
+                    })
+                    .collect()
+            };
+
+        let mut content_lines: Vec<Line<'static>> = match self.help_tab {
             0 => {
-                let pair = |lk: &str, ld: &str, rk: &str, rd: &str| -> Line<'static> {
-                    Line::from(vec![
-                        Span::styled(format!("  {lk:<6}"), key_st),
-                        Span::styled(format!("{ld:<27}"), desc_st),
-                        Span::raw("    "),
-                        Span::styled(format!("{rk:<12}"), key_st),
-                        Span::styled(rd.to_string(), desc_st),
-                    ])
-                };
-                vec![
-                    Line::from(vec![
-                        Span::styled("  TESTS & VIEW", head_st),
-                        Span::raw("                         "),
-                        Span::styled("HISTORY & ACTIONS", head_st),
-                    ]),
-                    pair("R", "Run speed test", "↑ / ↓", "Select run"),
-                    pair("B", "Bufferbloat soak test", "Enter", "Open run details"),
-                    pair(
-                        "S",
-                        "Cycle duration (4/8/12s)",
-                        "o / O",
-                        "Sort / reverse column",
-                    ),
-                    pair(
-                        "G",
-                        "Server picker (RTT/pin/add)",
-                        "f / / / ^F",
-                        "Filter history",
-                    ),
-                    pair("T", "Header (Health/Lat/Speed)", "N", "Add / edit run note"),
-                    pair("C", "Cycle color theme", "E", "Export preview modal"),
-                    pair("Y", "Glyphs (Uni/Nerd/ASCII)", "D", "Delete run (confirm)"),
-                    pair(
-                        "W",
-                        "Weight (Crisp/Soft/Light)",
-                        "?",
-                        "Open / close this help",
-                    ),
-                    pair("M", "Units (Mbps / Auto)", "Q", "Quit blip"),
-                    pair("P", "Toggle Privacy Mode", "", ""),
-                    pair("U", "Check for updates", "", ""),
-                    pair("Esc", "Cancel running test", "", ""),
-                    Line::from(""),
-                    Line::from(Span::styled("  FILTER SYNTAX", head_st)),
-                    Line::from(vec![
-                        Span::styled("  text       ", key_st),
+                let mut lines: Vec<Line<'static>> = Vec::new();
+                let left_m = filter_specs(HELP_LEFT_KEYS);
+                let right_m = filter_specs(HELP_RIGHT_KEYS);
+                if !left_m.is_empty() || !right_m.is_empty() {
+                    lines.push(Line::from(vec![
                         Span::styled(
-                            "Instant search across id, date, ISP, loc, server, edge, score, note",
-                            muted_st,
+                            "  TESTS & VIEW",
+                            if left_m.is_empty() { muted_st } else { head_st },
                         ),
-                    ]),
-                    Line::from(vec![
-                        Span::styled("  #168       ", key_st),
+                        Span::raw("                            "),
                         Span::styled(
-                            "Jump/filter by run ID (exact floated first, then contains)",
-                            muted_st,
+                            "HISTORY & ACTIONS",
+                            if right_m.is_empty() {
+                                muted_st
+                            } else {
+                                head_st
+                            },
                         ),
-                    ]),
-                    Line::from(vec![
-                        Span::styled("  @col:val   ", key_st),
-                        Span::styled(
-                            "Scoped filter (Tab autocompletes; @note:* lists all noted runs)",
+                    ]));
+                    let row_n = left_m.len().max(right_m.len());
+                    for i in 0..row_n {
+                        let mut spans = vec![Span::raw("  ")];
+                        if let Some((ls, lp1, lp2)) = left_m.get(i) {
+                            spans.extend(pad_spans(ls.col1, lp1, key_st, 6));
+                            spans.extend(pad_spans(ls.col2, lp2, desc_st, 31));
+                        } else {
+                            spans.push(Span::raw(" ".repeat(37)));
+                        }
+                        spans.push(Span::raw("   "));
+                        if let Some((rs, rp1, rp2)) = right_m.get(i) {
+                            spans.extend(pad_spans(rs.col1, rp1, key_st, 12));
+                            spans.extend(highlight_matched_spans(
+                                &to_ascii(rs.col2),
+                                rp2,
+                                desc_st,
+                                hi_st,
+                            ));
+                        }
+                        lines.push(Line::from(spans));
+                    }
+                }
+
+                let modal_m = filter_specs(HELP_MODAL_KEYS);
+                if !modal_m.is_empty() {
+                    if !lines.is_empty() {
+                        lines.push(Line::from(""));
+                    }
+                    lines.push(Line::from(Span::styled(
+                        "  MODAL & SERVE SHORTCUTS",
+                        head_st,
+                    )));
+                    for (ms, mp1, mp2) in modal_m {
+                        let mut spans = vec![Span::raw("  ")];
+                        spans.extend(pad_spans(
+                            ms.col1,
+                            &mp1,
+                            Style::default().fg(colors.down),
+                            16,
+                        ));
+                        spans.extend(highlight_matched_spans(
+                            &to_ascii(ms.col2),
+                            &mp2,
                             muted_st,
-                        ),
-                    ]),
-                    Line::from(vec![
-                        Span::styled("  fields     ", Style::default().fg(colors.warn)),
-                        Span::styled(
-                            "id date ping jitter down up mb bloat p95 loss score hint",
-                            muted_st,
-                        ),
-                    ]),
-                    Line::from(vec![
-                        Span::raw("             "),
-                        Span::styled("isp loc server edge iface vpn note", muted_st),
-                    ]),
-                ]
+                            hi_st,
+                        ));
+                        lines.push(Line::from(spans));
+                    }
+                }
+
+                let filt_m = filter_specs(HELP_FILTER_ROWS);
+                if !filt_m.is_empty() {
+                    if !lines.is_empty() {
+                        lines.push(Line::from(""));
+                    }
+                    lines.push(Line::from(Span::styled("  FILTER SYNTAX", head_st)));
+                    for (fs, fp1, fp2) in filt_m {
+                        let c1_st = if fs.col1 == "fields" {
+                            Style::default().fg(colors.warn)
+                        } else {
+                            key_st
+                        };
+                        if fs.col1 == "fields" {
+                            const SPLIT_AT: usize = 61;
+                            let line1 = &fs.col2[..SPLIT_AT];
+                            let line2 = &fs.col2[SPLIT_AT + 1..];
+                            let pos1: Vec<usize> =
+                                fp2.iter().copied().filter(|&i| i < SPLIT_AT).collect();
+                            let pos2: Vec<usize> = fp2
+                                .iter()
+                                .copied()
+                                .filter(|&i| i > SPLIT_AT)
+                                .map(|i| i - (SPLIT_AT + 1))
+                                .collect();
+                            let mut s1 = vec![Span::raw("  ")];
+                            s1.extend(pad_spans(fs.col1, &fp1, c1_st, 11));
+                            s1.extend(highlight_matched_spans(line1, &pos1, muted_st, hi_st));
+                            lines.push(Line::from(s1));
+                            let mut s2 = vec![Span::raw("             ")];
+                            s2.extend(highlight_matched_spans(line2, &pos2, muted_st, hi_st));
+                            lines.push(Line::from(s2));
+                        } else {
+                            let mut spans = vec![Span::raw("  ")];
+                            spans.extend(pad_spans(fs.col1, &fp1, c1_st, 11));
+                            spans.extend(highlight_matched_spans(
+                                &to_ascii(fs.col2),
+                                &fp2,
+                                muted_st,
+                                hi_st,
+                            ));
+                            lines.push(Line::from(spans));
+                        }
+                    }
+                }
+                lines
             }
             1 => {
-                let pill = |txt: &str,
-                            fg: ratatui::style::Color,
-                            bg: ratatui::style::Color|
-                 -> Span<'static> {
-                    if self.no_color {
-                        Span::styled(
-                            txt.to_string(),
-                            Style::default().add_modifier(Modifier::BOLD),
-                        )
-                    } else {
-                        Span::styled(
-                            txt.to_string(),
-                            Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
-                        )
-                    }
-                };
-                let term = |name: &'static str, desc: &'static str| -> Line<'static> {
-                    Line::from(vec![
-                        Span::styled(format!("  {name:<16}"), head_st),
-                        Span::styled(to_ascii(desc), muted_st),
-                    ])
-                };
-                vec![
-                    Line::from(Span::styled(
+                let mut lines: Vec<Line<'static>> = Vec::new();
+                let show_pills = !filtering
+                    || match_help_row(
+                        q,
+                        "BLIP SCORE",
+                        "Added latency under load A+ A B C D F",
+                        "grade score rating bloat bufferbloat",
+                    )
+                    .is_some();
+                if show_pills {
+                    let pill = |txt: &str,
+                                fg: ratatui::style::Color,
+                                bg: ratatui::style::Color|
+                     -> Span<'static> {
+                        if self.no_color {
+                            Span::styled(
+                                txt.to_string(),
+                                Style::default().add_modifier(Modifier::BOLD),
+                            )
+                        } else {
+                            Span::styled(
+                                txt.to_string(),
+                                Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
+                            )
+                        }
+                    };
+                    lines.push(Line::from(Span::styled(
                         "  BLIP SCORE  (Added latency under load · A+ best, F worst)",
                         head_st,
-                    )),
-                    Line::from(vec![
+                    )));
+                    lines.push(Line::from(vec![
                         Span::raw("  "),
                         pill(
                             if uni { " ★ A+ " } else { " * A+ " },
@@ -7890,102 +8657,155 @@ impl BlipTuiApp {
                             ratatui::style::Color::Indexed(235),
                         ),
                         Span::styled(" >=400", muted_st),
-                    ]),
-                    Line::from(""),
-                    term(
-                        "Idle Ping",
-                        "Median RTT (ms) when quiet. Lower = snappier calls & gaming.",
-                    ),
-                    term(
-                        "Bufferbloat +Δ",
-                        "Loaded Latency minus Idle Ping; lag added when link is busy.",
-                    ),
-                    term(
-                        "Jitter",
-                        "Bounce between consecutive pings. High = choppy voice/video.",
-                    ),
-                    term(
-                        "Packet Loss",
-                        "% of probes lost (UDP STUN, ICMP/HTTP fallback). Causes freezes.",
-                    ),
-                    term(
-                        "p95 (95th %ile)",
-                        "Linear-interpolated loaded ping; catches tail spikes.",
-                    ),
-                    term(
-                        "Hint (Local?)",
-                        "LAN gateway probe separates router/Wi-Fi lag vs ISP queue.",
-                    ),
-                    Line::from(""),
-                    Line::from(Span::styled("  SUITABILITY THRESHOLDS", head_st)),
-                    term("Web / 4K", ">=25 Mbps down, <=1% loss."),
-                    term(
-                        "Calls",
-                        ">=5/3 Mbps, idle <150, bloat <60, jit <25, loss <1%.",
-                    ),
-                    term(
-                        "Gaming",
-                        ">=5/1 Mbps, idle <50, bloat <30, p95 <60, jit <15, 0%.",
-                    ),
-                    term(
-                        "SSH / RDP",
-                        "Idle <100, bloat <30, p95 <60, jit <20, loss <0.5%.",
-                    ),
-                ]
+                    ]));
+                }
+
+                let met_m = filter_specs(HELP_METRIC_ROWS);
+                if !met_m.is_empty() {
+                    if !lines.is_empty() {
+                        lines.push(Line::from(""));
+                    }
+                    for (ms, mp1, mp2) in met_m {
+                        let mut spans = vec![Span::raw("  ")];
+                        spans.extend(pad_spans(ms.col1, &mp1, head_st, 17));
+                        spans.extend(highlight_matched_spans(
+                            &to_ascii(ms.col2),
+                            &mp2,
+                            muted_st,
+                            hi_st,
+                        ));
+                        lines.push(Line::from(spans));
+                    }
+                }
+
+                let suit_m = filter_specs(HELP_SUITABILITY_ROWS);
+                if !suit_m.is_empty() {
+                    if !lines.is_empty() {
+                        lines.push(Line::from(""));
+                    }
+                    lines.push(Line::from(Span::styled(
+                        "  SUITABILITY THRESHOLDS",
+                        head_st,
+                    )));
+                    for (ss, sp1, sp2) in suit_m {
+                        let mut spans = vec![Span::raw("  ")];
+                        spans.extend(pad_spans(ss.col1, &sp1, head_st, 17));
+                        spans.extend(highlight_matched_spans(
+                            &to_ascii(ss.col2),
+                            &sp2,
+                            muted_st,
+                            hi_st,
+                        ));
+                        lines.push(Line::from(spans));
+                    }
+                }
+                lines
             }
             _ => {
-                let row = |k: &'static str, v: &'static str| -> Line<'static> {
-                    Line::from(vec![
-                        Span::styled(format!("  {k:<18}"), key_st),
-                        Span::styled(to_ascii(v), muted_st),
-                    ])
-                };
-                vec![
-                    Line::from(Span::styled("  POOR GRADE (C / D / F) — WHAT TO DO", head_st)),
-                    Line::from(Span::styled(
-                        "  1. Open Details [Enter] on a [B] bloat run and check Hint:",
-                        muted_st,
-                    )),
-                    Line::from(Span::styled(
-                        "     'Local' = your router/Wi-Fi is lagging  ·  'Upstream' = your modem/ISP.",
-                        muted_st,
-                    )),
-                    Line::from(Span::styled(
-                        "  2. Plug in an Ethernet cable and retest to rule out Wi-Fi lag.",
-                        muted_st,
-                    )),
-                    Line::from(Span::styled(
-                        "  3. Restart your router/modem, then enable SQM (CAKE / fq_codel) if available.",
-                        muted_st,
-                    )),
-                    Line::from(""),
-                    Line::from(Span::styled("  CLI EQUIVALENTS", head_st)),
-                    row("blip --bufferbloat", "Full bloat soak + gateway diagnosis (add --plan DOWN/UP)"),
-                    row("blip --fastest", "Geo-aware lowest-RTT verified server (opt-in --include-community)"),
-                    row("blip --list-servers", "List servers (--trusted-only, --ping, --server-add/--pin)"),
-                    row("blip --download-only", "Skip upload phase (auto on static HTTP without --up-url)"),
-                    row("blip --serve", "Built-in server (port 5210, auto code; --lan, --port, --no-auth)"),
-                    row("blip --note TEXT", "Attach note to run (alias --comment); --edit-note ID updates/clears"),
-                    row("blip --history", "Print history table (--json, --privacy, --db <path>)"),
-                    row("blip --ca-cert", "Trust custom PEM CA bundle (OS CAs trusted by default)"),
-                    row("blip --doctor", "Check TLS, DNS, endpoints, SQLite, config & cache"),
-                    row("blip --explain", "Print glossary & formulas in terminal"),
-                    Line::from(""),
-                    Line::from(Span::styled("  PRIVACY MODE ([P])", head_st)),
-                    row("TUI / Details", "Visual mask using block glyphs (****** in ASCII mode)"),
-                    row("JSON / --json", "null for redacted PII; keeps media type (e.g. Wi-Fi)"),
-                    row("CSV / --csv", "Blank cells for redacted PII; keeps media type"),
-                    row("Markdown / CLI", "`******` in Markdown, ****** in pretty CLI text"),
-                    row("Run notes", "User-written notes stay visible in Privacy Mode for screenshots"),
-                    Line::from(""),
-                    Line::from(vec![
+                let mut lines: Vec<Line<'static>> = Vec::new();
+                let tr_m: Vec<(&str, Vec<usize>)> = HELP_TROUBLESHOOT_STEPS
+                    .iter()
+                    .filter_map(|&(txt, kw)| {
+                        match_help_row(q, "", txt, kw).map(|(_, p2)| (txt, p2))
+                    })
+                    .collect();
+                if !tr_m.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        "  POOR GRADE (C / D / F) — WHAT TO DO",
+                        head_st,
+                    )));
+                    for (txt, p2) in tr_m {
+                        let mut spans = vec![Span::raw("  ")];
+                        spans.extend(highlight_matched_spans(
+                            &to_ascii(txt),
+                            &p2,
+                            muted_st,
+                            hi_st,
+                        ));
+                        lines.push(Line::from(spans));
+                    }
+                }
+
+                let cli_m = filter_specs(HELP_CLI_ROWS);
+                if !cli_m.is_empty() {
+                    if !lines.is_empty() {
+                        lines.push(Line::from(""));
+                    }
+                    lines.push(Line::from(Span::styled("  CLI EQUIVALENTS", head_st)));
+                    for (cs, cp1, cp2) in cli_m {
+                        let mut spans = vec![Span::raw("  ")];
+                        spans.extend(pad_spans(cs.col1, &cp1, key_st, 22));
+                        spans.extend(highlight_matched_spans(
+                            &to_ascii(cs.col2),
+                            &cp2,
+                            muted_st,
+                            hi_st,
+                        ));
+                        lines.push(Line::from(spans));
+                    }
+                }
+
+                let priv_m = filter_specs(HELP_PRIVACY_ROWS);
+                if !priv_m.is_empty() {
+                    if !lines.is_empty() {
+                        lines.push(Line::from(""));
+                    }
+                    lines.push(Line::from(Span::styled(
+                        "  MULTI-INSTANCE & PRIVACY ([P])",
+                        head_st,
+                    )));
+                    for (ps, pp1, pp2) in priv_m {
+                        let mut spans = vec![Span::raw("  ")];
+                        spans.extend(pad_spans(ps.col1, &pp1, key_st, 22));
+                        spans.extend(highlight_matched_spans(
+                            &to_ascii(ps.col2),
+                            &pp2,
+                            muted_st,
+                            hi_st,
+                        ));
+                        lines.push(Line::from(spans));
+                    }
+                }
+
+                if !filtering {
+                    lines.push(Line::from(""));
+                    lines.push(Line::from(vec![
                         Span::styled("  Docs: ", muted_st),
                         Span::styled("docs/methodology.md", Style::default().fg(colors.accent)),
                         Span::styled("   ·   by picogeeks", muted_st),
-                    ]),
-                ]
+                    ]));
+                }
+                lines
             }
         };
+
+        if filtering && content_lines.is_empty() {
+            let tab_names = ["Keys", "Metrics", "Tips & CLI"];
+            let active_name = tab_names[self.help_tab as usize];
+            let other_hits: Vec<String> = (0..3)
+                .filter(|&i| i != self.help_tab as usize && tab_counts[i] > 0)
+                .map(|i| format!("{} ({})", tab_names[i], tab_counts[i]))
+                .collect();
+            content_lines.push(Line::from(""));
+            content_lines.push(Line::from(Span::styled(
+                format!("  No matches for \"{q}\" in {active_name}."),
+                Style::default().fg(colors.warn),
+            )));
+            if !other_hits.is_empty() {
+                content_lines.push(Line::from(Span::styled(
+                    format!(
+                        "  Matches found in: {}  ·  press Tab to switch tabs, or Esc to clear.",
+                        other_hits.join(", ")
+                    ),
+                    muted_st,
+                )));
+            } else {
+                content_lines.push(Line::from(Span::styled(
+                    "  Try another word (e.g. copy, bloat, rtt, serve, note, raw, cert) or press Esc to clear.",
+                    muted_st,
+                )));
+            }
+        }
 
         let body_h = inner.height.saturating_sub(4) as usize;
         let total_lines = content_lines.len();
@@ -8012,9 +8832,16 @@ impl BlipTuiApp {
             total_lines,
             colors,
         );
+        let footer_txt = if self.help_searching {
+            "Type to filter tab   Tab Switch tab   ↑/↓ Scroll   Enter Lock   Ctrl+U Clear   Esc Cancel"
+        } else if filtering {
+            "/ Edit filter   Tab / 1-3 Switch tab   ↑/↓ Scroll   Esc Clear filter"
+        } else {
+            "Tab / 1-3 Switch   / Filter   ↑/↓ Scroll   Esc / ? Close"
+        };
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                to_ascii("Tab / 1-3 Switch   ↑/↓ Scroll   Esc / Enter / ? Close"),
+                to_ascii(footer_txt),
                 Style::default().fg(colors.muted),
             )))
             .centered(),

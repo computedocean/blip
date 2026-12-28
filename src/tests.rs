@@ -6421,3 +6421,67 @@ fn test_export_rendered_markdown_preview_and_column_fitting() {
         .join("\n");
     assert!(wide_text.contains("Fiber baseline"));
 }
+
+#[test]
+fn test_help_modal_tab_scoped_fuzzy_search() {
+    use crate::tui::{help_tab_match_counts, match_help_row};
+
+    // "copy" matches Keys rows (Export, Note, Update) with 0 false-positive Tips hits
+    let [k_copy, m_copy, t_copy] = help_tab_match_counts("copy");
+    assert!(
+        k_copy >= 4,
+        "expected >=4 Keys matches for copy, got {k_copy}"
+    );
+    assert_eq!(m_copy, 0);
+    assert_eq!(t_copy, 0);
+
+    // "blt" (fuzzy subsequence -> bloat/Bufferbloat) matches across Keys, Metrics, and Tips & CLI
+    // without falsely jumping across unrelated words ("stability", "probes lost", "troubleshoot").
+    let [k_blt, m_blt, t_blt] = help_tab_match_counts("blt");
+    assert!(
+        k_blt >= 3,
+        "expected >=3 Keys matches (B, @col:val, fields) for blt, got {k_blt}"
+    );
+    assert!(m_blt >= 2);
+    assert_eq!(t_blt, 2);
+    assert!(match_help_row(
+        "blt",
+        "B",
+        "Bufferbloat soak test",
+        "bloat gateway loaded latency soak"
+    )
+    .is_some());
+    assert!(match_help_row(
+        "blt",
+        "Jitter",
+        "Bounce between pings.",
+        "stability variance"
+    )
+    .is_none());
+    assert!(match_help_row(
+        "note",
+        "[G] Servers",
+        "/ Filter  o/O RTT  F Fastest  */P Pin  V Trusted  A/E/D Custom  ^R Refresh",
+        "server picker sort rtt pin favorite custom registry"
+    )
+    .is_none());
+
+    // "ca cert" matches Tips & CLI (--ca-cert) cleanly
+    let [k_ca, m_ca, t_ca] = help_tab_match_counts("ca cert");
+    assert_eq!(k_ca, 0);
+    assert_eq!(m_ca, 0);
+    assert_eq!(t_ca, 1);
+
+    // "speed range" matches Metrics cleanly
+    let [_, m_rng, _] = help_tab_match_counts("speed range");
+    assert_eq!(m_rng, 1);
+
+    // Highlight positions match exact character offsets
+    let (p1, p2) =
+        match_help_row("copy", "[N] Note", "Ctrl+Y Copy  Enter Save", "clipboard").unwrap();
+    assert!(p1.is_empty());
+    assert_eq!(p2, vec![7, 8, 9, 10]);
+
+    // Gibberish returns 0 across all tabs
+    assert_eq!(help_tab_match_counts("qzxzq"), [0, 0, 0]);
+}
