@@ -1471,8 +1471,8 @@ const HELP_LEFT_KEYS: &[HelpRowSpec] = &[
     },
     HelpRowSpec {
         col1: "W",
-        col2: "Weight (Crisp/Soft/Light)",
-        keywords: "font contrast bold",
+        col2: "Font weight (Crisp/Soft/Light)",
+        keywords: "weight contrast bold",
     },
     HelpRowSpec {
         col1: "M",
@@ -8482,7 +8482,7 @@ impl BlipTuiApp {
                             "  TESTS & VIEW",
                             if left_m.is_empty() { muted_st } else { head_st },
                         ),
-                        Span::raw("                         "),
+                        Span::raw("                            "),
                         Span::styled(
                             "HISTORY & ACTIONS",
                             if right_m.is_empty() {
@@ -8497,9 +8497,9 @@ impl BlipTuiApp {
                         let mut spans = vec![Span::raw("  ")];
                         if let Some((ls, lp1, lp2)) = left_m.get(i) {
                             spans.extend(pad_spans(ls.col1, lp1, key_st, 6));
-                            spans.extend(pad_spans(ls.col2, lp2, desc_st, 28));
+                            spans.extend(pad_spans(ls.col2, lp2, desc_st, 31));
                         } else {
-                            spans.push(Span::raw(" ".repeat(34)));
+                            spans.push(Span::raw(" ".repeat(37)));
                         }
                         spans.push(Span::raw("   "));
                         if let Some((rs, rp1, rp2)) = right_m.get(i) {
