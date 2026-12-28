@@ -2,17 +2,17 @@
 
 All notable changes to `blip` — including pre-releases — are documented in this file.
 
-## [Unreleased]
+## [v0.12.0] - 2026-12-29
 
 ### Highlights
 - **Built-in `blip --serve` mode:** Run your own speed-test server for LAN, homelab, and Tailscale tests with a live TUI monitor or headless CLI.
-- **Overhauled `[G]` Server Picker & verified registry:** Signed global server list, live RTT sorting, `Link` capacity tiers, favorites, and custom servers.
+- **Spotlight universal search (`Ctrl+K` / `Ctrl+P` / `Ctrl+/`):** Floating command palette to jump straight to any action, server, history run, Help entry, or setting (including live background preview across all 10 color themes).
+- **Overhauled `[G]` Server Picker & signed registry:** Ed25519-verified global server list, live RTT sorting, `Link` capacity tiers, pinned favorites, and custom servers.
 - **Run notes (`[N]` / `--note`):** Annotate runs with mid-line editing, `Ctrl+Y` copy, search, and export parity.
 - **Dual-stack Public IPv4 & IPv6:** Automatic IPv4 and IPv6 detection with full Privacy Mode redaction.
 - **Redesigned header & richer run metrics:** `LINK HEALTH` / sticky `LIVE QUALITY` panel, steady-state min-max speed ranges, and per-direction stream counts.
 - **Multi-instance auto-refresh:** Open TUI sessions automatically sync when another `blip` window or CLI run updates history.
 - **Corporate TLS support:** Native OS CA trust store plus `--ca-cert` for private PEM bundles.
-- **Spotlight universal search (`Ctrl+K` / `Ctrl+P` / `Ctrl+/`):** Floating command palette to jump straight to any action, server, history run, Help entry, or setting (including live background preview across all 10 color themes).
 - **Friendly `[U]` release notes, Rendered Markdown export & `[?]` tab filter:** Clean Highlights view in `[U]` with `[D]` Details toggle, visual rendered tables on the `[E]` Export Markdown tab with `[R]` Raw toggle, and `/` in-place fuzzy filtering in the refreshed `[?]` Help & Guide modal.
 - **Contributor shout-out:** Thanks `@vinzify` for fixing unsaved note handling on SQLite errors or deleted runs (#69)!
 

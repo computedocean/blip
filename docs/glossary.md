@@ -22,6 +22,8 @@ For the exact mathematical formulas and algorithms `blip` runs, see [`docs/metho
   If you sort 100 latency samples from fastest to slowest, **`p95`** is the 95th value — showing how bad real lag spikes feel while ignoring a single freak outlier. If `p95` is dramatically higher than the median, `blip` flags a **tail spike** (intermittent stutters).
 - **Trimmed Mean:**
   An average taken after dropping the highest and lowest extreme samples (e.g., top and bottom 10%). `blip` uses a 10% trimmed mean on download throughput so momentary OS pauses or bursts don't skew your result.
+- **Speed Range (`min–max` Steady Bounds):**
+  The lowest and highest throughput across post-warmup `500 ms` steady-state windows (`down_min_mbps`–`down_max_mbps`, `up_min_mbps`–`up_max_mbps`). Excludes TCP slow-start warmup so a tight range proves a stable link while a wide range exposes Wi-Fi interference or congestion.
 
 ---
 
@@ -96,6 +98,8 @@ For the exact mathematical formulas and algorithms `blip` runs, see [`docs/metho
   An automated HTTP `POST` notification sent to another service (Discord, Slack, ntfy, Gotify, PagerDuty) when an event occurs (such as a speed drop or outage).
 - **SSRF (Server-Side Request Forgery):**
   A security vulnerability where an application is tricked into sending HTTP requests to unintended internal addresses (like `169.254.169.254` cloud metadata or private admin panels). `blip` enforces DNS-level Anti-SSRF protection and HTTPS-only standard port checks across remote `verified` and `community` server catalogs (blocking loopback, RFC 1918, CGNAT, link-local, and IPv6 ULA targets), while keeping explicit user-defined `custom` endpoints unrestricted for private LAN/homelab testing.
+- **Ed25519 Signed Server Registry:**
+  `blip`'s curated global server list (`docs/registry/servers.json`) is health-checked daily in CI and cryptographically signed with Ed25519 (`servers.json.sig`). The `blip` binary verifies that signature offline using a pinned public key via `ring` before trusting any remote or cached registry update.
 - **SemVer (Semantic Versioning — `MAJOR.MINOR.PATCH`):**
   Versioning convention where `PATCH` (`0.10.1`) is backwards-compatible bug fixes, `MINOR` (`0.11.0`) adds backwards-compatible features, and `MAJOR` (`1.0.0` → `2.0.0`) signals breaking changes to CLI flags or JSON schemas.
 - **SBOM & SLSA:**

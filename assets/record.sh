@@ -1,23 +1,25 @@
 #!/usr/bin/env bash
-# Regenerate the README demo GIFs and hero PNG with VHS (https://github.com/charmbracelet/vhs).
+# Regenerate all v0.12.0 README demo GIFs and hero PNG with VHS (https://github.com/charmbracelet/vhs).
 #
 #   ./assets/record.sh
 #
-# Requires: vhs, ttyd, ffmpeg, cargo, python3.
-# The TUI recording uses a throwaway seeded DB (assets/demo.db) so your real
-# ~/.blip/history.db is never touched.
+# Requires: vhs, ttyd, ffmpeg, tmux, gifsicle (optional), cargo, python3.
+# All recordings use a throwaway seeded DB (assets/demo.db) and --privacy (or loopback --serve)
+# so your real ~/.blip/history.db and real ISP/IP are never touched or exposed.
 
 set -euo pipefail
 
 usage() {
     cat <<'USAGE'
-Usage: ./assets/record.sh
+Usage: ./assets/record.sh [tape...]
 
-Builds the release binary, seeds assets/demo.db, and re-records all README demo GIFs
-and assets/demo-tui.png with VHS. Takes no arguments.
+Builds the release binary, re-seeds assets/demo.db cleanly before each tape, and
+records the README demo GIFs and assets/demo-tui.png with VHS.
+Pass optional tape names (e.g. demo-spotlight) to record only specific tapes.
 USAGE
 }
 
+TAPES=()
 for arg in "$@"; do
     case "$arg" in
         -h|--help)
@@ -25,17 +27,14 @@ for arg in "$@"; do
             exit 0
             ;;
         *)
-            echo "record.sh: unexpected argument '$arg'" >&2
-            usage >&2
-            exit 2
+            TAPES+=("$arg")
             ;;
     esac
 done
 
 cd "$(dirname "$0")/.."
 
-# Include user-local tool installs (e.g. ~/.local/bin, ~/go/bin) when available.
-export PATH="$HOME/.local/bin:$HOME/go/bin:$PATH"
+export PATH="$HOME/.local/bin:$HOME/go/bin:/opt/homebrew/bin:$PATH"
 
 # Keep recordings deterministic: never read the developer's ~/.blip/config.json.
 DEMO_CONFIG_DIR="$(mktemp -d)"
@@ -47,27 +46,37 @@ if ! command -v vhs >/dev/null 2>&1; then
     exit 1
 fi
 
+if [ ${#TAPES[@]} -eq 0 ]; then
+    TAPES=(
+        demo-tui
+        demo-spotlight
+        demo-servers
+        demo-serve
+        demo-workflow
+        demo-cli
+    )
+fi
+
 echo "==> Building release binary"
 cargo build --release
 
-echo "==> Seeding assets/demo.db"
-python3 assets/seed_demo_db.py assets/demo.db
-
-echo "==> Recording assets/demo-tui.gif + assets/demo-tui.png"
-vhs assets/demo-tui.tape
-
-echo "==> Recording assets/demo-cli.gif"
-vhs assets/demo-cli.tape
-
-echo "==> Recording assets/demo-formats.gif"
-vhs assets/demo-formats.tape
+RECORDED_GIFS=()
+for name in "${TAPES[@]}"; do
+    tape="assets/${name%.tape}.tape"
+    gif="assets/${name%.tape}.gif"
+    echo "==> Re-seeding assets/demo.db for ${tape}"
+    python3 assets/seed_demo_db.py assets/demo.db
+    echo "==> Recording ${gif}"
+    vhs "$tape"
+    RECORDED_GIFS+=("$gif")
+done
 
 if command -v gifsicle >/dev/null 2>&1; then
     echo "==> Optimizing GIFs with gifsicle"
-    for f in assets/demo-tui.gif assets/demo-cli.gif assets/demo-formats.gif; do
-        gifsicle -O3 --lossy=20 --colors 128 "$f" -o "${f}.opt" && mv "${f}.opt" "$f"
+    for f in "${RECORDED_GIFS[@]}"; do
+        gifsicle -O3 --lossy=25 --colors 128 "$f" -o "${f}.opt" && mv "${f}.opt" "$f"
     done
 fi
 
 echo "==> Done"
-ls -lh assets/demo-tui.gif assets/demo-tui.png assets/demo-cli.gif assets/demo-formats.gif
+ls -lh "${RECORDED_GIFS[@]}" assets/demo-tui.png 2>/dev/null || ls -lh "${RECORDED_GIFS[@]}"

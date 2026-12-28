@@ -13,26 +13,26 @@ This document provides a high-level map of the `blip` codebase so contributors c
               src/main.rs
         (config resolution & mode dispatch)
                      │
-        ┌────────────┴────────────┐
-        ▼                         ▼
-   Interactive TUI            Headless CLI
-    (src/tui.rs)              (src/cli.rs)
-        │                         │
-        └────────────┬────────────┘
-                     ▼
-          SpeedTestRunner (src/engine.rs)
-    [background threads + Arc<Mutex<RunnerState>>]
-       │             │             │
-       ▼             ▼             ▼
-  src/servers.rs  src/bufferbloat.rs  src/history.rs
-  (node catalog)  (scoring & ratings) (SQLite ~/.blip/history.db)
+        ┌──────────────────┼──────────────────┐
+        ▼                  ▼                  ▼
+   Interactive TUI    Headless CLI     Self-Hosted Server
+    (src/tui.rs)      (src/cli.rs)       (src/serve.rs)
+        │                  │
+        └────────┬─────────┘
+                 ▼
+      SpeedTestRunner (src/engine.rs)
+[background threads + Arc<Mutex<RunnerState>>]
+   │             │             │
+   ▼             ▼             ▼
+src/servers.rs  src/bufferbloat.rs  src/history.rs
+(signed catalog) (scoring & ratings) (SQLite ~/.blip/history.db)
 ```
 
 ---
 
 ## Design Principles & Constraints
 
-- **Self-contained binary:** Zero runtime system library dependencies beyond libc/OS primitives. TLS uses `rustls` + `webpki-roots` (no OpenSSL), and SQLite is compiled in via `rusqlite` (`bundled`).
+- **Self-contained binary:** Zero runtime system library dependencies beyond libc/OS primitives. TLS uses `rustls` + native OS CA store (`rustls-native-certs`) + optional `--ca-cert` PEM bundle with `webpki-roots` fallback (no OpenSSL), and SQLite is compiled in via `rusqlite` (`bundled`).
 - **Non-blocking UI:** Every network call (speed test, metadata lookup, server catalog refresh, update check) runs on a background `std::thread::spawn` thread so the TUI event loop stays responsive at all times.
 - **Cross-platform:** All modules support **Linux**, **macOS**, and **Windows** (`x86_64` and `aarch64`/`arm64`).
 - **Privacy by default across every surface:** All PII masking logic is centralized in `src/constants.rs` and respected uniformly across TUI, pretty CLI, JSON, CSV, and Markdown exports.
@@ -45,13 +45,14 @@ This document provides a high-level map of the `blip` codebase so contributors c
 | :--- | :--- |
 | `src/main.rs` | CLI parsing (`clap`), `CLI > env > config > default` resolution, Unicode setup, and dispatch into TUI or CLI modes. |
 | `src/config.rs` | Loads `~/.blip/config.json` (`BLIP_CONFIG`) defensively; invalid/unknown keys become non-fatal warnings surfaced on `stderr` and in `--doctor`. |
-| `src/engine.rs` | Core `SpeedTestRunner`, adaptive multi-stream download/upload pipeline, Cloudflare/LibreSpeed/StaticHttp backends, ICMP/HTTP latency & packet loss, parallel loaded-latency & gateway probes, and OS interface/VPN detection. |
-| `src/servers.rs` | Built-in Cloudflare & Hetzner nodes, cached LibreSpeed catalog (`~/.blip/servers.json`), custom `config.json` servers, and ID/country resolution. |
+| `src/engine.rs` | Core `SpeedTestRunner`, adaptive multi-stream download/upload pipeline (up to 16 streams, Server-ACK OLS uploads, 500 ms steady-state speed ranges), Cloudflare/LibreSpeed/StaticHttp/Blip backends, UDP STUN + ICMP/HTTP latency & packet loss, dual-stack IPv4/IPv6 detection, parallel loaded-latency & gateway probes, and OS interface/VPN detection. |
+| `src/serve.rs` | Pure-Rust HTTP/1.1 keep-alive speed-test server (`blip --serve`) with constant-time token/pairing-code auth, connection/payload limits, interactive TUI monitor (grouped/raw scrollable log, sparklines, `[P]` masking), and headless `--cli`/`--json` NDJSON mode. |
+| `src/servers.rs` | Ed25519-signed verified server registry verification (`ring`), DNS-level Anti-SSRF checks, Cloudflare offline fallback, cached community LibreSpeed catalog (`~/.blip/servers.json`), pinned favorites, custom `config.json` servers, and geo-aware `--fastest` auto-picking. |
 | `src/bufferbloat.rs` | `blip Score` (`A+`–`F`), `p95` tail-spike detection, App Readiness ratings, local-vs-upstream gateway diagnosis, and `--explain` glossary text. |
-| `src/history.rs` | Thread-safe SQLite `HistoryStore` (`~/.blip/history.db`), idempotent schema migrations, and persisted TUI preferences. |
+| `src/history.rs` | Thread-safe SQLite `HistoryStore` (`~/.blip/history.db`), idempotent schema migrations (notes, IPv6, min-max ranges, stream counts), `PRAGMA data_version` multi-instance sync, and persisted TUI preferences. |
 | `src/export.rs` | CSV, JSON, and Markdown formatters, privacy redaction for exports, and atomic file writes (`.tmp` + rename). |
-| `src/tui.rs` | `BlipTuiApp` (`ratatui` + `crossterm`): main dashboard, sparklines, history browser/filter/sort, modals (Run Details, Export Preview, Server Picker, Update/Changelog, Help, Delete Confirm), and keyboard loop. |
-| `src/cli.rs` | Headless modes (`--cli`, `--simple`, `--csv`, `--json`, `--format`, `--bufferbloat`, `--history`, `--export`, `--list-servers`, `--changelog`, `--explain`, `--check-update`). |
+| `src/tui.rs` | `BlipTuiApp` (`ratatui` + `crossterm`): main dashboard (`LINK HEALTH` / `LIVE QUALITY` header), history browser/filter/sort, multi-instance auto-refresh, Spotlight universal search (`Ctrl+K`/`Ctrl+P`/`Ctrl+/` with live theme preview), modals (Run Details, Note Editor, Export Preview with rendered Markdown, Server Picker, Update/Changelog, in-place tab-filtered Help, Delete Confirm), and keyboard loop. |
+| `src/cli.rs` | Headless modes (`--cli`, `--simple`, `--csv`, `--json`, `--format`, `--bufferbloat`, `--download-only`, `--note`, `--edit-note`, `--history`, `--export`, `--list-servers`, `--fastest`, `--server-add/remove/pin`, `--ca-cert`, `--changelog`, `--explain`, `--check-update`). |
 | `src/doctor.rs` | `--doctor` diagnostics (terminal, TLS, DNS, endpoints, SQLite, config issues, update cache) with `--offline` support. |
 | `src/update.rs` | Non-intrusive GitHub Releases update checker, cached `~/.blip/update.json`, embedded `CHANGELOG.md` fallback, install-channel detection, and clipboard/browser helpers. |
 | `src/theme.rs` | 10 built-in 256-color palettes and `--no-color` / `NO_COLOR` fallback. |
@@ -62,6 +63,7 @@ This document provides a high-level map of the `blip` codebase so contributors c
 - `tests/cli_tests.rs` — End-to-end binary integration tests.
 - `scripts/verify_release.py` — Offline (and optional `--live`) end-to-end verifier covering update channels, changelog, and server switching.
 - `blip-bench/` — Self-contained 3-Stage Benchmark Suite (`stage1_synthetic.py`, `stage2_netem.py`, `stage3_field.py`) comparing `blip` against synthetic truth, Linux kernel `tc netem` + `iperf3`, and reference CLIs.
+- `registry/` & `docs/registry/` — Curated global trusted server registry sources (`sources.json`), daily health-check & Ed25519 signing docs, and checked-in signed fallback (`servers.json` + `.sig`).
 - `packaging/`, `npm/`, `install.sh`, `install.ps1` — Distribution manifests and installers.
 - `docs/` — Methodology (`methodology.md`), domain glossary (`glossary.md`), and release playbook (`RELEASING.md`).
 

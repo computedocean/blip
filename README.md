@@ -63,15 +63,27 @@ blip --cli
 
 ## Demo
 
-### CLI Mode
+### Spotlight Universal Search (`Ctrl+K`)
 
-![blip CLI mode demo](assets/demo-cli.gif)
+![blip Spotlight universal search demo](assets/demo-spotlight.gif)
 
-### Output Formats (`--simple`, `--csv`, `--json`)
+### Global 10G/25G Server Picker (`[G]`)
 
-![blip output formats demo](assets/demo-formats.gif)
+![blip Server Picker demo](assets/demo-servers.gif)
 
-> Recordings run in **Privacy Mode** (`--privacy`) with the **`default`** theme, so ISP, location, IPs, interface, VPN, and edge node are redacted. Regenerate them locally with [`./assets/record.sh`](assets/record.sh) (requires [VHS](https://github.com/charmbracelet/vhs)).
+### Self-Hosted `blip --serve` (Side-by-Side Client & Server)
+
+![blip --serve client-server demo](assets/demo-serve.gif)
+
+### Run Notes, Rendered Markdown Export & Tab-Filtered Help (`[N]` / `[E]` / `[?]`)
+
+![blip Notes, Export and Help workflow demo](assets/demo-workflow.gif)
+
+### Headless CLI & Output Formats (`--cli`, `--history --md`, `--simple`, `--json`)
+
+![blip CLI and output formats demo](assets/demo-cli.gif)
+
+> Internet-facing recordings run in **Privacy Mode** (`--privacy`), so ISP, location, IPs, interface, VPN, and edge node are redacted; `demo-serve.gif` runs strictly against `127.0.0.1:5210` loopback. Regenerate them locally with [`./assets/record.sh`](assets/record.sh) (requires [VHS](https://github.com/charmbracelet/vhs) and `tmux`).
 
 ---
 
@@ -81,8 +93,9 @@ blip --cli
 - **Real-time dashboard.** Live latency, download, and upload cards with inline throughput sparklines, eighth-block progress bars, a dedicated top-right `LINK HEALTH` / `LIVE QUALITY` panel (`[T]` cycles `Health` -> `Latency` -> `Speed`; switches to live loaded-latency sparkline, active streams, and transfer countdown during tests), steady-state min–max speed ranges, persisted per-direction stream counts in Run Details / CLI / exports, and a subtle status-line sweep.
 - **Bufferbloat & quality ratings.** `[B]` / `--bufferbloat` soak test with Waveform-aligned `blip Score` (`A+`–`F`), `p95` tail-spike alerts, `--plan` ≥75% saturation guard, local gateway diagnosis, and App Readiness (`Web/4K`, `Calls`, `Gaming`, `SSH/RDP`).
 - **Servers, signed registry & self-hosted `--serve`.** 35+ global verified 10G/25G/Anycast mirrors from an Ed25519-signed daily-checked registry (`[G]` Server Picker with live RTT, `Link` capacity, pinning, and custom servers), geo-aware `--fastest`, clean `download-only` static HTTP support, and built-in `blip --serve` for private LAN, Tailscale/VPN, or VPS client-server testing.
-- **Themes & display options.** 10 built-in themes (`default`, `catppuccin`, `dracula`, `tokyo-night`, `nord`, `rose-pine`, `kanagawa`, `gruvbox`, `solarized-dark`, `solarized-light`) via `--theme`, `BLIP_THEME`, `config.json`, or `[C]`, plus `[Y]` glyph modes, `[W]` text weight, and `[M]` speed units (`Mbps` / `Auto`).
-- **Browsable, annotated & private history.** Local SQLite storage with run notes (`[N]` / `--note` / `--edit-note`), sorting (`[o]`/`[O]`), filtering (`[f]`/`[/]`/`Ctrl+F`, including `@note:`), run details (`Enter`), delete confirmation (`[D]`), CSV/JSON/Markdown exports (`[E]`/`--export`), and Privacy Mode (`[P]`/`--privacy`).
+- **Spotlight universal search (`Ctrl+K` / `Ctrl+P` / `Ctrl+/`).** Floating command palette openable from the main TUI or modals to jump straight to any action, server, history run, Help entry, or setting — including live background preview across all 10 color themes and stay-open chaining for configuration tweaks.
+- **Themes & display options.** 10 built-in themes (`default`, `catppuccin`, `dracula`, `tokyo-night`, `nord`, `rose-pine`, `kanagawa`, `gruvbox`, `solarized-dark`, `solarized-light`) via `--theme`, `BLIP_THEME`, `config.json`, `[C]`, or Spotlight, plus `[Y]` glyph modes, `[W]` font weight, and `[M]` speed units (`Mbps` / `Auto`).
+- **Browsable, annotated & synced history.** Local SQLite storage with automatic multi-instance refresh (`PRAGMA data_version`), run notes (`[N]` / `--note` / `--edit-note` with `Ctrl+Y` copy), sorting (`[o]`/`[O]`), filtering (`[f]`/`[/]`/`Ctrl+F`, including `@note:`), run details (`Enter`), delete confirmation (`[D]`), CSV/JSON/rendered Markdown exports (`[E]`/`--export`), in-place tab-filtered `[?]` Help, and Privacy Mode (`[P]`/`--privacy`).
 - **Connection awareness.** Reports ISP and ASN, location, dual-stack public IPv4/IPv6 and LAN IP, edge node, TLS version, physical interface, and active VPN (skipping external lookups offline on local/LAN/VPN `blip --serve` targets).
 - **Automation & diagnostics.** `--cli` and `--history` emit themed logs or `--simple` / `--csv` / `--json` / `--md` output, `--no-save` skips writing, `--doctor` diagnoses runtime/TLS/DNS/SQLite, and background update checks notify without auto-replacing.
 
@@ -104,7 +117,7 @@ Detects your OS/CPU, verifies SHA-256, clears macOS quarantine, installs the `bl
 ```bash
 # Custom install directory and a pinned release
 curl -fsSL https://github.com/picogeeks/blip/releases/latest/download/install.sh \
-  | BLIP_INSTALL_DIR="$HOME/bin" BLIP_VERSION=v0.11.1 bash
+  | BLIP_INSTALL_DIR="$HOME/bin" BLIP_VERSION=v0.12.0 bash
 
 # Preview the detected platform, URLs, and shell PATH targets
 curl -fsSL https://github.com/picogeeks/blip/releases/latest/download/install.sh | bash -s -- --dry-run
@@ -138,7 +151,7 @@ irm https://github.com/picogeeks/blip/releases/latest/download/install.ps1 | iex
 To pin a specific release:
 
 ```powershell
-$env:BLIP_VERSION = "v0.11.1"
+$env:BLIP_VERSION = "v0.12.0"
 irm "https://github.com/picogeeks/blip/releases/download/$env:BLIP_VERSION/install.ps1" | iex
 ```
 
@@ -300,7 +313,7 @@ Upload: 89.12 Mbps
 ```json
 {
   "ok": true,
-  "version": "0.11.1",
+  "version": "0.12.0",
   "methodology_version": "M3",
   "tested_at": "2026-12-25 11:20",
   "privacy_mode": false,

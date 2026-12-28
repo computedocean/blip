@@ -12,7 +12,8 @@ Security fixes are provided for the **latest stable release** published on the [
 ## Scope
 
 This policy covers:
-- The `blip` binary (TUI, CLI, network engine, SQLite storage, update checker, and privacy redaction)
+- The `blip` binary (TUI, CLI, network engine, `blip --serve` self-hosted HTTP server and token auth, TLS verification with OS CA store / `--ca-cert`, SQLite storage, update checker, and privacy redaction)
+- The Ed25519-signed verified server registry (`registry/`, `docs/registry/servers.json`, and client-side signature + Anti-SSRF verification)
 - Official installer scripts (`install.sh`, `install.ps1`) and packaging manifests
 - Official release artifacts published under `picogeeks/blip`
 
