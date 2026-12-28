@@ -252,15 +252,16 @@ Requires a terminal of at least **80×24** characters (smaller windows display a
 | `B` | Start bufferbloat soak test (`◆` icon + local router vs. ISP diagnosis) |
 | `S` | Cycle duration preset (`Quick (4s)` → `Standard (8s)` → `Extended (12s)`) |
 | `↑` / `↓` | Browse test history rows |
-| `Enter` | Open run details modal (`Esc`, `Enter`, `Q`, or `C` to close; `←`/`→` or `↑`/`↓` to step runs; `E` to export) |
+| `Enter` | Open run details modal (`Esc`, `Enter`, `Q`, or `C` to close; `←`/`→` or `↑`/`↓` to step runs; `N` to edit note; `E` to export) |
+| `N` | Add or edit a note on the selected run (works from `HISTORY` and Run Details; `Ctrl+U` clears) |
 | `o` / `O` | Cycle sort column / reverse sort direction in `HISTORY` |
-| `f` / `/` / `Ctrl+F` | Filter `HISTORY` (free text, `#id` jump, `@field:value` with `Tab` autocomplete, `@type:bloat`/`normal`) |
+| `f` / `/` / `Ctrl+F` | Filter `HISTORY` (free text, `#id` jump, `@field:value` with `Tab` autocomplete, `@type:bloat`/`normal`, `@note:<text>` / `@note:*`) |
 | `E` | Open two-step Export Preview modal (`CSV`, `JSON`, `Markdown` tabs, live preview, save/copy) |
 | `D` | Delete the selected run from SQLite history (opens confirmation modal) |
 | `G` | Open Server / Country picker modal |
 | `T` | Toggle Trends box between Speed (`↓`/`↑`) and Latency & Jitter (`P`/`J`) |
 | `C` | Cycle color theme |
-| `N` | Cycle glyph mode (`Unicode` / `Nerd Font` / `ASCII`) |
+| `Y` | Cycle glyph mode (`Unicode` / `Nerd Font` / `ASCII`) |
 | `W` | Cycle text weight (`Crisp` / `Soft` / `Light`) |
 | `M` | Toggle speed units (`Mbps` / `Auto`: `Kbps` / `Mbps` / `Gbps` / `Tbps`) |
 | `P` | Toggle Privacy Mode |
@@ -278,6 +279,7 @@ Pass `--cli`, or use `--simple`, `--csv`, `--json`, or `--format <pretty|simple|
 ```bash
 blip --cli                      # Pretty logs + rounded summary box
 blip --cli --size 100           # Extended (12s) preset (2,000 MB / 1,000 MB safety cap)
+blip --cli --note "After router reboot"   # Attach a note/comment to the run (alias: --comment)
 blip --cli --privacy --no-save  # Redact PII and skip writing to history
 blip --simple --no-save         # Plain Ping / Download / Upload lines
 blip --csv --no-save            # Single-row CSV (header + values)
@@ -333,10 +335,13 @@ Upload: 89.12 Mbps
   "up_streams": 4,
   "expected_edge": null,
   "edge_matched": null,
+  "note": null,
   "profile": {
     "isp": "Example ISP (AS64500)",
     "location": "City, Region, CC",
     "ip": "203.0.113.10",
+    "ipv4": "203.0.113.10",
+    "ipv6": "2001:db8::10",
     "lan_ip": "192.0.2.20",
     "iface": "Wi-Fi (en0)",
     "vpn": "",
@@ -355,6 +360,7 @@ Upload: 89.12 Mbps
 blip --history                      # Show the 20 most recent runs
 blip --history 0                    # Show every saved run
 blip --history 0 --privacy --json   # JSON with Privacy Mode enabled
+blip --edit-note 42 --note "Enabled SQM CAKE"   # Update a note on run #42 (--note "" clears)
 blip --history --md                 # Markdown table on stdout
 blip --export ~/runs.csv            # Atomic export (.csv, .json, or .md)
 blip --history --db /path/to.db     # Use a custom SQLite database
@@ -392,6 +398,8 @@ blip --history --db /path/to.db     # Use a custom SQLite database
 | `--md` | `false` | Output history as a Markdown table (use with `--history` or `--export`) |
 | `--bufferbloat` | `false` | Run full bufferbloat soak test (`12s+`, `med/mean/p95/max` stats, gateway diagnosis) |
 | `--plan DOWN[/UP]` | — | Expected ISP plan speed in Mbps (e.g. `300` or `300/100`) for ≥75% bufferbloat saturation verification |
+| `--note TEXT` | — | Attach a short note/comment to this run (max 240 chars; alias `--comment`; stays visible in Privacy Mode; queues for first run in TUI) |
+| `--edit-note ID` | — | Update or clear the note on saved run `#ID` (use with `--note TEXT`; empty or omitted clears; supports `--json`) |
 | `--explain` | `false` | Print metrics, `blip Score`, and formula glossary to `stdout` and exit |
 | `-s`, `--size {25,50,100}` | `50` | Test preset (legacy MB alias: `25` = Quick 4s, `50` = Standard 8s, `100` = Extended 12s) |
 | `--duration SECS` | preset | Target duration per transfer phase in seconds (`2`–`60`) |
@@ -470,10 +478,24 @@ Run the same `blip` binary on both ends for `iperf3`-style private LAN, Wi-Fi, T
 blip --serve --lan                                # live TUI monitor on 0.0.0.0:5210 + auto 4-char code
 blip --serve --bind 100.84.12.5                   # Tailscale-only (encrypted WireGuard overlay)
 blip --serve --cli --lan --token mysecret --json  # headless NDJSON mode for systemd / Docker / SSH
+blip --serve --cli --lan --no-auth                # headless server without auth (isolated LAN / CI)
 
-# From any client machine (auto-detects /__blip; full TUI, bufferbloat & Server-ACK upload)
+# Interactive TUI client (auto-detects /__blip; full TUI, bufferbloat & Server-ACK upload)
 blip --server http://192.168.1.50:5210 --token K7M4
+
+# Headless CLI client (scripts, SSH, cron, CI — any --cli/--json/--simple/--csv/--bufferbloat works)
+blip --cli --server http://192.168.1.50:5210 --token K7M4
+blip --json --no-save --server http://192.168.1.50:5210 --token K7M4
+blip --simple --server http://100.84.12.5:5210 --token K7M4
+blip --bufferbloat --server http://192.168.1.50:5210 --token K7M4
+BLIP_SERVER_TOKEN=mysecret blip --cli --server http://192.168.1.50:5210   # keep secrets out of shell args
+
+# Save once as a custom server, then reference by name in CLI or TUI
+blip --server-add --name "Home NAS" --url http://192.168.1.50:5210 --server-kind blip --server-token mysecret --capacity 10G
+blip --cli --server home-nas
 ```
+
+> **Note:** On non-TTY shells (pipes, cron, systemd, Docker), `blip --serve` automatically falls back to headless CLI mode without requiring `--cli`.
 
 When targeting a local, LAN, or Tailscale/VPN `blip --serve` endpoint, the client skips external Cloudflare `/meta` lookups (works 100% offline/air-gapped), labels the profile accurately (`Loopback`, `Private LAN`, or `Tailscale / VPN`), and scopes the TUI history/trends cleanly to that server so multi-gigabit LAN/loopback tests never skew your regular internet history. In the Server TUI, consecutive transfer bursts are grouped automatically (`[V]` toggles `Grouped` vs `Raw`, `↑↓`/`PgUp`/`PgDn`/`Home`/`End` scroll with auto-follow pause, bounded to `2,000` entries in memory, and `[P]` masks IPs and pairing codes).
 
@@ -526,7 +548,7 @@ Override the path with `BLIP_CONFIG`. Precedence is **CLI flag > env var > confi
 
 ### Privacy Mode & local storage
 
-- **Privacy Mode (`-p` / `--privacy` / `[P]`):** Redacts ISP/ASN, location, public IPv4/IPv6 and LAN IP, device name (keeping media type like `Wi-Fi`), active VPN, and edge node across every surface: `░` bars in Unicode TUI, `***` in ASCII (`--no-unicode`), `******` in pretty CLI, `null` in JSON (`ip`, `ipv4`, `ipv6`), blank (`""`) in CSV, and `` `******` `` in Markdown.
+- **Privacy Mode (`-p` / `--privacy` / `[P]`):** Redacts ISP/ASN, location, public IPv4/IPv6 and LAN IP, device name (keeping media type like `Wi-Fi`), active VPN, and edge node across every surface: `░` bars in Unicode TUI, `***` in ASCII (`--no-unicode`), `******` in pretty CLI, `null` in JSON (`ip`, `ipv4`, `ipv6`), blank (`""`) in CSV, and `` `******` `` in Markdown. User-written run notes (`--note` / `[N]`) remain visible so annotated screenshots and shared exports keep their context.
 - **Storage:** Runs and TUI preferences (`theme`, `privacy`, `size`, `trends_mode`, `server`, `pinned_servers`, `glyphs`, `text_weight`, `speed_unit`) live locally in `~/.blip/history.db` (override with `--db`), the Ed25519-signed verified server registry in `~/.blip/verified_servers.json` (+ `.sig`), cached community servers in `~/.blip/servers.json`, and update cache in `~/.blip/update.json`. On Unix, `~/.blip/` is `0700` and state files are `0600`.
 - **Zero telemetry:** No analytics or accounts. Network calls are limited to speed test endpoints and the optional GitHub Releases check (`BLIP_NO_UPDATE_CHECK=1` to disable). Schema migrations are idempotent and non-destructive.
 

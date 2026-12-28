@@ -16,7 +16,7 @@ use crate::constants::{
 };
 use crate::engine::{split_stored_public_ips, SpeedTestRunner, TestError, TestOptions, TestPhase};
 use crate::export::{atomic_write_file, render_export, ExportFormat};
-use crate::history::{DelayMetrics, HistoryStore};
+use crate::history::{sanitize_run_note, DelayMetrics, HistoryStore};
 use crate::servers::{
     custom_entries_to_specs, detect_url_provider, filter_and_sort_servers, is_server_pinned,
     is_static_file_url, normalize_country_input, parse_pinned_servers, probe_server_rtt_ms,
@@ -450,6 +450,21 @@ pub struct CliArgs {
     pub plan: Option<String>,
 
     #[arg(
+        long = "note",
+        visible_alias = "comment",
+        value_name = "TEXT",
+        help = "Attach a short note/comment to this run (max 240 chars; also sets text for --edit-note)"
+    )]
+    pub note: Option<String>,
+
+    #[arg(
+        long = "edit-note",
+        value_name = "ID",
+        help = "Update or clear the note on saved run #ID (use with --note TEXT; empty or omitted clears)"
+    )]
+    pub edit_note: Option<i64>,
+
+    #[arg(
         long = "explain",
         help = "Print plain-English glossary, blip Score thresholds, and formulas, then exit"
     )]
@@ -723,7 +738,7 @@ pub fn format_csv_result(
     profile: &ProfileFields,
 ) -> String {
     format_csv_result_ext(
-        tested_at, ping_ms, down_mbps, up_mbps, down_mb, up_mb, profile, false,
+        tested_at, ping_ms, down_mbps, up_mbps, down_mb, up_mb, profile, false, None,
     )
 }
 
@@ -737,9 +752,10 @@ pub fn format_csv_result_ext(
     up_mb: f64,
     profile: &ProfileFields,
     download_only: bool,
+    note: Option<&str>,
 ) -> String {
     let header =
-        "tested_at,ping_ms,download_mbps,upload_mbps,down_mb,up_mb,isp,location,ip,ipv4,ipv6,iface,vpn,edge";
+        "tested_at,ping_ms,download_mbps,upload_mbps,down_mb,up_mb,isp,location,ip,ipv4,ipv6,iface,vpn,edge,note";
     let up_mbps_cell = if download_only {
         String::new()
     } else {
@@ -765,6 +781,7 @@ pub fn format_csv_result_ext(
         csv_escape(&profile.iface),
         csv_escape(&profile.vpn),
         csv_escape(&profile.edge),
+        csv_escape(note.unwrap_or("")),
     ]
     .join(",");
     format!("{header}\n{row}")
@@ -864,7 +881,9 @@ pub fn run_cli_test(
     server: &ServerSpec,
     expect_edge: Option<&str>,
     fastest_summary: Option<&str>,
+    note: Option<&str>,
 ) -> i32 {
+    let clean_note = note.map(sanitize_run_note).filter(|s| !s.is_empty());
     let is_pretty = format == OutputFormat::Pretty;
     let is_json = format == OutputFormat::Json;
     let is_tty = std::io::stdout().is_terminal();
@@ -1191,6 +1210,7 @@ pub fn run_cli_test(
                 gw_up_ms: res.gateway.as_ref().and_then(|g| g.up_ms),
                 diagnosis: res.gateway.as_ref().map(|g| g.diagnosis.clone()),
                 ip_v6: (!st.ipv6.is_empty()).then(|| st.ipv6.clone()),
+                note: clean_note.clone(),
             };
             let _ = store.save_with_metrics(
                 res.ping_ms,
@@ -1315,8 +1335,9 @@ pub fn run_cli_test(
                 "edge_matched": edge_matched,
                 "profile": json_profile,
             });
-            if let Some(ref up_srv) = res.upload_server {
-                if let Some(obj) = payload.as_object_mut() {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("note".to_string(), serde_json::json!(clean_note));
+                if let Some(ref up_srv) = res.upload_server {
                     let val = if privacy {
                         serde_json::Value::Null
                     } else {
@@ -1370,6 +1391,7 @@ pub fn run_cli_test(
                     res.actual_up_mb,
                     &csv_profile,
                     res.download_only,
+                    clean_note.as_deref(),
                 )
             );
             return 0;
@@ -1452,6 +1474,9 @@ pub fn run_cli_test(
             "accent",
         ),
     ]);
+    if let Some(ref n) = clean_note {
+        summary_lines.push(("Note", n.clone(), "white"));
+    }
 
     let score_parts = blip_score.as_ref().map(|bs| {
         let score_col = match bs.grade {
@@ -1998,6 +2023,96 @@ pub fn run_cli_history_export_stdout(
     0
 }
 
+pub fn run_cli_edit_note(
+    row_id: i64,
+    note: Option<&str>,
+    privacy: bool,
+    db_path: &Path,
+    as_json: bool,
+    no_color: bool,
+    theme: &str,
+) -> i32 {
+    let is_tty = std::io::stdout().is_terminal();
+    let use_color = is_tty && !no_color && std::env::var("NO_COLOR").is_err() && !as_json;
+    let out = CliPrinter::new(use_color, is_tty, theme);
+    let clean = sanitize_run_note(note.unwrap_or(""));
+    let clean_opt = (!clean.is_empty()).then(|| clean.clone());
+
+    let store = match HistoryStore::open(db_path) {
+        Ok(s) => s,
+        Err(e) => {
+            if as_json {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "id": row_id,
+                    "error": e.to_string(),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            } else {
+                eprintln!(
+                    "blip: could not open history DB ({}): {e}",
+                    db_path.display()
+                );
+            }
+            return 1;
+        }
+    };
+
+    match store.update_note(row_id, &clean) {
+        Ok(true) => {
+            if as_json {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "id": row_id,
+                    "note": clean_opt,
+                    "db_path": if privacy { serde_json::Value::Null } else { serde_json::json!(db_path.to_string_lossy()) },
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            } else if let Some(ref txt) = clean_opt {
+                println!(
+                    "{}",
+                    out.style(
+                        &format!("Updated note on run #{row_id}: \"{txt}\""),
+                        &["down"]
+                    )
+                );
+            } else {
+                println!(
+                    "{}",
+                    out.style(&format!("Cleared note on run #{row_id}."), &["accent"])
+                );
+            }
+            0
+        }
+        Ok(false) => {
+            if as_json {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "id": row_id,
+                    "error": format!("run #{row_id} not found"),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            } else {
+                eprintln!("blip: run #{row_id} not found in {}", db_path.display());
+            }
+            1
+        }
+        Err(e) => {
+            if as_json {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "id": row_id,
+                    "error": e.to_string(),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            } else {
+                eprintln!("blip: failed to update note on run #{row_id}: {e}");
+            }
+            1
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_cli_history(
     limit: usize,
@@ -2092,6 +2207,7 @@ pub fn run_cli_history(
         ip: Option<String>,
         ipv4: Option<String>,
         ipv6: Option<String>,
+        note: Option<String>,
     }
 
     let round1 = |v: Option<f64>| v.map(|x| (x * 10.0).round() / 10.0);
@@ -2182,6 +2298,7 @@ pub fn run_cli_history(
                 ip,
                 ipv4,
                 ipv6,
+                note: (!r.note.trim().is_empty()).then(|| r.note.clone()),
             }
         })
         .collect();
@@ -2246,15 +2363,41 @@ pub fn run_cli_history(
         out.style("  •  ", &["muted"]),
         out.style(&format!("Peak ↓: {peak_n} {peak_u}"), &["down"]),
     );
+    let has_notes = formatted.iter().any(|r| r.note.is_some());
+    let rule_w = if has_notes { 136 } else { 108 };
     println!("{stats_line}");
-    println!("{}", out.style(&"─".repeat(108), &["muted"]));
+    println!("{}", out.style(&"─".repeat(rule_w), &["muted"]));
 
-    let header = format!(
-        "{:>4}  {:<16}  {:>8}  {:>13}  {:>13}  {:>9}  {:<14}  {:<8}  {}",
-        "#", "Date & Time", "Ping", "Down", "Up", "Size(MB)", "Interface", "VPN", "ISP & Location"
-    );
+    let header = if has_notes {
+        format!(
+            "{:>4}  {:<16}  {:>8}  {:>13}  {:>13}  {:>9}  {:<14}  {:<8}  {:<30}  {}",
+            "#",
+            "Date & Time",
+            "Ping",
+            "Down",
+            "Up",
+            "Size(MB)",
+            "Interface",
+            "VPN",
+            "ISP & Location",
+            "Note"
+        )
+    } else {
+        format!(
+            "{:>4}  {:<16}  {:>8}  {:>13}  {:>13}  {:>9}  {:<14}  {:<8}  {}",
+            "#",
+            "Date & Time",
+            "Ping",
+            "Down",
+            "Up",
+            "Size(MB)",
+            "Interface",
+            "VPN",
+            "ISP & Location"
+        )
+    };
     println!("{}", out.style(&header, &["muted", "bold"]));
-    println!("{}", out.style(&"─".repeat(108), &["muted"]));
+    println!("{}", out.style(&"─".repeat(rule_w), &["muted"]));
 
     for item in &formatted {
         let size_str = format_mb_pair_cell(item.down_mb, item.up_mb);
@@ -2281,27 +2424,54 @@ pub fn run_cli_history(
             let cut: String = isp_loc.chars().take(27).collect();
             isp_loc = format!("{cut}...");
         }
-        println!(
-            "{}  {}  {}  {}  {}  {}  {}  {}  {}",
-            out.style(&format!("{:>4}", item.id), &["muted"]),
-            out.style(&format!("{:<16}", item.tested_at), &["white"]),
-            out.style(&format!("{:>5.1} ms", item.ping_ms), &["warn"]),
-            out.style(
-                &format_speed_cell(item.download_mbps, unit, false, 13),
-                &["down", "bold"]
-            ),
-            out.style(
-                &format_speed_cell(item.upload_mbps, unit, false, 13),
-                &["up", "bold"]
-            ),
-            out.style(&size_str, &["muted"]),
-            out.style(&format!("{iface_str:<14}"), &["accent"]),
-            out.style(&format!("{vpn_str:<8}"), &["accent"]),
-            out.style(&isp_loc, &["white"]),
-        );
+        if has_notes {
+            let mut note_str = item.note.clone().unwrap_or_default();
+            if note_str.chars().count() > 26 {
+                let cut: String = note_str.chars().take(23).collect();
+                note_str = format!("{cut}...");
+            }
+            println!(
+                "{}  {}  {}  {}  {}  {}  {}  {}  {}  {}",
+                out.style(&format!("{:>4}", item.id), &["muted"]),
+                out.style(&format!("{:<16}", item.tested_at), &["white"]),
+                out.style(&format!("{:>5.1} ms", item.ping_ms), &["warn"]),
+                out.style(
+                    &format_speed_cell(item.download_mbps, unit, false, 13),
+                    &["down", "bold"]
+                ),
+                out.style(
+                    &format_speed_cell(item.upload_mbps, unit, false, 13),
+                    &["up", "bold"]
+                ),
+                out.style(&size_str, &["muted"]),
+                out.style(&format!("{iface_str:<14}"), &["accent"]),
+                out.style(&format!("{vpn_str:<8}"), &["accent"]),
+                out.style(&format!("{isp_loc:<30}"), &["white"]),
+                out.style(&note_str, &["accent"]),
+            );
+        } else {
+            println!(
+                "{}  {}  {}  {}  {}  {}  {}  {}  {}",
+                out.style(&format!("{:>4}", item.id), &["muted"]),
+                out.style(&format!("{:<16}", item.tested_at), &["white"]),
+                out.style(&format!("{:>5.1} ms", item.ping_ms), &["warn"]),
+                out.style(
+                    &format_speed_cell(item.download_mbps, unit, false, 13),
+                    &["down", "bold"]
+                ),
+                out.style(
+                    &format_speed_cell(item.upload_mbps, unit, false, 13),
+                    &["up", "bold"]
+                ),
+                out.style(&size_str, &["muted"]),
+                out.style(&format!("{iface_str:<14}"), &["accent"]),
+                out.style(&format!("{vpn_str:<8}"), &["accent"]),
+                out.style(&isp_loc, &["white"]),
+            );
+        }
     }
 
-    println!("{}", out.style(&"─".repeat(108), &["muted"]));
+    println!("{}", out.style(&"─".repeat(rule_w), &["muted"]));
     println!("{}", out.style("by picogeeks", &["muted"]));
     0
 }

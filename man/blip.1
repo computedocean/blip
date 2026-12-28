@@ -139,6 +139,23 @@ or
 .BR 300/100 )
 for Waveform-aligned >=75% bufferbloat saturation verification.
 .TP
+.BR \-\-note ", " \-\-comment " TEXT"
+Attach a short user note or comment to this run (max 240 chars, sanitized of
+terminal escapes; stays visible in Privacy Mode for annotated screenshots and
+exports). When launching the TUI, queues the note for the first saved run.
+Also supplies the text for
+.BR \-\-edit\-note .
+.TP
+.BI \-\-edit\-note " ID"
+Update or clear the note on an existing saved run
+.BI # ID
+in SQLite (pair with
+.B \-\-note TEXT
+to set, or omit / pass empty string to clear; supports
+.B \-\-json
+and
+.BR \-\-db ).
+.TP
 .B \-\-bufferbloat
 Run extended bufferbloat soak test (12s+/phase, 100ms loaded probes, full
 med/mean/p95/max latency stats, and local gateway diagnosis).
@@ -423,13 +440,27 @@ Browse saved runs in the HISTORY table.
 Cycle the active sort column or reverse sort direction in HISTORY.
 .TP
 .B f / / / Ctrl+F
-Filter HISTORY (free text,
+Filter HISTORY (free text including notes,
 .B #id
 jump, or scoped
 .B @field:value
-with Tab autocomplete and
+with Tab autocomplete,
+.B @note:text
+/
+.B @note:*
+for noted runs, and
 .B : = ; space
 separators).
+.TP
+.B N
+Add or edit a note on the selected run (works from both HISTORY and the Run
+Details modal;
+.B Enter
+saves,
+.B Ctrl+U
+clears,
+.B Esc
+cancels).
 .TP
 .B E
 Open the two-step Export Preview modal (CSV, JSON, or Markdown tabs with
@@ -438,7 +469,7 @@ syntax coloring, scope selector, privacy toggle, save, and clipboard copy).
 .B Enter
 Open the full run-details modal
 .RB ( Esc ", " Enter ", " Q ", or " C " to close; "
-.BR Left / Right " or " Up / Down " to step between runs; " E " to export)."
+.BR Left / Right " or " Up / Down " to step between runs; " N " to edit note; " E " to export)."
 .TP
 .B Esc
 Cancel a running test, close an open modal, or dismiss a failed live row.
@@ -457,7 +488,7 @@ and Latency & Jitter
 Cycle the active color theme in the main view (10 built-in themes); copy the
 upgrade command in the update popup.
 .TP
-.B N
+.B Y
 Cycle glyph mode
 .RB ( Unicode " / " Nerd\ Font " / " ASCII ).
 .TP
@@ -651,6 +682,16 @@ Check for Cloudflare Anycast edge drift in cron (JSON output):
 .TP
 Filter saved history to a specific server or edge node:
 .B blip \-\-history \-\-server BOM
+.TP
+Attach a note to a CLI run or update an existing run's note:
+.B blip \-\-cli \-\-note "After router firmware update"
+.br
+.B blip \-\-edit\-note 42 \-\-note "Enabled SQM CAKE"
+.TP
+Run a self-hosted server and test from a headless CLI client (LAN or Tailscale):
+.B blip \-\-serve \-\-cli \-\-lan \-\-token mysecret
+.br
+.B BLIP_SERVER_TOKEN=mysecret blip \-\-cli \-\-json \-\-server http://192.168.1.50:5210
 .TP
 Install or view this manual page directly:
 .B blip \-\-man > ~/.local/share/man/man1/blip.1 && man blip

@@ -5,6 +5,41 @@ use std::sync::{Arc, Mutex};
 use chrono::Local;
 use rusqlite::{params, Connection};
 
+use crate::constants::strip_terminal_escapes;
+
+pub const MAX_RUN_NOTE_LEN: usize = 240;
+
+/// Sanitize a user-written run note/comment for storage and safe display:
+/// strips ANSI/control sequences, flattens newlines/tabs to spaces, trims
+/// outer whitespace, and caps length at `MAX_RUN_NOTE_LEN` Unicode scalar values.
+pub fn sanitize_run_note(raw: &str) -> String {
+    let stripped = strip_terminal_escapes(raw, true);
+    let mut out = String::with_capacity(stripped.len().min(MAX_RUN_NOTE_LEN));
+    let mut prev_space = false;
+    for ch in stripped.chars() {
+        if ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else if !ch.is_control() {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.chars().count() <= MAX_RUN_NOTE_LEN {
+        trimmed.to_string()
+    } else {
+        trimmed
+            .chars()
+            .take(MAX_RUN_NOTE_LEN)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DelayMetrics {
     pub jitter_ms: Option<f64>,
@@ -32,6 +67,7 @@ pub struct DelayMetrics {
     pub gw_up_ms: Option<f64>,
     pub diagnosis: Option<String>,
     pub ip_v6: Option<String>,
+    pub note: Option<String>,
 }
 
 fn round1_opt(v: Option<f64>) -> Option<f64> {
@@ -79,6 +115,7 @@ pub struct HistoryRow {
     #[allow(dead_code)]
     pub gw_up_ms: Option<f64>,
     pub diagnosis: Option<String>,
+    pub note: String,
 }
 
 #[derive(Clone)]
@@ -148,7 +185,8 @@ impl HistoryStore {
                 gw_idle_ms REAL,
                 gw_down_ms REAL,
                 gw_up_ms REAL,
-                diagnosis TEXT
+                diagnosis TEXT,
+                note TEXT DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS preferences (
                 key TEXT PRIMARY KEY,
@@ -271,6 +309,10 @@ impl HistoryStore {
                 "ip_v6",
                 "ALTER TABLE results ADD COLUMN ip_v6 TEXT DEFAULT ''",
             ),
+            (
+                "note",
+                "ALTER TABLE results ADD COLUMN note TEXT DEFAULT ''",
+            ),
         ];
 
         for (col, ddl) in migrations {
@@ -333,6 +375,11 @@ impl HistoryStore {
         metrics: &DelayMetrics,
     ) -> rusqlite::Result<()> {
         let tested_at = Local::now().format("%Y-%m-%d %H:%M").to_string();
+        let clean_note = metrics
+            .note
+            .as_deref()
+            .map(sanitize_run_note)
+            .unwrap_or_default();
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO results (
@@ -342,8 +389,8 @@ impl HistoryStore {
                 loss_source, down_latency_ms, up_latency_ms,
                 bufferbloat_grade, down_lat_mean_ms, down_lat_p95_ms, down_lat_max_ms, down_lat_jitter_ms,
                 up_lat_mean_ms, up_lat_p95_ms, up_lat_max_ms, up_lat_jitter_ms,
-                gw_idle_ms, gw_down_ms, gw_up_ms, diagnosis
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34)",
+                gw_idle_ms, gw_down_ms, gw_up_ms, diagnosis, note
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35)",
             params![
                 tested_at,
                 (ping_ms * 10.0).round() / 10.0,
@@ -387,9 +434,22 @@ impl HistoryStore {
                 round1_opt(metrics.gw_down_ms),
                 round1_opt(metrics.gw_up_ms),
                 metrics.diagnosis.as_deref(),
+                clean_note,
             ],
         )?;
         Ok(())
+    }
+
+    /// Update (or clear, when empty) the user note on an existing run.
+    /// Returns `Ok(true)` if the run ID existed and was updated, `Ok(false)` otherwise.
+    pub fn update_note(&self, row_id: i64, note: &str) -> rusqlite::Result<bool> {
+        let clean = sanitize_run_note(note);
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE results SET note = ?1 WHERE id = ?2",
+            params![clean, row_id],
+        )?;
+        Ok(changed > 0)
     }
 
     pub fn fetch_all(&self) -> rusqlite::Result<Vec<HistoryRow>> {
@@ -405,7 +465,7 @@ impl HistoryStore {
                     loss_source, down_latency_ms, up_latency_ms,
                     bufferbloat_grade, down_lat_mean_ms, down_lat_p95_ms, down_lat_max_ms, down_lat_jitter_ms,
                     up_lat_mean_ms, up_lat_p95_ms, up_lat_max_ms, up_lat_jitter_ms,
-                    gw_idle_ms, gw_down_ms, gw_up_ms, diagnosis
+                    gw_idle_ms, gw_down_ms, gw_up_ms, diagnosis, COALESCE(note, '')
              FROM results
              ORDER BY id DESC",
         )?;
@@ -446,6 +506,7 @@ impl HistoryStore {
                 gw_down_ms: row.get(32)?,
                 gw_up_ms: row.get(33)?,
                 diagnosis: row.get(34)?,
+                note: row.get(35)?,
             })
         })?;
         rows.collect()

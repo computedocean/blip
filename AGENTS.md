@@ -104,7 +104,7 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
    - Responsive color-coded columns including `#`, `Date & Time`, `Ping`, `Jitter`, `↓ Down`, `↑ Up`, `↓/↑ MB`, `↓/↑ Bloat`, `Loss`, `Hint`, and `Score`.
    - Bottom preview bar showing selected run's ISP, Edge Node, Interface, and active VPN.
 7. **Detail Modal (`render_detail_modal`):**
-   - Triggered via `[Enter]`, centered overlay (`Clear` + `Block`) showing full metadata including Public IP (or separate `Public IPv4` + `Public IPv6` rows on dual-stack runs), payload sizes, loaded latency distribution (`Med`/`Mean`/`p95`/`Max`/`+Bloat` + loaded jitter), `App Readiness`, gateway diagnosis, `[←/↑]` / `[→/↓]` run stepping, `[E]` Export, and `[P]` Privacy toggle.
+   - Triggered via `[Enter]`, centered overlay (`Clear` + `Block`) showing full metadata including Public IP (or `Public IPv4` + `Public IPv6` on dual-stack), optional wrapped `Note` band, payload sizes, loaded latency distribution, `App Readiness`, gateway diagnosis, `[←/→]` stepping, `[N]` Note, `[E]` Export, and `[P]` Privacy.
 
 ---
 
@@ -132,7 +132,7 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
   - Cloudflare's `colo` field may arrive as a JSON object, JSON/Python-dict string, or a 3-letter IATA string. Always normalize into `(iata_code, "IATA (City, CC)")` using `iata_city()` as a fallback lookup table.
 
 ### SQLite Storage (`~/.blip/history.db`)
-- Table `results`: `id`, `tested_at`, `ping_ms`, `download_mbps`, `upload_mbps`, `isp`, `location`, `ip`, `ip_v6`, `iface`, `vpn`, `down_mb`, `up_mb`, `edge`, `server`, `jitter_ms`, `packet_loss_pct`, `ping_min_ms`, `ping_max_ms`, `loss_source`, `down_latency_ms`, `up_latency_ms`, `bufferbloat_grade`, `down_lat_mean_ms`, `down_lat_p95_ms`, `down_lat_max_ms`, `down_lat_jitter_ms`, `up_lat_mean_ms`, `up_lat_p95_ms`, `up_lat_max_ms`, `up_lat_jitter_ms`, `gw_idle_ms`, `gw_down_ms`, `gw_up_ms`, `diagnosis`.
+- Table `results`: `id`, `tested_at`, `ping_ms`, `download_mbps`, `upload_mbps`, `isp`, `location`, `ip`, `ip_v6`, `iface`, `vpn`, `down_mb`, `up_mb`, `edge`, `server`, `jitter_ms`, `packet_loss_pct`, `ping_min_ms`, `ping_max_ms`, `loss_source`, `down_latency_ms`, `up_latency_ms`, `bufferbloat_grade`, `down_lat_mean_ms`, `down_lat_p95_ms`, `down_lat_max_ms`, `down_lat_jitter_ms`, `up_lat_mean_ms`, `up_lat_p95_ms`, `up_lat_max_ms`, `up_lat_jitter_ms`, `gw_idle_ms`, `gw_down_ms`, `gw_up_ms`, `diagnosis`, `note`.
 - Table `preferences`: `key`, `value` (persists TUI `size`, `privacy`, `theme`, `trends_mode`, `server`, `glyphs`, `text_weight`, `speed_unit`).
 - Any new columns must be added via idempotent `ALTER TABLE` checks in `HistoryStore::init_and_migrate()` so existing user databases upgrade seamlessly.
 
@@ -167,17 +167,18 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
   - `R`: Start speed test (ignored if already running)
   - `B`: Start bufferbloat soak test (`◆` icon + gateway diagnosis)
   - `S`: Cycle duration preset (`Quick (4s)` → `Standard (8s)` → `Extended (12s)`)
-  - `Enter`: Open run details modal (`Esc`, `Enter`, `Q`, `C` to close; `E` to export run)
+  - `Enter`: Open run details modal (`Esc`/`Enter`/`Q`/`C` close; `N` note; `E` export)
+  - `N`: Add / edit note on selected run (works in `HISTORY` & Details; `Ctrl+U` clears; visible in Privacy Mode)
   - `↑` / `↓`: Browse history rows (`←` / `→` also step runs inside modal)
   - `o` / `O`: Cycle sort column / reverse sort direction in `HISTORY`
-  - `f` / `F` / `/` / `Ctrl+F`: Filter `HISTORY` (free text, `#id` jump, `@field:value` with `Tab` autocomplete & `: = ; space` separators, `@type:bloat`/`normal`)
-  - `E`: Open two-step Export Preview modal (`CSV` / `JSON` / `Markdown` tabs, scope `1-3`, `[S]` save, `[Y]` copy, `[P]` privacy)
-  - `G`: Open Server / Country picker modal (live filter, `Ctrl+R` force refresh, `Ctrl+U` clear)
-  - `Esc`: Cancel a running test (`SpeedTestRunner::cancel()`); closes modals; dismisses failed live row
-  - `U`: Open non-blocking Update / Release Notes & Changelog modal (scroll `↑/↓/PgUp/PgDn`, `[C]` copy upgrade command, `[O]`/`Enter` open release page, `[R]` remind)
+  - `f` / `F` / `/` / `Ctrl+F`: Filter `HISTORY` (free text, `#id`, `@field:value` with `Tab` autocomplete, `@type:bloat`/`normal`, `@note:<q>`/`@note:*`)
+  - `E`: Open Export Preview modal (`CSV`/`JSON`/`Markdown`, scope `1-3`, `[S]` save, `[Y]` copy, `[P]` privacy)
+  - `G`: Open Server / Country picker modal (live filter, `Ctrl+R` refresh, `Ctrl+U` clear)
+  - `Esc`: Cancel running test; close modals; dismiss failed live row
+  - `U`: Open Update / Release Notes modal (`[C]` copy, `[O]`/`Enter` open, `[R]` remind)
   - `T`: Toggle Trends between Speed (`↓`/`↑`) and Latency & Jitter (`P`/`J`)
   - `C`: Cycle color theme (`THEME_ORDER`, 10 themes)
-  - `N`: Cycle glyph mode (`Unicode` / `Nerd Font` / `ASCII`, persisted in `preferences`)
+  - `Y`: Cycle glyph mode (`Unicode` / `Nerd Font` / `ASCII`, persisted in `preferences`)
   - `W`: Cycle text weight (`Crisp` / `Soft` / `Light`, persisted in `preferences`)
   - `M`: Toggle speed units (`Mbps` / `Auto`, persisted in `preferences` as `speed_unit`)
   - `P`: Toggle Privacy Mode
