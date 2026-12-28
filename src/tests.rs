@@ -5913,11 +5913,12 @@ fn test_speed_range_windows_trends_cycle_and_sqlite_migration() {
     use crate::engine::{compute_down_speed_range, compute_up_speed_range};
     use crate::export::{render_export, ExportFormat};
     use crate::history::{DelayMetrics, HistoryStore};
-    use crate::tui::TrendsMode;
+    use crate::tui::{step_header_view, TrendsMode};
     use rusqlite::Connection;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    // 1. TrendsMode cycles strictly Health -> Latency -> Speed -> Health, defaulting to Health
+    // 1. TrendsMode cycles strictly Health -> Latency -> Speed -> Health, defaulting to Health;
+    //    latest run in the current session has an extra sticky Live cycle (Live -> Health -> Latency -> Speed -> Live).
     assert_eq!(TrendsMode::from_pref(None), TrendsMode::Health);
     assert_eq!(TrendsMode::from_pref(Some("health")), TrendsMode::Health);
     assert_eq!(TrendsMode::from_pref(Some("latency")), TrendsMode::Latency);
@@ -5925,6 +5926,21 @@ fn test_speed_range_windows_trends_cycle_and_sqlite_migration() {
     assert_eq!(TrendsMode::Health.next(), TrendsMode::Latency);
     assert_eq!(TrendsMode::Latency.next(), TrendsMode::Speed);
     assert_eq!(TrendsMode::Speed.next(), TrendsMode::Health);
+
+    let mut prefer_live = true;
+    let mut mode = TrendsMode::Health;
+    // Moving to an older run and cycling [T] preserves sticky Live for when user returns to latest run.
+    step_header_view(false, &mut prefer_live, &mut mode);
+    assert_eq!((prefer_live, mode), (true, TrendsMode::Latency));
+    // Returning to latest run and pressing [T] moves Live -> Health -> Latency -> Speed -> Live.
+    step_header_view(true, &mut prefer_live, &mut mode);
+    assert_eq!((prefer_live, mode), (false, TrendsMode::Health));
+    step_header_view(true, &mut prefer_live, &mut mode);
+    assert_eq!((prefer_live, mode), (false, TrendsMode::Latency));
+    step_header_view(true, &mut prefer_live, &mut mode);
+    assert_eq!((prefer_live, mode), (false, TrendsMode::Speed));
+    step_header_view(true, &mut prefer_live, &mut mode);
+    assert_eq!((prefer_live, mode), (true, TrendsMode::Health));
 
     // 2. Download steady-state 500ms window range excludes warmup (<1.2s) and 100ms noise
     let mut dl_slices: Vec<(f64, f64)> = vec![

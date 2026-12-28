@@ -250,6 +250,42 @@ struct LiveRunRow {
     failed: Option<(String, Instant)>,
 }
 
+#[derive(Debug, Clone)]
+struct LastLiveSummary {
+    run_id: i64,
+    loaded_samples: Vec<f64>,
+    bloat_ms: Option<f64>,
+    grade: Option<&'static str>,
+    loss_pct: Option<f64>,
+    loss_source: Option<String>,
+    down_streams: Option<usize>,
+    up_streams: Option<usize>,
+    down_mb: f64,
+    up_mb: f64,
+    download_only: bool,
+    total_secs: f64,
+}
+
+pub(crate) fn step_header_view(
+    on_latest_live: bool,
+    prefer_live: &mut bool,
+    mode: &mut TrendsMode,
+) {
+    if on_latest_live {
+        if *prefer_live {
+            *prefer_live = false;
+            *mode = TrendsMode::Health;
+        } else if *mode == TrendsMode::Speed {
+            *prefer_live = true;
+            *mode = TrendsMode::Health;
+        } else {
+            *mode = mode.next();
+        }
+    } else {
+        *mode = mode.next();
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TrendsMode {
     Health,
@@ -370,6 +406,8 @@ pub struct BlipTuiApp {
     theme: String,
     trends_mode: TrendsMode,
     live_peek_mode: Option<TrendsMode>,
+    last_live_run: Option<LastLiveSummary>,
+    prefer_live_on_latest: bool,
     modal: ModalKind,
     testing: bool,
     tick: usize,
@@ -1019,6 +1057,8 @@ impl BlipTuiApp {
             theme,
             trends_mode,
             live_peek_mode: None,
+            last_live_run: None,
+            prefer_live_on_latest: false,
             modal: ModalKind::None,
             testing: false,
             tick: 0,
@@ -1498,6 +1538,7 @@ impl BlipTuiApp {
             st.live_up_samples.clear();
             st.live_ping_samples.clear();
             st.live_loaded_lat_samples.clear();
+            st.live_run_loaded_samples.clear();
             st.live_idle_ping_ms = None;
             st.live_loaded_bloat_ms = None;
             st.live_active_streams = 0;
@@ -1614,6 +1655,28 @@ impl BlipTuiApp {
                         self.hist_desc = true;
                         self.selected_idx = 0;
                         self.scroll_offset = 0;
+                        if let Some(saved_id) = self.rows.first().map(|row| row.id) {
+                            let samples = if !st_snap.live_run_loaded_samples.is_empty() {
+                                st_snap.live_run_loaded_samples.clone()
+                            } else {
+                                st_snap.live_loaded_lat_samples.clone()
+                            };
+                            self.last_live_run = Some(LastLiveSummary {
+                                run_id: saved_id,
+                                loaded_samples: samples,
+                                bloat_ms: score.as_ref().map(|b| b.basis_ms),
+                                grade: score.as_ref().map(|b| b.grade),
+                                loss_pct: r.packet_loss_pct,
+                                loss_source: r.loss_source.clone(),
+                                down_streams: r.down_streams,
+                                up_streams: r.up_streams,
+                                down_mb: r.actual_down_mb,
+                                up_mb: r.actual_up_mb,
+                                download_only: r.download_only,
+                                total_secs: r.timings.down_elapsed_s + r.timings.up_elapsed_s,
+                            });
+                            self.prefer_live_on_latest = true;
+                        }
 
                         let mut done_status = if let Some(ref sc) = score {
                             let bloat_pair = match (sc.down_bloat_ms, sc.up_bloat_ms) {
@@ -1904,6 +1967,10 @@ impl BlipTuiApp {
                 KeyCode::Enter | KeyCode::Char('y' | 'Y') => {
                     if let Some(id) = self.pending_delete_id.take() {
                         let _ = self.store.delete(id);
+                        if self.last_live_run.as_ref().is_some_and(|l| l.run_id == id) {
+                            self.last_live_run = None;
+                            self.prefer_live_on_latest = false;
+                        }
                         self.reload_scoped_rows();
                         let new_len = self.visible_row_indices().len();
                         if self.selected_idx >= new_len && new_len > 0 {
@@ -2762,14 +2829,31 @@ impl BlipTuiApp {
                         Some(TrendsMode::Speed | TrendsMode::Health) => None,
                     };
                 } else {
-                    self.trends_mode = self.trends_mode.next();
+                    let vis = self.visible_row_indices();
+                    let sel_id = vis
+                        .get(self.selected_idx)
+                        .and_then(|&i| self.rows.get(i))
+                        .map(|r| r.id);
+                    let on_latest = self
+                        .last_live_run
+                        .as_ref()
+                        .is_some_and(|l| sel_id == Some(l.run_id));
+                    step_header_view(
+                        on_latest,
+                        &mut self.prefer_live_on_latest,
+                        &mut self.trends_mode,
+                    );
                     let _ = self
                         .store
                         .set_pref("trends_mode", self.trends_mode.as_pref());
-                    let lbl = match self.trends_mode {
-                        TrendsMode::Health => "Link Health",
-                        TrendsMode::Latency => "Latency & Jitter",
-                        TrendsMode::Speed => "Download & Upload",
+                    let lbl = if on_latest && self.prefer_live_on_latest {
+                        "Live Quality (latest run)"
+                    } else {
+                        match self.trends_mode {
+                            TrendsMode::Health => "Link Health",
+                            TrendsMode::Latency => "Latency & Jitter",
+                            TrendsMode::Speed => "Download & Upload",
+                        }
                     };
                     if let Ok(mut st) = self.runner.state.lock() {
                         st.status = format!("Header view: {lbl}");
@@ -3229,9 +3313,18 @@ impl BlipTuiApp {
             let selected_row = visible_indices
                 .get(self.selected_idx)
                 .and_then(|&i| self.rows.get(i));
+            let sticky_live = if !self.testing && self.prefer_live_on_latest {
+                self.last_live_run
+                    .as_ref()
+                    .filter(|l| selected_row.is_some_and(|r| r.id == l.run_id))
+            } else {
+                None
+            };
 
             let title = if show_live_quality {
                 " LIVE QUALITY ".to_string()
+            } else if let Some(last) = sticky_live {
+                to_ascii(&format!(" LIVE QUALITY · #{} ", last.run_id))
             } else {
                 match active_idle_mode {
                     TrendsMode::Health => match selected_row {
@@ -3450,6 +3543,130 @@ impl BlipTuiApp {
                         ),
                     ]));
                 }
+                f.render_widget(Paragraph::new(lines), inner_t);
+            } else if let Some(last) = sticky_live {
+                let mut lines: Vec<Line<'static>> = Vec::with_capacity(3);
+                let (bloat_tag, grade_tag, grade_col) = match (last.bloat_ms, last.grade) {
+                    (Some(b), Some(g)) => {
+                        let c = match g {
+                            "A+" | "A" => colors.down,
+                            "B" => colors.accent,
+                            "F" => ratatui::style::Color::Indexed(174),
+                            _ => colors.warn,
+                        };
+                        (format!("+{b:.0}ms"), g, c)
+                    }
+                    _ => ("--".to_string(), "", colors.muted),
+                };
+                let right_len = bloat_tag.len()
+                    + if grade_tag.is_empty() {
+                        0
+                    } else {
+                        1 + grade_tag.len()
+                    };
+                let avail_spark = inner_w.saturating_sub(5 + right_len + 1).max(6);
+                let l_samples: Vec<f64> = last
+                    .loaded_samples
+                    .iter()
+                    .rev()
+                    .take(avail_spark * samples_per_cell)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                let l_spark = if l_samples.is_empty() {
+                    to_ascii("—")
+                } else {
+                    let l_max = l_samples.iter().copied().fold(1.0_f64, f64::max);
+                    let l_min = l_samples.iter().copied().fold(f64::INFINITY, f64::min);
+                    let floor = if l_max > l_min { l_min * 0.8 } else { 0.0 };
+                    let raw = render_sparkline_live(&l_samples, Some(l_max), floor);
+                    let count = raw.chars().count();
+                    if count > avail_spark {
+                        raw.chars().skip(count - avail_spark).collect()
+                    } else {
+                        raw
+                    }
+                };
+                let mut row1 = vec![
+                    Span::styled("Load ", Style::default().fg(colors.muted)),
+                    Span::styled(
+                        format!("{:<w$}", l_spark, w = avail_spark),
+                        Style::default().fg(grade_col),
+                    ),
+                    Span::styled(format!(" {bloat_tag}"), Style::default().fg(grade_col)),
+                ];
+                if !grade_tag.is_empty() {
+                    row1.push(Span::styled(
+                        format!(" {grade_tag}"),
+                        Style::default().fg(grade_col).add_modifier(Modifier::BOLD),
+                    ));
+                }
+                lines.push(Line::from(row1));
+
+                let loss_src = match last.loss_source.as_deref() {
+                    Some("udp") => " STUN",
+                    Some("icmp") => " ICMP",
+                    Some("http") => " HTTP",
+                    _ => "",
+                };
+                let loss_disp = last
+                    .loss_pct
+                    .map(|l| format!("{l:.1}%{loss_src}"))
+                    .unwrap_or_else(|| to_ascii("—"));
+                let loss_col = if last.loss_pct.unwrap_or(0.0) > 0.0 {
+                    colors.warn
+                } else {
+                    colors.white
+                };
+                let strm_disp = match (last.down_streams, last.up_streams) {
+                    (Some(d), Some(u)) if d == u => format!("{d} strm"),
+                    (Some(d), Some(u)) => to_ascii(&format!("↓{d}/↑{u} strm")),
+                    (Some(d), None) => format!("{d} strm"),
+                    _ => String::new(),
+                };
+                let mut row2 = vec![
+                    Span::styled("Loss ", Style::default().fg(colors.muted)),
+                    Span::styled(loss_disp, Style::default().fg(loss_col)),
+                ];
+                if !strm_disp.is_empty() {
+                    row2.push(Span::styled(
+                        to_ascii(" · "),
+                        Style::default().fg(colors.muted),
+                    ));
+                    row2.push(Span::styled(strm_disp, Style::default().fg(colors.accent)));
+                }
+                lines.push(Line::from(row2));
+
+                let fmt_mb = |mb: f64| -> String {
+                    if mb >= 1000.0 {
+                        format!("{:.1}G", mb / 1000.0)
+                    } else {
+                        format!("{:.0}M", mb)
+                    }
+                };
+                let mut row3 = vec![
+                    Span::styled("Xfer ", Style::default().fg(colors.muted)),
+                    Span::styled(
+                        to_ascii(&format!("↓{}", fmt_mb(last.down_mb))),
+                        Style::default().fg(colors.down),
+                    ),
+                ];
+                if !last.download_only {
+                    row3.push(Span::raw(" "));
+                    row3.push(Span::styled(
+                        to_ascii(&format!("↑{}", fmt_mb(last.up_mb))),
+                        Style::default().fg(colors.up),
+                    ));
+                }
+                if last.total_secs > 0.0 {
+                    row3.push(Span::styled(
+                        to_ascii(&format!(" · {:.1}s", last.total_secs)),
+                        Style::default().fg(colors.muted),
+                    ));
+                }
+                lines.push(Line::from(row3));
                 f.render_widget(Paragraph::new(lines), inner_t);
             } else if active_idle_mode == TrendsMode::Health {
                 if let Some(sel) = selected_row {
@@ -5575,22 +5792,35 @@ impl BlipTuiApp {
             ]);
         }
         if inner_w >= 94 {
-            let (t_lbl, t_col) = if self.testing && self.live_peek_mode.is_none() {
-                ("Live", colors.accent)
+            let on_sticky_live = if !self.testing && self.prefer_live_on_latest {
+                let vis = self.visible_row_indices();
+                let sel_id = vis
+                    .get(self.selected_idx)
+                    .and_then(|&i| self.rows.get(i))
+                    .map(|r| r.id);
+                self.last_live_run
+                    .as_ref()
+                    .is_some_and(|l| sel_id == Some(l.run_id))
             } else {
-                let eff = if self.testing {
-                    self.live_peek_mode.unwrap_or(TrendsMode::Health)
-                } else {
-                    self.trends_mode
-                };
-                match eff {
-                    TrendsMode::Health => ("Health", colors.down),
-                    TrendsMode::Latency => {
-                        (if inner_w < 116 { "Ping" } else { "Latency" }, colors.warn)
-                    }
-                    TrendsMode::Speed => ("Speed", colors.accent),
-                }
+                false
             };
+            let (t_lbl, t_col) =
+                if (self.testing && self.live_peek_mode.is_none()) || on_sticky_live {
+                    ("Live", colors.accent)
+                } else {
+                    let eff = if self.testing {
+                        self.live_peek_mode.unwrap_or(TrendsMode::Health)
+                    } else {
+                        self.trends_mode
+                    };
+                    match eff {
+                        TrendsMode::Health => ("Health", colors.down),
+                        TrendsMode::Latency => {
+                            (if inner_w < 116 { "Ping" } else { "Latency" }, colors.warn)
+                        }
+                        TrendsMode::Speed => ("Speed", colors.accent),
+                    }
+                };
             keys.push(("[T]", t_lbl.to_string(), t_col));
             keys.push(("[C]", "Theme".to_string(), colors.accent));
             if !self.testing {
@@ -5746,16 +5976,15 @@ impl BlipTuiApp {
         };
         let row = &self.rows[real_idx];
         let (row_ipv4, row_ipv6) = split_stored_public_ips(&row.ip, &row.ip_v6);
-        let show_dual_ip = !self.privacy && row_ipv4.is_some() && row_ipv6.is_some();
-        let has_visible_v6 = !self.privacy && row_ipv6.is_some();
+        let has_dual_ip = row_ipv4.is_some() && row_ipv6.is_some();
+        let show_dual_ip = !self.privacy && has_dual_ip;
         let two_col = area.width >= 88;
         let w = if two_col {
-            let target_w = if has_visible_v6 { 100u16 } else { 92u16 };
-            target_w.min(area.width.saturating_sub(4))
+            100u16.min(area.width.saturating_sub(4))
         } else {
             70u16.min(area.width.saturating_sub(4))
         };
-        let kv_w = if show_dual_ip { 11 } else { 10 };
+        let kv_w = 11usize;
         let note_budget = (w as usize).saturating_sub(6 + kv_w + 1 + 2).max(16);
         let wrapped_note: Vec<String> = if row.note.trim().is_empty() {
             Vec::new()
@@ -5766,7 +5995,7 @@ impl BlipTuiApp {
         let h = if two_col {
             (21u16 + note_rows_h).min(area.height.saturating_sub(2))
         } else {
-            (22u16 + u16::from(show_dual_ip) + note_rows_h).min(area.height.saturating_sub(2))
+            (22u16 + u16::from(has_dual_ip) + note_rows_h).min(area.height.saturating_sub(2))
         };
         let rect = Rect::new(
             area.width.saturating_sub(w) / 2,

@@ -489,9 +489,14 @@ and
 .RB ( down / up ).
 During an active test, automatically displays
 .B Live Quality
-(live loaded-latency sparkline, active streams, loss, and transfer countdown), with
+(live loaded-latency sparkline, active streams, loss, and transfer countdown),
+and keeps the completed run's
+.B Live Quality
+card sticky on that session's latest run as an extra
 .B T
-able to peek at historical Latency/Speed mid-test.
+cycle
+.RB ( Live " -> " Health " -> " Latency " -> " Speed " -> " Live )
+while older rows continue showing your normal view.
 .TP
 .B C
 Cycle the active color theme in the main view (10 built-in themes); copy the

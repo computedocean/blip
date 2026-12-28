@@ -106,6 +106,7 @@ pub struct RunnerState {
     pub live_up_samples: Vec<f64>,
     pub live_ping_samples: Vec<f64>,
     pub live_loaded_lat_samples: Vec<f64>,
+    pub live_run_loaded_samples: Vec<f64>,
     pub live_idle_ping_ms: Option<f64>,
     pub live_loaded_bloat_ms: Option<f64>,
     pub live_active_streams: usize,
@@ -158,6 +159,7 @@ impl Default for RunnerState {
             live_up_samples: Vec::new(),
             live_ping_samples: Vec::new(),
             live_loaded_lat_samples: Vec::new(),
+            live_run_loaded_samples: Vec::new(),
             live_idle_ping_ms: None,
             live_loaded_bloat_ms: None,
             live_active_streams: 0,
@@ -737,6 +739,7 @@ impl SpeedTestRunner {
             st.progress = 0.12;
             st.live_ping_samples.clear();
             st.live_loaded_lat_samples.clear();
+            st.live_run_loaded_samples.clear();
             st.live_idle_ping_ms = None;
             st.live_loaded_bloat_ms = None;
             st.live_active_streams = 0;
@@ -4142,6 +4145,11 @@ impl LoadedLatencyProbe {
                         if st.live_loaded_lat_samples.len() > 64 {
                             let drain = st.live_loaded_lat_samples.len() - 64;
                             st.live_loaded_lat_samples.drain(0..drain);
+                        }
+                        st.live_run_loaded_samples.push(ms);
+                        if st.live_run_loaded_samples.len() > 128 {
+                            let drain = st.live_run_loaded_samples.len() - 128;
+                            st.live_run_loaded_samples.drain(0..drain);
                         }
                         if let Some(idle) = st.live_idle_ping_ms {
                             st.live_loaded_bloat_ms = Some((med - idle).max(0.0));

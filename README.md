@@ -260,7 +260,7 @@ Requires a terminal of at least **80×24** characters (smaller windows display a
 | `E` | Open two-step Export Preview modal (`CSV`, `JSON`, `Markdown` tabs, live preview, save/copy) |
 | `D` | Delete the selected run from SQLite history (opens confirmation modal) |
 | `G` | Open Server / Country picker modal |
-| `T` | Cycle top-right header panel: `Link Health` (Score, bloat/`p95`, steady-state min–max speed range) → `Latency (P/J)` → `Speed (↓/↑)`; peeks at history mid-test while `Live Quality` runs |
+| `T` | Cycle top-right header panel: `Link Health` (Score, bloat/`p95`, steady-state min–max speed range) → `Latency (P/J)` → `Speed (↓/↑)`; sticks on `Live Quality` as an extra cycle for the current session's latest run and peeks at history mid-test |
 | `C` | Cycle color theme |
 | `Y` | Cycle glyph mode (`Unicode` / `Nerd Font` / `ASCII`) |
 | `W` | Cycle text weight (`Crisp` / `Soft` / `Light`) |
