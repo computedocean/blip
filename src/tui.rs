@@ -229,6 +229,26 @@ impl ServerFormState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoteSaveError {
+    MissingRun,
+    WriteFailed,
+}
+
+pub(crate) fn save_note_draft(
+    store: &HistoryStore,
+    run_id: i64,
+    draft: &str,
+) -> Result<String, NoteSaveError> {
+    let clean = sanitize_run_note(draft);
+    match store.update_note(run_id, &clean) {
+        Ok(true) if clean.is_empty() => Ok(format!("Cleared note on run #{run_id}.")),
+        Ok(true) => Ok(format!("Saved note on run #{run_id}.")),
+        Ok(false) => Err(NoteSaveError::MissingRun),
+        Err(_) => Err(NoteSaveError::WriteFailed),
+    }
+}
+
 #[derive(Debug, Clone)]
 enum ExportFeedback {
     Saved {
@@ -457,6 +477,7 @@ pub struct BlipTuiApp {
     pending_note: Option<String>,
     note_edit_run_id: Option<i64>,
     note_edit_buf: String,
+    note_edit_error: Option<NoteSaveError>,
     note_edit_return_to_detail: bool,
 }
 
@@ -1108,6 +1129,7 @@ impl BlipTuiApp {
             pending_note,
             note_edit_run_id: None,
             note_edit_buf: String::new(),
+            note_edit_error: None,
             note_edit_return_to_detail: false,
         })
     }
@@ -2037,16 +2059,28 @@ impl BlipTuiApp {
                 KeyCode::Esc => {
                     self.note_edit_run_id = None;
                     self.note_edit_buf.clear();
-                    self.modal = if self.note_edit_return_to_detail {
+                    self.modal = if self.note_edit_error == Some(NoteSaveError::MissingRun) {
+                        self.reload_scoped_rows();
+                        let count = self.visible_row_indices().len();
+                        self.selected_idx = self.selected_idx.min(count.saturating_sub(1));
+                        ModalKind::None
+                    } else if self.note_edit_return_to_detail {
                         ModalKind::Detail
                     } else {
                         ModalKind::None
                     };
                 }
                 KeyCode::Enter => {
-                    if let Some(run_id) = self.note_edit_run_id.take() {
-                        let clean = sanitize_run_note(&self.note_edit_buf);
-                        let _ = self.store.update_note(run_id, &clean);
+                    if let Some(run_id) = self.note_edit_run_id {
+                        let status = match save_note_draft(&self.store, run_id, &self.note_edit_buf)
+                        {
+                            Ok(status) => status,
+                            Err(error) => {
+                                self.note_edit_error = Some(error);
+                                return false;
+                            }
+                        };
+                        self.note_edit_run_id = None;
                         self.reload_scoped_rows();
                         let vis = self.visible_row_indices();
                         if let Some(pos) = vis.iter().position(|&idx| self.rows[idx].id == run_id) {
@@ -2056,11 +2090,7 @@ impl BlipTuiApp {
                         }
                         if !self.testing {
                             if let Ok(mut st) = self.runner.state.lock() {
-                                st.status = if clean.is_empty() {
-                                    format!("Cleared note on run #{run_id}.")
-                                } else {
-                                    format!("Saved note on run #{run_id}.")
-                                };
+                                st.status = status;
                             }
                         }
                     }
@@ -6587,6 +6617,7 @@ impl BlipTuiApp {
         let row = &self.rows[real_idx];
         self.note_edit_run_id = Some(row.id);
         self.note_edit_buf = row.note.clone();
+        self.note_edit_error = None;
         self.note_edit_return_to_detail = from_detail;
         self.modal = ModalKind::EditNote;
     }
@@ -6700,6 +6731,23 @@ impl BlipTuiApp {
         };
         f.render_widget(Paragraph::new(styled_lines), input_inner);
 
+        if let Some(error) = self.note_edit_error {
+            let message = match error {
+                NoteSaveError::MissingRun => "Run no longer exists. Copy your note before closing.",
+                NoteSaveError::WriteFailed => "Could not save note. Press Enter to retry.",
+            };
+            f.render_widget(
+                Paragraph::new(message)
+                    .style(
+                        Style::default()
+                            .fg(colors.warn)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                    .centered(),
+                Rect::new(inner.x, input_area.bottom(), inner.width, 1),
+            );
+        }
+
         let sep_y = inner.y + inner.height.saturating_sub(2);
         let footer_y = inner.y + inner.height.saturating_sub(1);
         f.render_widget(
@@ -6709,7 +6757,11 @@ impl BlipTuiApp {
         );
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                to_ascii("Enter Save   Ctrl+U Clear   Esc Cancel"),
+                if self.note_edit_error == Some(NoteSaveError::MissingRun) {
+                    "Esc Discard draft"
+                } else {
+                    "Enter Save   Ctrl+U Clear   Esc Cancel"
+                },
                 Style::default().fg(colors.muted),
             )))
             .centered(),
