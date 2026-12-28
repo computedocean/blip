@@ -4,6 +4,17 @@ All notable changes to `blip` — including pre-releases — are documented in t
 
 ## [Unreleased]
 
+### Highlights
+- **Built-in `blip --serve` mode:** Run your own speed-test server for LAN, homelab, and Tailscale tests with a live TUI monitor or headless CLI.
+- **Overhauled `[G]` Server Picker & verified registry:** Signed global server list, live RTT sorting, `Link` capacity tiers, favorites, and custom servers.
+- **Run notes (`[N]` / `--note`):** Annotate runs with mid-line editing, `Ctrl+Y` copy, search, and export parity.
+- **Dual-stack Public IPv4 & IPv6:** Automatic IPv4 and IPv6 detection with full Privacy Mode redaction.
+- **Redesigned header & richer run metrics:** `LINK HEALTH` / sticky `LIVE QUALITY` panel, steady-state min-max speed ranges, and per-direction stream counts.
+- **Multi-instance auto-refresh:** Open TUI sessions automatically sync when another `blip` window or CLI run updates history.
+- **Corporate TLS support:** Native OS CA trust store plus `--ca-cert` for private PEM bundles.
+- **Friendly `[U]` release notes:** Clean Highlights view in the Update modal with `[D]` to expand full details.
+- **Contributor shout-out:** Thanks `@vinzify` for fixing unsaved note handling on SQLite errors or deleted runs (#69)!
+
 ### Added
 - **System CA Trust Store & Custom `--ca-cert` Support ([#54](https://github.com/picogeeks/blip/issues/54)):**
   - `blip` now loads OS native CA certificates (`rustls-native-certs` across macOS Keychain, Windows Certificate Store, and Linux `/etc/ssl/certs`) by default alongside bundled `webpki-roots` fallback (zero OpenSSL dependency), enabling corporate TLS proxies out of the box.
@@ -48,6 +59,11 @@ All notable changes to `blip` — including pre-releases — are documented in t
   - Emitted per-phase active and steady-state durations (`down_elapsed_s`, `up_elapsed_s`, `down_steady_secs`, `up_steady_secs`) under `timings` in `blip --cli --json` and persisted `down_mb`, `up_mb`, per-phase durations, and `same_runner_baseline` A/B comparison metadata in `blip-bench/stage3_field.py` / `publish_ci_ledger.py` -> `benchmarks/public/releases.json` & `docs/benchmarks/index.html`.
 
 ## [v0.11.1] - 2026-12-26
+
+### Highlights
+- **Faster multi-gigabit uploads:** Smarter upload stream/chunk seeding lifts high-RTT multi-gigabit upload speeds (+88% on Azure CI) without affecting slow-DSL accuracy.
+- **CI benchmark ledger continuity:** Release benchmarks now preserve prior versions side-by-side (`v0.10.2` -> `v0.11.0` -> `v0.11.1`) on the same runner.
+- **Linux loopback stability & release parity:** Fixed Linux `SO_RCVBUF` stalls on slow profiles and added automated version/doc parity checks.
 
 ### Fixed & Improved
 - **Multi-Gigabit High-RTT Upload Ramp-Up ([#50](https://github.com/picogeeks/blip/issues/50)):**

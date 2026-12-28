@@ -6265,3 +6265,52 @@ fn test_multi_instance_data_version_delete_and_note_editor() {
     assert_eq!(lines2[1].iter().collect::<String>(), "world test");
     assert_eq!((cl2, cc2), (1, 1)); // 'o' in "world"
 }
+
+#[test]
+fn test_release_notes_highlights_and_markdown_cleanup() {
+    use crate::update::{
+        extract_highlights_section, format_notes_plain_line, has_details_beyond_highlights,
+        strip_markdown_links,
+    };
+
+    let sample = "\
+### Highlights
+- **Fast uploads:** Better multi-gigabit ramp.
+- **Run notes (`[N]`):** Edit and copy notes cleanly.
+
+### Added
+- Detailed bullet ([#54](https://github.com/picogeeks/blip/issues/54)).
+";
+
+    let hi = extract_highlights_section(sample).expect("highlights found");
+    assert!(hi.contains("**Fast uploads:**"));
+    assert!(!hi.contains("Detailed bullet"));
+    assert!(has_details_beyond_highlights(sample));
+
+    let hi_only = "### Highlights\n- Just one highlight\n";
+    assert_eq!(
+        extract_highlights_section(hi_only).as_deref(),
+        Some("- Just one highlight")
+    );
+    assert!(!has_details_beyond_highlights(hi_only));
+
+    let no_hi = "### Added\n- Legacy release without highlights\n";
+    assert_eq!(extract_highlights_section(no_hi), None);
+    assert!(!has_details_beyond_highlights(no_hi));
+
+    // Preserves TUI key hints like [G]/[N] while stripping full http(s) markdown links
+    assert_eq!(
+        strip_markdown_links(
+            "Overhauled [G] Picker ([#55](https://github.com/picogeeks/blip/issues/55)) and [N] notes"
+        ),
+        "Overhauled [G] Picker (#55) and [N] notes"
+    );
+
+    let plain = format_notes_plain_line(
+        "- **Built-in `blip --serve`:** Added server ([#57](https://github.com/picogeeks/blip/issues/57))",
+    );
+    assert!(!plain.contains("**"));
+    assert!(!plain.contains('`'));
+    assert!(!plain.contains("https://"));
+    assert!(plain.contains("Built-in blip --serve: Added server (#57)"));
+}

@@ -75,6 +75,96 @@ pub fn current_version_changelog() -> Option<String> {
     extract_changelog_section(EMBEDDED_CHANGELOG, VERSION)
 }
 
+/// Extract the `### Highlights` subsection from a release's changelog body, if present.
+pub fn extract_highlights_section(section: &str) -> Option<String> {
+    let mut capturing = false;
+    let mut lines: Vec<&str> = Vec::new();
+    for line in section.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("### ") || trimmed.starts_with("## ") {
+            if capturing {
+                break;
+            }
+            if trimmed.eq_ignore_ascii_case("### highlights") {
+                capturing = true;
+            }
+            continue;
+        }
+        if capturing {
+            lines.push(line);
+        }
+    }
+    let body = lines.join("\n").trim().to_string();
+    if body.is_empty() {
+        None
+    } else {
+        Some(body)
+    }
+}
+
+/// Returns `true` when `section` contains a `### Highlights` block plus at least
+/// one additional `### ` subsection (so UIs can offer a Highlights/Details toggle).
+pub fn has_details_beyond_highlights(section: &str) -> bool {
+    if extract_highlights_section(section).is_none() {
+        return false;
+    }
+    section.lines().any(|line| {
+        let t = line.trim();
+        t.starts_with("### ") && !t.eq_ignore_ascii_case("### highlights")
+    })
+}
+
+/// Replace inline Markdown links `[label](https://...)` with just `label` so
+/// raw GitHub URLs never clutter narrow terminal views.
+pub fn strip_markdown_links(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(open_b) = rest.find('[') {
+        out.push_str(&rest[..open_b]);
+        let after_open = &rest[open_b + 1..];
+        let Some(close_b) = after_open.find(']') else {
+            out.push_str(&rest[open_b..]);
+            return out;
+        };
+        let label = &after_open[..close_b];
+        let after_close = &after_open[close_b + 1..];
+        if let Some(after_paren) = after_close.strip_prefix('(') {
+            if let Some(close_p) = after_paren.find(')') {
+                let target = after_paren[..close_p].trim();
+                if target.starts_with("http://") || target.starts_with("https://") {
+                    out.push_str(label);
+                    rest = &after_paren[close_p + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push('[');
+        out.push_str(label);
+        out.push(']');
+        rest = after_close;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Render a single Markdown release-note line cleanly for plain CLI output:
+/// strips link URLs, bold `**` markers, and inline code backticks.
+pub fn format_notes_plain_line(raw: &str) -> String {
+    let linked = strip_markdown_links(raw.trim_end());
+    let no_bold = linked.replace("**", "");
+    let no_code = no_bold.replace('`', "");
+    let trimmed_start = no_code.trim_start();
+    let indent_len = no_code.len() - trimmed_start.len();
+    if let Some(rest) = trimmed_start.strip_prefix("- ") {
+        let bullet = if indent_len >= 2 { "  - " } else { "• " };
+        crate::constants::to_ascii(&format!("{bullet}{rest}"))
+    } else if let Some(rest) = trimmed_start.strip_prefix("### ") {
+        crate::constants::to_ascii(rest.trim())
+    } else {
+        crate::constants::to_ascii(&no_code)
+    }
+}
+
 fn sanitize_notes(raw: &str) -> Option<String> {
     let normalized = raw.replace("\r\n", "\n");
     let cleaned = strip_terminal_escapes(&normalized, true);

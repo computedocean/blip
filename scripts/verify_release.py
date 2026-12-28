@@ -194,13 +194,32 @@ class Verifier:
 
         changelog = REPO_ROOT / "CHANGELOG.md"
         if changelog.exists():
-            m_cl = re.search(r"(?m)^## \[v([^\]]+)\]", changelog.read_text(encoding="utf-8"))
+            cl_text = changelog.read_text(encoding="utf-8")
+            m_cl = re.search(r"(?m)^## \[v([^\]]+)\]", cl_text)
             cl_ver = m_cl.group(1) if m_cl else ""
             self.check(
                 f"CHANGELOG.md top release heading matches v{cargo_ver}",
                 cl_ver == cargo_ver,
                 f"top heading is v{cl_ver!r}",
             )
+            if m_cl:
+                after_top = cl_text[m_cl.end() :]
+                next_rel = re.search(r"(?m)^## \[", after_top)
+                top_body = after_top[: next_rel.start()] if next_rel else after_top
+                m_hi = re.search(
+                    r"(?ims)^###\s+Highlights\s*$(.*?)(?=^###\s+|\Z)",
+                    top_body,
+                )
+                hi_body = m_hi.group(1).strip() if m_hi else ""
+                hi_bullets = [
+                    ln for ln in hi_body.splitlines() if ln.strip().startswith("- ")
+                ]
+                has_raw_url = "http://" in hi_body or "https://" in hi_body
+                self.check(
+                    f"CHANGELOG.md v{cargo_ver} has friendly ### Highlights bullets (no raw URLs)",
+                    bool(hi_bullets) and not has_raw_url,
+                    f"bullets={len(hi_bullets)}, has_raw_url={has_raw_url}",
+                )
 
         readme = REPO_ROOT / "README.md"
         if readme.exists():

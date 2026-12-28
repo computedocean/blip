@@ -49,8 +49,9 @@ use crate::theme::{next_theme, normalize_theme_name, TuiColors};
 use crate::update::{
     auto_update_check_enabled, channel_label, check_for_update, copy_to_clipboard,
     current_version_changelog, default_update_cache_path, detect_install_channel,
-    effective_release_notes_and_url, open_path, open_url, remember_update_prompt,
-    should_auto_prompt_update, update_badge_text, upgrade_command, UpdateInfo, RELEASES_URL,
+    effective_release_notes_and_url, extract_highlights_section, has_details_beyond_highlights,
+    open_path, open_url, remember_update_prompt, should_auto_prompt_update, strip_markdown_links,
+    update_badge_text, upgrade_command, UpdateInfo, RELEASES_URL,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -373,6 +374,209 @@ pub(crate) fn resolve_external_sync_selection(
     (0, false)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MdSegKind {
+    Plain,
+    Bold,
+    Code,
+}
+
+fn parse_inline_markdown_segments(text: &str) -> Vec<(String, MdSegKind)> {
+    let linked = to_ascii(&strip_markdown_links(text));
+    let mut out: Vec<(String, MdSegKind)> = Vec::new();
+    let mut rest = linked.as_str();
+    while !rest.is_empty() {
+        let next_bold = rest.find("**");
+        let next_code = rest.find('`');
+        let next_pos = match (next_bold, next_code) {
+            (Some(b), Some(c)) => Some((b.min(c), b <= c)),
+            (Some(b), None) => Some((b, true)),
+            (None, Some(c)) => Some((c, false)),
+            (None, None) => None,
+        };
+        let Some((pos, is_bold)) = next_pos else {
+            out.push((rest.to_string(), MdSegKind::Plain));
+            break;
+        };
+        if pos > 0 {
+            out.push((rest[..pos].to_string(), MdSegKind::Plain));
+        }
+        if is_bold {
+            let after = &rest[pos + 2..];
+            if let Some(end) = after.find("**") {
+                if end > 0 {
+                    out.push((after[..end].to_string(), MdSegKind::Bold));
+                }
+                rest = &after[end + 2..];
+            } else {
+                out.push(("**".to_string(), MdSegKind::Plain));
+                rest = after;
+            }
+        } else {
+            let after = &rest[pos + 1..];
+            if let Some(end) = after.find('`') {
+                if end > 0 {
+                    out.push((after[..end].to_string(), MdSegKind::Code));
+                }
+                rest = &after[end + 1..];
+            } else {
+                out.push(("`".to_string(), MdSegKind::Plain));
+                rest = after;
+            }
+        }
+    }
+    out
+}
+
+/// Format release notes / changelog Markdown into clean, wrapped ratatui lines:
+/// strips raw Markdown URLs, styles `**bold**` and `` `code` ``, and aligns
+/// hanging indents cleanly for bullets.
+fn format_update_notes_lines(
+    notes: &str,
+    wrap_w: usize,
+    colors: &TuiColors,
+    highlight_mode: bool,
+) -> Vec<Line<'static>> {
+    let w = wrap_w.max(16);
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let uni = use_unicode();
+
+    for raw_line in notes.lines() {
+        let trimmed_end = raw_line.trim_end();
+        let trimmed = trimmed_end.trim();
+        if trimmed.is_empty() {
+            if out.last().is_some_and(|l| !l.spans.is_empty()) {
+                out.push(Line::from(Vec::<Span<'static>>::new()));
+            }
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            let hdr_txt = trimmed.trim_start_matches('#').trim();
+            if highlight_mode && hdr_txt.eq_ignore_ascii_case("highlights") {
+                continue;
+            }
+            if out.last().is_some_and(|l| !l.spans.is_empty()) {
+                out.push(Line::from(Vec::<Span<'static>>::new()));
+            }
+            out.push(Line::from(Span::styled(
+                to_ascii(hdr_txt),
+                Style::default()
+                    .fg(colors.down)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            continue;
+        }
+
+        let leading_spaces = trimmed_end.len() - trimmed_end.trim_start().len();
+        let (first_prefix, cont_prefix, prefix_style, body_text, plain_style) = if let Some(rest) =
+            trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("* "))
+        {
+            if leading_spaces >= 2 {
+                (
+                    "  - ".to_string(),
+                    "    ".to_string(),
+                    Style::default().fg(colors.muted),
+                    rest,
+                    Style::default().fg(colors.muted),
+                )
+            } else {
+                let b = if uni { "• " } else { "- " };
+                (
+                    b.to_string(),
+                    "  ".to_string(),
+                    Style::default().fg(colors.accent),
+                    rest,
+                    Style::default().fg(if highlight_mode {
+                        colors.white
+                    } else {
+                        colors.muted
+                    }),
+                )
+            }
+        } else {
+            (
+                String::new(),
+                String::new(),
+                Style::default().fg(colors.muted),
+                trimmed,
+                Style::default().fg(colors.muted),
+            )
+        };
+
+        let segs = parse_inline_markdown_segments(body_text);
+        let mut words: Vec<(String, Style)> = Vec::new();
+        for (txt, kind) in segs {
+            let st = match kind {
+                MdSegKind::Plain => plain_style,
+                MdSegKind::Bold => Style::default()
+                    .fg(colors.white)
+                    .add_modifier(Modifier::BOLD),
+                MdSegKind::Code => Style::default().fg(colors.accent),
+            };
+            let mut buf = String::new();
+            let mut in_space = false;
+            for ch in txt.chars() {
+                if ch.is_whitespace() {
+                    if !buf.is_empty() {
+                        words.push((std::mem::take(&mut buf), st));
+                    }
+                    if !in_space && !words.is_empty() {
+                        words.push((" ".to_string(), plain_style));
+                        in_space = true;
+                    }
+                } else {
+                    in_space = false;
+                    buf.push(ch);
+                }
+            }
+            if !buf.is_empty() {
+                words.push((buf, st));
+            }
+        }
+
+        let mut cur_spans: Vec<Span<'static>> = Vec::new();
+        let mut cur_len = 0usize;
+        if !first_prefix.is_empty() {
+            cur_len = first_prefix.chars().count();
+            cur_spans.push(Span::styled(first_prefix, prefix_style));
+        }
+        let cont_len = cont_prefix.chars().count();
+
+        for (tok, st) in words {
+            let tok_len = tok.chars().count();
+            if tok == " " {
+                if cur_len > cont_len && cur_len < w {
+                    cur_spans.push(Span::styled(" ", st));
+                    cur_len += 1;
+                }
+                continue;
+            }
+            if cur_len > cont_len && cur_len + tok_len > w {
+                if cur_spans.last().is_some_and(|s| s.content == " ") {
+                    cur_spans.pop();
+                }
+                out.push(Line::from(cur_spans));
+                cur_spans = Vec::new();
+                cur_len = cont_len;
+                if !cont_prefix.is_empty() {
+                    cur_spans.push(Span::styled(cont_prefix.clone(), prefix_style));
+                }
+            }
+            cur_spans.push(Span::styled(tok, st));
+            cur_len += tok_len;
+        }
+        if !cur_spans.is_empty() {
+            out.push(Line::from(cur_spans));
+        }
+    }
+    while out.last().is_some_and(|l| l.spans.is_empty()) {
+        out.pop();
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 enum ExportFeedback {
     Saved {
@@ -560,6 +764,7 @@ pub struct BlipTuiApp {
     update_info: Option<UpdateInfo>,
     update_prompted: bool,
     update_scroll: usize,
+    update_show_details: bool,
     clipboard_msg: Option<(String, Instant)>,
     test_started_at: Option<Instant>,
     check_updates: bool,
@@ -1218,6 +1423,7 @@ impl BlipTuiApp {
             update_info: None,
             update_prompted: false,
             update_scroll: 0,
+            update_show_details: false,
             clipboard_msg: None,
             test_started_at: None,
             check_updates,
@@ -2603,6 +2809,17 @@ impl BlipTuiApp {
                     }
                     self.modal = ModalKind::None;
                 }
+                KeyCode::Char('d' | 'D') => {
+                    let raw = self
+                        .update_info
+                        .as_ref()
+                        .and_then(|u| effective_release_notes_and_url(u).0)
+                        .or_else(current_version_changelog);
+                    if raw.as_deref().is_some_and(has_details_beyond_highlights) {
+                        self.update_show_details = !self.update_show_details;
+                        self.update_scroll = 0;
+                    }
+                }
                 KeyCode::Up | KeyCode::Char('k' | 'K') => {
                     self.update_scroll = self.update_scroll.saturating_sub(1);
                 }
@@ -3178,6 +3395,7 @@ impl BlipTuiApp {
                     self.update_rx = Some(rx);
                 }
                 self.update_scroll = 0;
+                self.update_show_details = false;
                 self.clipboard_msg = None;
                 self.modal = ModalKind::Update;
             }
@@ -7747,27 +7965,52 @@ impl BlipTuiApp {
         border_type: BorderType,
     ) {
         let current_notes = current_version_changelog();
-        let (is_update_avail, release_url, notes_heading, raw_notes) = match &self.update_info {
+        let (is_update_avail, release_url, version_label, raw_notes) = match &self.update_info {
             Some(info) if info.update_available => {
-                let tag = info.latest.as_deref().unwrap_or("latest");
+                let tag = info.latest.as_deref().unwrap_or("latest").to_string();
                 let (notes, url) = effective_release_notes_and_url(info);
-                (true, url, format!("What's New in {tag}"), notes)
+                (true, url, tag, notes)
             }
             Some(info) => {
                 let (notes, url) = effective_release_notes_and_url(info);
-                (false, url, format!("Changelog (v{VERSION})"), notes)
+                (false, url, format!("v{VERSION}"), notes)
             }
             None => (
                 false,
                 format!("{RELEASES_URL}/latest"),
-                format!("Changelog (v{VERSION})"),
+                format!("v{VERSION}"),
                 current_notes,
             ),
         };
 
-        let has_notes = raw_notes.as_ref().is_some_and(|s| !s.trim().is_empty());
-        let w = 72u16.min(area.width.saturating_sub(4));
-        let desired_h: u16 = if has_notes { 19 } else { 13 };
+        let has_more_details = raw_notes
+            .as_deref()
+            .is_some_and(has_details_beyond_highlights);
+        let showing_details = has_more_details && self.update_show_details;
+        let display_notes: Option<String> = raw_notes.as_deref().map(|n| {
+            if has_more_details && !showing_details {
+                extract_highlights_section(n).unwrap_or_else(|| n.to_string())
+            } else {
+                n.to_string()
+            }
+        });
+        let notes_heading = if is_update_avail {
+            if showing_details {
+                format!("Full Details ({version_label})")
+            } else {
+                format!("What's New in {version_label}")
+            }
+        } else if showing_details {
+            format!("Full Changelog ({version_label})")
+        } else if has_more_details {
+            format!("Highlights ({version_label})")
+        } else {
+            format!("Changelog ({version_label})")
+        };
+
+        let has_notes = display_notes.as_ref().is_some_and(|s| !s.trim().is_empty());
+        let w = 76u16.min(area.width.saturating_sub(4));
+        let desired_h: u16 = if has_notes { 22 } else { 13 };
         let h = desired_h.min(area.height.saturating_sub(4));
         let rect = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
         f.render_widget(Clear, rect);
@@ -7780,7 +8023,7 @@ impl BlipTuiApp {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(border_type)
-            .padding(Padding::new(2, 2, 1, 1))
+            .padding(Padding::horizontal(1))
             .border_style(Style::default().fg(border_col))
             .title(Span::styled(
                 if is_update_avail {
@@ -7792,7 +8035,7 @@ impl BlipTuiApp {
             ));
         let inner = block.inner(rect);
         f.render_widget(block, rect);
-        if inner.height < 5 || inner.width < 20 {
+        if inner.height < 6 || inner.width < 20 {
             return;
         }
 
@@ -7852,99 +8095,56 @@ impl BlipTuiApp {
         ]));
 
         let header_h = header_lines.len() as u16;
+        let content_x = inner.x + 1;
+        let content_w = inner.width.saturating_sub(2);
         f.render_widget(
             Paragraph::new(header_lines),
-            Rect::new(inner.x, inner.y, inner.width, header_h.min(inner.height)),
+            Rect::new(
+                content_x,
+                inner.y + 1,
+                content_w,
+                header_h.min(inner.height),
+            ),
         );
 
-        let mut can_scroll = false;
-        // Reserve bottom 2 rows: feedback line + footer keybinds
-        let notes_y = inner.y + header_h + 1;
         let footer_y = inner.y + inner.height.saturating_sub(1);
-        let msg_y = footer_y.saturating_sub(1);
+        let sep_y = footer_y.saturating_sub(1);
+        let has_feedback = self.clipboard_msg.is_some();
+        let msg_y = sep_y.saturating_sub(u16::from(has_feedback));
+        let notes_y = inner.y + 1 + header_h + 1;
 
-        if let Some(ref notes) = raw_notes {
+        let mut can_scroll = false;
+        let mut total_lines = 0usize;
+        let mut view_h = 0usize;
+
+        if let Some(ref notes) = display_notes {
             if msg_y > notes_y + 1 {
-                let wrap_w = (inner.width as usize).saturating_sub(2).max(16);
-                let mut wrapped: Vec<(String, bool)> = Vec::new();
-                for raw_line in notes.lines() {
-                    let clean = to_ascii(raw_line.trim_end());
-                    let is_hdr = clean.starts_with('#');
-                    let display = if is_hdr {
-                        clean.trim_start_matches('#').trim().to_string()
-                    } else {
-                        clean
-                    };
-                    if display.is_empty() {
-                        if wrapped.last().is_some_and(|(s, _)| !s.is_empty()) {
-                            wrapped.push((String::new(), false));
-                        }
-                        continue;
-                    }
-                    // Simple word-wrap to fit modal width cleanly
-                    let mut cur = String::new();
-                    for word in display.split_whitespace() {
-                        if cur.is_empty() {
-                            cur.push_str(word);
-                        } else if cur.chars().count() + 1 + word.chars().count() <= wrap_w {
-                            cur.push(' ');
-                            cur.push_str(word);
-                        } else {
-                            wrapped.push((cur, is_hdr));
-                            cur = format!("  {word}");
-                        }
-                    }
-                    if !cur.is_empty() {
-                        wrapped.push((cur, is_hdr));
-                    }
-                }
-
-                let view_h = (msg_y - notes_y - 1) as usize;
-                can_scroll = wrapped.len() > view_h;
-                let max_scroll = wrapped.len().saturating_sub(view_h);
+                let wrap_w = (content_w as usize).max(16);
+                let styled_all = format_update_notes_lines(notes, wrap_w, colors, !showing_details);
+                total_lines = styled_all.len();
+                view_h = (msg_y - notes_y - 1) as usize;
+                can_scroll = total_lines > view_h;
+                let max_scroll = total_lines.saturating_sub(view_h);
                 if self.update_scroll > max_scroll {
                     self.update_scroll = max_scroll;
                 }
-                let scroll_tag = if can_scroll {
-                    format!(
-                        " ({}-{}/{})",
-                        self.update_scroll + 1,
-                        (self.update_scroll + view_h).min(wrapped.len()),
-                        wrapped.len()
-                    )
-                } else {
-                    String::new()
-                };
                 f.render_widget(
-                    Paragraph::new(Line::from(vec![
-                        Span::styled(
-                            notes_heading,
-                            Style::default()
-                                .fg(colors.white)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(scroll_tag, Style::default().fg(colors.muted)),
-                    ])),
-                    Rect::new(inner.x, notes_y, inner.width, 1),
+                    Paragraph::new(Line::from(Span::styled(
+                        notes_heading,
+                        Style::default()
+                            .fg(colors.white)
+                            .add_modifier(Modifier::BOLD),
+                    ))),
+                    Rect::new(content_x, notes_y, content_w, 1),
                 );
-                let visible_lines: Vec<Line<'static>> = wrapped
+                let visible_lines: Vec<Line<'static>> = styled_all
                     .into_iter()
                     .skip(self.update_scroll)
                     .take(view_h)
-                    .map(|(txt, is_hdr)| {
-                        let st = if is_hdr {
-                            Style::default()
-                                .fg(colors.down)
-                                .add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default().fg(colors.muted)
-                        };
-                        Line::from(Span::styled(txt, st))
-                    })
                     .collect();
                 f.render_widget(
                     Paragraph::new(visible_lines),
-                    Rect::new(inner.x, notes_y + 1, inner.width, view_h as u16),
+                    Rect::new(content_x, notes_y + 1, content_w, view_h as u16),
                 );
             }
         }
@@ -7956,24 +8156,43 @@ impl BlipTuiApp {
                 colors.down
             };
             f.render_widget(
-                Paragraph::new(Span::styled(msg.as_str(), Style::default().fg(col))),
-                Rect::new(inner.x, msg_y, inner.width, 1),
+                Paragraph::new(Span::styled(msg.as_str(), Style::default().fg(col))).centered(),
+                Rect::new(content_x, msg_y, content_w, 1),
             );
         }
 
-        let mut footer_parts = vec!["[C] Copy", "[O] Open release"];
+        render_bottom_sep_with_scroll(
+            f,
+            inner.x,
+            sep_y,
+            inner.width,
+            self.update_scroll,
+            view_h,
+            total_lines,
+            colors,
+        );
+
+        let mut footer_parts = vec!["[C] Copy", "[O] Open"];
+        if has_more_details {
+            footer_parts.push(if showing_details {
+                "[D] Highlights"
+            } else {
+                "[D] Details"
+            });
+        }
         if is_update_avail {
             footer_parts.push("[R] Remind");
         }
         if can_scroll {
             footer_parts.push("↑/↓ Scroll");
         }
-        footer_parts.push("[Esc] Close");
+        footer_parts.push("Esc Close");
         f.render_widget(
             Paragraph::new(Span::styled(
-                to_ascii(&footer_parts.join("  ")),
+                to_ascii(&footer_parts.join("   ")),
                 Style::default().fg(colors.muted),
-            )),
+            ))
+            .centered(),
             Rect::new(inner.x, footer_y, inner.width, 1),
         );
     }

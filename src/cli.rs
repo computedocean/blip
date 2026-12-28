@@ -2030,25 +2030,32 @@ pub fn run_cli_check_update(
         );
     }
     if let Some(ref notes) = effective_notes {
+        let has_more = crate::update::has_details_beyond_highlights(notes);
+        let shown = if has_more {
+            crate::update::extract_highlights_section(notes).unwrap_or_else(|| notes.clone())
+        } else {
+            notes.clone()
+        };
         let heading = if info.update_available {
             format!("What's new in {latest_ver}:")
         } else {
-            format!("Release notes (v{VERSION}):")
+            format!("Highlights (v{VERSION}):")
         };
         println!();
         println!("{}", out.style(&format!("  {heading}"), &["white", "bold"]));
-        let note_lines: Vec<&str> = notes.lines().collect();
+        let note_lines: Vec<String> = shown
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(crate::update::format_notes_plain_line)
+            .collect();
         let max_lines = 16usize;
         for line in note_lines.iter().take(max_lines) {
-            println!(
-                "{}",
-                out.style(&format!("  {}", to_ascii(line)), &["muted"])
-            );
+            println!("{}", out.style(&format!("  {line}"), &["muted"]));
         }
-        if note_lines.len() > max_lines {
+        if has_more || note_lines.len() > max_lines {
             println!(
                 "{}",
-                out.style(&format!("  ... full changelog: {release_url}"), &["accent"])
+                out.style(&format!("  Full changelog: {release_url}"), &["accent"])
             );
         }
     }
