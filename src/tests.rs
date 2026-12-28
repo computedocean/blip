@@ -6421,3 +6421,50 @@ fn test_export_rendered_markdown_preview_and_column_fitting() {
         .join("\n");
     assert!(wide_text.contains("Fiber baseline"));
 }
+
+#[test]
+fn test_help_modal_cross_tab_fuzzy_search() {
+    use crate::tui::{search_help_catalog, HelpGroup};
+
+    // Multi-tab search for "copy" finds Note Ctrl+Y, Export S/Y, and Update C/O/D/R
+    let copy_hits = search_help_catalog("copy");
+    assert!(copy_hits
+        .iter()
+        .any(|h| h.entry.key == "Ctrl+Y" && h.entry.context == "Note"));
+    assert!(copy_hits
+        .iter()
+        .any(|h| h.entry.key == "S / Y" && h.entry.context == "Export"));
+    assert!(copy_hits.iter().any(|h| h.entry.context == "Update"));
+
+    // Fuzzy subsequence matching ("srv" -> Server / --serve; "blt" -> Bufferbloat)
+    let srv_hits = search_help_catalog("srv");
+    assert!(srv_hits.iter().any(|h| h.entry.key == "blip --serve"));
+    assert!(srv_hits.iter().any(|h| h.entry.key == "G"));
+    let blt_hits = search_help_catalog("blt");
+    assert!(blt_hits
+        .iter()
+        .any(|h| h.entry.group == HelpGroup::Metrics && h.entry.key.contains("Bufferbloat")));
+
+    // Multi-word AND queries narrow precisely across groups
+    let raw_md = search_help_catalog("raw md");
+    assert!(raw_md
+        .iter()
+        .any(|h| h.entry.key == "R" && h.entry.context == "Export"));
+    let ca_cert = search_help_catalog("ca cert");
+    assert!(ca_cert
+        .iter()
+        .any(|h| h.entry.key == "blip --ca-cert PATH" && h.entry.group == HelpGroup::TipsCli));
+
+    // New v0.12.0 Metrics and Tips are searchable
+    let rng = search_help_catalog("speed range");
+    assert!(rng
+        .iter()
+        .any(|h| h.entry.key == "Speed Range" && h.entry.group == HelpGroup::Metrics));
+    let sync = search_help_catalog("auto refresh");
+    assert!(sync
+        .iter()
+        .any(|h| h.entry.key == "Auto-refresh" && h.entry.group == HelpGroup::TipsCli));
+
+    // Gibberish returns 0 matches (no false-positive subsequence noise)
+    assert!(search_help_catalog("qzxzq").is_empty());
+}

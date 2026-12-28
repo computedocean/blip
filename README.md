@@ -268,7 +268,7 @@ Requires a terminal of at least **80×24** characters (smaller windows display a
 | `P` | Toggle Privacy Mode |
 | `U` | Open Update / Release Notes & Changelog modal (`[C]` copy command, `[O]` open release page, `[D]` toggle Highlights / Full Details, `[R]` remind) |
 | `Esc` | Cancel a running test (also closes modals) |
-| `?` | Open tabbed Help & Guide modal (`Keys`, `Metrics`, `Tips & CLI`) |
+| `?` | Open tabbed Help & Guide modal (`Keys`, `Metrics`, `Tips & CLI`; press `/` to fuzzy-search across all tabs) |
 | `Q` | Quit `blip` |
 
 </details>

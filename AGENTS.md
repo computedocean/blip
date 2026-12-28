@@ -183,6 +183,7 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
   - `M`: Toggle speed units (`Mbps` / `Auto`, persisted in `preferences` as `speed_unit`)
   - `P`: Toggle Privacy Mode
   - `D`: Delete selected run from SQLite (opens confirmation modal; `Y`/`Enter` confirm, `N`/`Esc` cancel)
+  - `?`: Open tabbed Help & Guide (`Keys`/`Metrics`/`Tips & CLI`; `/` or `Ctrl+F` fuzzy-searches all tabs)
   - `?`: Open tabbed Help & Guide modal (`Keys`, `Metrics`, `Tips & CLI`)
   - `Q`: Quit application
 

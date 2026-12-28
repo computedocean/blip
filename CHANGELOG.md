@@ -12,10 +12,13 @@ All notable changes to `blip` — including pre-releases — are documented in t
 - **Redesigned header & richer run metrics:** `LINK HEALTH` / sticky `LIVE QUALITY` panel, steady-state min-max speed ranges, and per-direction stream counts.
 - **Multi-instance auto-refresh:** Open TUI sessions automatically sync when another `blip` window or CLI run updates history.
 - **Corporate TLS support:** Native OS CA trust store plus `--ca-cert` for private PEM bundles.
-- **Friendly `[U]` release notes & Rendered Markdown export:** Clean Highlights view in `[U]` with `[D]` to expand details, plus visual rendered tables on the `[E]` Export Markdown tab with `[R]` Raw toggle.
+- **Friendly `[U]` release notes, Rendered Markdown export & `[?]` fuzzy search:** Clean Highlights view in `[U]` with `[D]` Details toggle, visual rendered tables on the `[E]` Export Markdown tab with `[R]` Raw toggle, and `/` cross-tab fuzzy search in the refreshed `[?]` Help & Guide modal.
 - **Contributor shout-out:** Thanks `@vinzify` for fixing unsaved note handling on SQLite errors or deleted runs (#69)!
 
 ### Added
+- **Refreshed `[?]` Help & Guide with Cross-Tab Fuzzy Search ([#75](https://github.com/picogeeks/blip/issues/75)):**
+  - Added `/` (`Ctrl+F`) cross-tab fuzzy search inside `[?]` Help & Guide across all `Keys` (main + modal + `--serve` shortcuts), `Metrics`, and `Tips & CLI` entries with grouped match counts, character match highlighting, `Enter` lock-to-scroll, and `Esc` clear.
+  - Updated all three `[?]` tabs to full `v0.12.0` parity (Modal & Serve shortcuts, `@type` filter field, Speed Range / Streams / Dual-Stack IP / Link Capacity metrics, fixed `--download-only` column spacing, and `--export` / `--max-bytes` / `--changelog` / `--serve` client / multi-instance sync tips).
 - **Rendered Markdown Export Preview & Friendly `[U]` Release Notes ([#73](https://github.com/picogeeks/blip/issues/73), [#72](https://github.com/picogeeks/blip/pull/72)):**
   - Rendered the `Markdown` tab in `[E]` Export Preview visually by default (styled title, metadata summary bar, and column-aligned color-coded table fitted cleanly to modal width) with **`[R]`** toggling back to raw GFM Markdown while `[S]` Save and `[Y]` Copy always export exact `.md` text.
   - Added two-tier `### Highlights` release notes in `CHANGELOG.md` and `release.yml`, styled Markdown rendering and a `[D]` Details toggle in `[U]`, clean Highlights output in `--check-update`, and automated `verify_release.py` enforcement.
