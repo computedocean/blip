@@ -110,10 +110,14 @@ pub struct RunnerState {
     pub location: String,
     pub user_country: String,
     pub ip: String,
+    pub ipv4: String,
+    pub ipv6: String,
     pub public_isp: String,
     pub public_asn: String,
     pub public_location: String,
     pub public_ip: String,
+    pub public_ipv4: String,
+    pub public_ipv6: String,
     pub active_local_scope: bool,
     pub colo_code: String,
     pub colo_display: String,
@@ -148,10 +152,14 @@ impl Default for RunnerState {
             location: "Detecting location...".to_string(),
             user_country: String::new(),
             ip: "...".to_string(),
+            ipv4: String::new(),
+            ipv6: String::new(),
             public_isp: String::new(),
             public_asn: String::new(),
             public_location: String::new(),
             public_ip: String::new(),
+            public_ipv4: String::new(),
+            public_ipv6: String::new(),
             active_local_scope: false,
             colo_code: "--".to_string(),
             colo_display: "Detecting...".to_string(),
@@ -328,11 +336,15 @@ impl SpeedTestRunner {
                 st.asn = st.public_asn.clone();
                 st.location = st.public_location.clone();
                 st.ip = st.public_ip.clone();
+                st.ipv4 = st.public_ipv4.clone();
+                st.ipv6 = st.public_ipv6.clone();
             } else {
                 st.isp = "Detecting ISP...".to_string();
                 st.asn.clear();
                 st.location = "Detecting location...".to_string();
                 st.ip = "...".to_string();
+                st.ipv4.clear();
+                st.ipv6.clear();
             }
             return false;
         }
@@ -362,7 +374,65 @@ impl SpeedTestRunner {
         st.asn.clear();
         st.location = loc_label.to_string();
         st.ip = ip_label.to_string();
+        st.ipv4.clear();
+        st.ipv6.clear();
         true
+    }
+
+    /// Record primary public IP immediately, then run a quick secondary-family probe
+    /// (Cloudflare IP-literal trace -> api4/api6.ipify.org fallback) so dual-stack
+    /// users see both Public IPv4 and Public IPv6.
+    fn record_and_enrich_public_ip(&self, primary_ip: &str) {
+        let mut v4 = String::new();
+        let mut v6 = String::new();
+        let parsed = primary_ip.trim().parse::<IpAddr>().ok();
+        match parsed {
+            Some(IpAddr::V4(a)) => v4 = a.to_string(),
+            Some(IpAddr::V6(a)) => v6 = a.to_string(),
+            None => {}
+        }
+        {
+            let mut st = self.state.lock().unwrap();
+            st.public_ipv4 = v4.clone();
+            st.public_ipv6 = v6.clone();
+            st.public_ip = if !v4.is_empty() {
+                v4.clone()
+            } else if !v6.is_empty() {
+                v6.clone()
+            } else {
+                primary_ip.to_string()
+            };
+            if !st.active_local_scope {
+                st.ipv4 = st.public_ipv4.clone();
+                st.ipv6 = st.public_ipv6.clone();
+                st.ip = st.public_ip.clone();
+            }
+        }
+
+        // Only probe the complementary family when the primary address parsed cleanly.
+        if let Some(addr) = parsed {
+            let want_v4 = addr.is_ipv6();
+            if let Some(other) = probe_secondary_public_ip(want_v4) {
+                if want_v4 {
+                    v4 = other;
+                } else {
+                    v6 = other;
+                }
+                let mut st = self.state.lock().unwrap();
+                st.public_ipv4 = v4.clone();
+                st.public_ipv6 = v6.clone();
+                st.public_ip = if !v4.is_empty() {
+                    v4.clone()
+                } else {
+                    v6.clone()
+                };
+                if !st.active_local_scope {
+                    st.ipv4 = st.public_ipv4.clone();
+                    st.ipv6 = st.public_ipv6.clone();
+                    st.ip = st.public_ip.clone();
+                }
+            }
+        }
     }
 
     pub fn fetch_network_meta_for_server(&self, server: &ServerSpec) {
@@ -441,28 +511,29 @@ impl SpeedTestRunner {
                         let colo_disp =
                             strip_terminal_escapes(&colo_disp, false).trim().to_string();
 
-                        let mut st = self.state.lock().unwrap();
-                        st.public_isp = clean_isp.clone();
-                        st.public_asn = clean_asn.clone();
-                        st.public_location = clean_loc.clone();
-                        st.public_ip = clean_ip.clone();
-                        if !country_cc.is_empty() {
-                            st.user_country = country_cc;
+                        {
+                            let mut st = self.state.lock().unwrap();
+                            st.public_isp = clean_isp.clone();
+                            st.public_asn = clean_asn.clone();
+                            st.public_location = clean_loc.clone();
+                            if !country_cc.is_empty() {
+                                st.user_country = country_cc;
+                            }
+                            if !st.active_local_scope {
+                                st.isp = clean_isp;
+                                st.asn = clean_asn;
+                                st.location = clean_loc;
+                            }
+                            st.cf_colo_code = colo_code.clone();
+                            st.cf_colo_display = colo_disp.clone();
+                            if st.edge_server.starts_with("speed.cloudflare.com") {
+                                st.colo_code = colo_code;
+                                st.colo_display = colo_disp;
+                                st.edge_server = "speed.cloudflare.com (Anycast)".to_string();
+                                st.tls_version = "TLS 1.3".to_string();
+                            }
                         }
-                        if !st.active_local_scope {
-                            st.isp = clean_isp;
-                            st.asn = clean_asn;
-                            st.location = clean_loc;
-                            st.ip = clean_ip;
-                        }
-                        st.cf_colo_code = colo_code.clone();
-                        st.cf_colo_display = colo_disp.clone();
-                        if st.edge_server.starts_with("speed.cloudflare.com") {
-                            st.colo_code = colo_code;
-                            st.colo_display = colo_disp;
-                            st.edge_server = "speed.cloudflare.com (Anycast)".to_string();
-                            st.tls_version = "TLS 1.3".to_string();
-                        }
+                        self.record_and_enrich_public_ip(&clean_ip);
                         return;
                     }
                 }
@@ -517,27 +588,28 @@ impl SpeedTestRunner {
                         let clean_loc = strip_terminal_escapes(&location, false).trim().to_string();
                         let clean_ip = strip_terminal_escapes(&ip, false).trim().to_string();
 
-                        let mut st = self.state.lock().unwrap();
-                        st.public_isp = clean_isp.clone();
-                        st.public_asn = clean_asn.clone();
-                        st.public_location = clean_loc.clone();
-                        st.public_ip = clean_ip.clone();
-                        if !country_cc.is_empty() {
-                            st.user_country = country_cc;
+                        {
+                            let mut st = self.state.lock().unwrap();
+                            st.public_isp = clean_isp.clone();
+                            st.public_asn = clean_asn.clone();
+                            st.public_location = clean_loc.clone();
+                            if !country_cc.is_empty() {
+                                st.user_country = country_cc;
+                            }
+                            if !st.active_local_scope {
+                                st.isp = clean_isp;
+                                st.asn = clean_asn;
+                                st.location = clean_loc;
+                            }
+                            st.cf_colo_code = colo_code.clone();
+                            st.cf_colo_display = colo_disp.clone();
+                            if st.edge_server.starts_with("speed.cloudflare.com") {
+                                st.colo_code = colo_code;
+                                st.colo_display = colo_disp;
+                                st.tls_version = "TLS 1.3".to_string();
+                            }
                         }
-                        if !st.active_local_scope {
-                            st.isp = clean_isp;
-                            st.asn = clean_asn;
-                            st.location = clean_loc;
-                            st.ip = clean_ip;
-                        }
-                        st.cf_colo_code = colo_code.clone();
-                        st.cf_colo_display = colo_disp.clone();
-                        if st.edge_server.starts_with("speed.cloudflare.com") {
-                            st.colo_code = colo_code;
-                            st.colo_display = colo_disp;
-                            st.tls_version = "TLS 1.3".to_string();
-                        }
+                        self.record_and_enrich_public_ip(&clean_ip);
                         return;
                     }
                 }
@@ -4263,5 +4335,164 @@ impl Drop for GatewayProbe {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
         self.kill_child();
+    }
+}
+
+/// Parse the `ip=<addr>` line from a Cloudflare `/cdn-cgi/trace` response body.
+pub(crate) fn parse_cloudflare_trace_ip(body: &str) -> Option<IpAddr> {
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("ip=") {
+            if let Ok(addr) = val.trim().parse::<IpAddr>() {
+                return Some(addr);
+            }
+        }
+    }
+    None
+}
+
+/// Parse a plain-text single-IP endpoint response (e.g., `api4.ipify.org` / `api6.ipify.org`).
+pub(crate) fn parse_plain_ip_text(body: &str) -> Option<IpAddr> {
+    body.trim().parse::<IpAddr>().ok()
+}
+
+/// Zero-packet kernel routing table check for whether this host has a route for the
+/// requested IP family. Skipped when an HTTPS proxy is configured so proxy-mediated
+/// environments still attempt the probe.
+fn has_ip_family_route(want_v4: bool) -> bool {
+    let has_proxy = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .any(|k| {
+            std::env::var(k)
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
+        });
+    if has_proxy {
+        return true;
+    }
+    let (bind_addr, targets): (&str, [&str; 2]) = if want_v4 {
+        ("0.0.0.0:0", ["1.1.1.1:443", "8.8.8.8:443"])
+    } else {
+        (
+            "[::]:0",
+            ["[2606:4700:4700::1111]:443", "[2001:4860:4860::8888]:443"],
+        )
+    };
+    let Ok(sock) = UdpSocket::bind(bind_addr) else {
+        return false;
+    };
+    targets.iter().any(|t| sock.connect(t).is_ok())
+}
+
+/// Probe the complementary public IP family (IPv4 when primary was IPv6, or IPv6 when
+/// primary was IPv4). Tries Cloudflare's IP-literal trace endpoint first (zero DNS),
+/// then falls back to `api4.ipify.org` / `api6.ipify.org` if Cloudflare is unreachable.
+fn probe_secondary_public_ip(want_v4: bool) -> Option<String> {
+    if !has_ip_family_route(want_v4) {
+        return None;
+    }
+    let timeout = Duration::from_millis(1500);
+    let agent = crate::tls::agent_builder()
+        .timeout_connect(timeout)
+        .timeout_read(timeout)
+        .timeout_write(timeout)
+        .timeout(timeout)
+        .user_agent(USER_AGENT_BROWSER)
+        .build();
+
+    let cf_url = if want_v4 {
+        "https://1.1.1.1/cdn-cgi/trace"
+    } else {
+        "https://[2606:4700:4700::1111]/cdn-cgi/trace"
+    };
+    if let Ok(resp) = agent.get(cf_url).call() {
+        if resp.status() == 200 {
+            if let Some(raw) = read_bounded_string(resp.into_reader(), 4096) {
+                if let Some(addr) = parse_cloudflare_trace_ip(&raw) {
+                    if addr.is_ipv4() == want_v4 {
+                        return Some(addr.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let ipify_url = if want_v4 {
+        "https://api4.ipify.org"
+    } else {
+        "https://api6.ipify.org"
+    };
+    if let Ok(resp) = agent.get(ipify_url).call() {
+        if resp.status() == 200 {
+            if let Some(raw) = read_bounded_string(resp.into_reader(), 4096) {
+                if let Some(addr) = parse_plain_ip_text(&raw) {
+                    if addr.is_ipv4() == want_v4 {
+                        return Some(addr.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Split stored SQLite `(ip, ip_v6)` columns into `(Option<ipv4>, Option<ipv6>)`,
+/// handling legacy single-column IPv4/IPv6 rows as well as non-IP labels (`N/A (local)`).
+pub fn split_stored_public_ips(ip_col: &str, ip_v6_col: &str) -> (Option<String>, Option<String>) {
+    let mut v4: Option<String> = None;
+    let mut v6: Option<String> = None;
+    if let Ok(addr) = ip_col.trim().parse::<IpAddr>() {
+        match addr {
+            IpAddr::V4(a) => v4 = Some(a.to_string()),
+            IpAddr::V6(a) => v6 = Some(a.to_string()),
+        }
+    }
+    if let Ok(addr) = ip_v6_col.trim().parse::<IpAddr>() {
+        match addr {
+            IpAddr::V4(a) if v4.is_none() => v4 = Some(a.to_string()),
+            IpAddr::V6(a) if v6.is_none() => v6 = Some(a.to_string()),
+            _ => {}
+        }
+    }
+    (v4, v6)
+}
+
+/// Format the compact single-line `Public IP` value for the TUI `EDGE & ROUTE` panel.
+/// - Single-stack (or non-IP label like `N/A (LAN)`): identical to single-IP display.
+/// - Dual-stack on wide terminals: `203.0.113.42  •  2001:db8::...` (full when it fits,
+///   ellipsized IPv6 when mid-width).
+/// - Dual-stack on narrow (~80-col) terminals: `203.0.113.42 (+IPv6)`.
+pub fn format_public_ip_for_width(
+    ipv4: &str,
+    ipv6: &str,
+    fallback_ip: &str,
+    avail_width: usize,
+) -> String {
+    if !ipv4.is_empty() && !ipv6.is_empty() {
+        let sep = crate::constants::to_ascii("  •  ");
+        let full = format!("{ipv4}{sep}{ipv6}");
+        if full.chars().count() <= avail_width {
+            return full;
+        }
+        let prefix_len = ipv4.chars().count() + sep.chars().count();
+        if avail_width >= prefix_len + 11 {
+            let v6_budget = avail_width - prefix_len;
+            let keep = v6_budget.saturating_sub(3);
+            let cut: String = ipv6.chars().take(keep).collect();
+            return format!("{ipv4}{sep}{cut}...");
+        }
+        let badge = format!("{ipv4} (+IPv6)");
+        if badge.chars().count() <= avail_width {
+            return badge;
+        }
+        return ipv4.to_string();
+    }
+    if !ipv4.is_empty() {
+        ipv4.to_string()
+    } else if !ipv6.is_empty() {
+        ipv6.to_string()
+    } else {
+        fallback_ip.to_string()
     }
 }

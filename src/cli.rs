@@ -14,7 +14,7 @@ use crate::constants::{
     iface_media_type, mask_iface_ascii, render_thick_bar, split_legacy_iface_vpn, to_ascii,
     SpeedUnit, MASK_ASCII, METHODOLOGY_VERSION, SIZE_PRESETS, VERSION,
 };
-use crate::engine::{SpeedTestRunner, TestError, TestOptions, TestPhase};
+use crate::engine::{split_stored_public_ips, SpeedTestRunner, TestError, TestOptions, TestPhase};
 use crate::export::{atomic_write_file, render_export, ExportFormat};
 use crate::history::{DelayMetrics, HistoryStore};
 use crate::servers::{
@@ -604,6 +604,8 @@ pub struct ProfileFields {
     pub isp: String,
     pub location: String,
     pub ip: String,
+    pub ipv4: Option<String>,
+    pub ipv6: Option<String>,
     pub lan_ip: String,
     pub iface: String,
     pub vpn: String,
@@ -619,6 +621,8 @@ pub fn format_profile_fields(runner: &SpeedTestRunner, privacy: bool) -> Profile
             isp: MASK_ASCII.to_string(),
             location: MASK_ASCII.to_string(),
             ip: MASK_ASCII.to_string(),
+            ipv4: None,
+            ipv6: None,
             lan_ip: MASK_ASCII.to_string(),
             iface: format!("{} ({MASK_ASCII})", st.iface_type),
             vpn: if st.vpn_name.is_empty() {
@@ -640,6 +644,8 @@ pub fn format_profile_fields(runner: &SpeedTestRunner, privacy: bool) -> Profile
             isp,
             location: st.location,
             ip: st.ip,
+            ipv4: (!st.ipv4.is_empty()).then_some(st.ipv4),
+            ipv6: (!st.ipv6.is_empty()).then_some(st.ipv6),
             lan_ip: st.lan_ip,
             iface: st.iface_summary,
             vpn: st.vpn_name,
@@ -733,7 +739,7 @@ pub fn format_csv_result_ext(
     download_only: bool,
 ) -> String {
     let header =
-        "tested_at,ping_ms,download_mbps,upload_mbps,down_mb,up_mb,isp,location,ip,iface,vpn,edge";
+        "tested_at,ping_ms,download_mbps,upload_mbps,down_mb,up_mb,isp,location,ip,ipv4,ipv6,iface,vpn,edge";
     let up_mbps_cell = if download_only {
         String::new()
     } else {
@@ -754,6 +760,8 @@ pub fn format_csv_result_ext(
         csv_escape(&profile.isp),
         csv_escape(&profile.location),
         csv_escape(&profile.ip),
+        csv_escape(profile.ipv4.as_deref().unwrap_or("")),
+        csv_escape(profile.ipv6.as_deref().unwrap_or("")),
         csv_escape(&profile.iface),
         csv_escape(&profile.vpn),
         csv_escape(&profile.edge),
@@ -967,11 +975,25 @@ pub fn run_cli_test(
         rows.push(("Edge Node", meta.edge.clone(), edge_col));
         rows.push(("Server", meta.server.clone(), "white"));
         rows.push(("Protocol", meta.protocol.clone(), "white"));
-        rows.push(("Public IP", meta.ip.clone(), ip_col));
+        if !privacy {
+            if let (Some(v4), Some(v6)) = (&meta.ipv4, &meta.ipv6) {
+                rows.push(("Public IPv4", v4.clone(), ip_col));
+                rows.push(("Public IPv6", v6.clone(), ip_col));
+            } else {
+                rows.push(("Public IP", meta.ip.clone(), ip_col));
+            }
+        } else {
+            rows.push(("Public IP", meta.ip.clone(), ip_col));
+        }
+        let lbl_w = if rows.iter().any(|(l, _, _)| l.len() > 10) {
+            11
+        } else {
+            10
+        };
         for (lbl, val, col) in rows {
             println!(
                 "           {} {}",
-                out.style(&format!("{lbl:<10}:"), &["muted"]),
+                out.style(&format!("{lbl:<lbl_w$}:"), &["muted"]),
                 out.style(&val, &[col])
             );
         }
@@ -1168,6 +1190,7 @@ pub fn run_cli_test(
                 gw_down_ms: res.gateway.as_ref().and_then(|g| g.down_ms),
                 gw_up_ms: res.gateway.as_ref().and_then(|g| g.up_ms),
                 diagnosis: res.gateway.as_ref().map(|g| g.diagnosis.clone()),
+                ip_v6: (!st.ipv6.is_empty()).then(|| st.ipv6.clone()),
             };
             let _ = store.save_with_metrics(
                 res.ping_ms,
@@ -1211,6 +1234,8 @@ pub fn run_cli_test(
                     "isp": serde_json::Value::Null,
                     "location": serde_json::Value::Null,
                     "ip": serde_json::Value::Null,
+                    "ipv4": serde_json::Value::Null,
+                    "ipv6": serde_json::Value::Null,
                     "lan_ip": serde_json::Value::Null,
                     "iface": if st.iface_type.is_empty() { serde_json::Value::Null } else { serde_json::json!(st.iface_type) },
                     "vpn": serde_json::Value::Null,
@@ -1322,6 +1347,8 @@ pub fn run_cli_test(
                     isp: String::new(),
                     location: String::new(),
                     ip: String::new(),
+                    ipv4: None,
+                    ipv6: None,
                     lan_ip: String::new(),
                     iface: st.iface_type,
                     vpn: String::new(),
@@ -2063,6 +2090,8 @@ pub fn run_cli_history(
         isp: Option<String>,
         location: Option<String>,
         ip: Option<String>,
+        ipv4: Option<String>,
+        ipv6: Option<String>,
     }
 
     let round1 = |v: Option<f64>| v.map(|x| (x * 10.0).round() / 10.0);
@@ -2070,6 +2099,7 @@ pub fn run_cli_history(
         .iter()
         .map(|r| {
             let (clean_iface, clean_vpn) = split_legacy_iface_vpn(&r.iface, &r.vpn);
+            let (v4, v6) = split_stored_public_ips(&r.ip, &r.ip_v6);
             let score_obj = compute_blip_score(
                 r.ping_ms,
                 r.down_latency_ms,
@@ -2081,10 +2111,12 @@ pub fn run_cli_history(
                 .bufferbloat_grade
                 .clone()
                 .or_else(|| score_obj.as_ref().map(|b| b.grade.to_string()));
-            let (iface, vpn, edge, server, isp, location, ip) = if privacy {
+            let (iface, vpn, edge, server, isp, location, ip, ipv4, ipv6) = if privacy {
                 let media = iface_media_type(&clean_iface);
                 (
                     if media.is_empty() { None } else { Some(media) },
+                    None,
+                    None,
                     None,
                     None,
                     None,
@@ -2105,6 +2137,8 @@ pub fn run_cli_history(
                     Some(r.isp.clone()),
                     Some(r.location.clone()),
                     Some(r.ip.clone()),
+                    v4,
+                    v6,
                 )
             };
             FormattedRow {
@@ -2146,6 +2180,8 @@ pub fn run_cli_history(
                 isp,
                 location,
                 ip,
+                ipv4,
+                ipv6,
             }
         })
         .collect();

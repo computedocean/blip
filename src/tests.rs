@@ -313,6 +313,8 @@ fn test_cli_format_flags_and_formatters() {
         isp: "Acme \"Fiber\" ISP".to_string(),
         location: "City, CC".to_string(),
         ip: "203.0.113.10".to_string(),
+        ipv4: Some("203.0.113.10".to_string()),
+        ipv6: Some("2001:db8::10".to_string()),
         lan_ip: "192.0.2.20".to_string(),
         iface: "Wi-Fi (en0)".to_string(),
         vpn: String::new(),
@@ -332,7 +334,9 @@ fn test_cli_format_flags_and_formatters() {
     let lines: Vec<&str> = csv_out.lines().collect();
     assert_eq!(lines.len(), 2);
     assert!(lines[0].starts_with("tested_at,ping_ms,download_mbps,upload_mbps"));
+    assert!(lines[0].contains(",ip,ipv4,ipv6,iface,"));
     assert!(lines[1].contains("\"Acme \"\"Fiber\"\" ISP\",\"City, CC\""));
+    assert!(lines[1].contains(",203.0.113.10,203.0.113.10,2001:db8::10,"));
 }
 
 #[test]
@@ -707,6 +711,7 @@ fn test_check_expected_edge_and_history_server_filter() {
         isp: "ISP".to_string(),
         location: "City".to_string(),
         ip: "1.2.3.4".to_string(),
+        ip_v6: String::new(),
         iface: "Wi-Fi (en0)".to_string(),
         vpn: String::new(),
         down_mb: 50.0,
@@ -1255,6 +1260,7 @@ fn test_export_formats_privacy_and_atomic_write() {
         isp: "Acme Fiber, Inc.".to_string(),
         location: "Austin, TX, US".to_string(),
         ip: "203.0.113.42".to_string(),
+        ip_v6: "2001:db8::42".to_string(),
         iface: "Wi-Fi (en0)".to_string(),
         vpn: "utun9".to_string(),
         down_mb: 250.0,
@@ -1293,18 +1299,22 @@ fn test_export_formats_privacy_and_atomic_write() {
     let data_line = lines.next().unwrap();
     assert!(data_line.contains("\"Acme Fiber, Inc.\""));
     assert!(data_line.contains("203.0.113.42"));
+    assert!(data_line.contains("2001:db8::42"));
     assert!(data_line.contains(",B,"));
 
     // JSON (privacy ON) uses null for redacted PII while keeping media type & metrics
     let json = render_export(&[&row], ExportFormat::Json, true);
     assert!(!json.contains("Acme Fiber"));
     assert!(!json.contains("203.0.113.42"));
+    assert!(!json.contains("2001:db8::42"));
     assert!(!json.contains("Austin"));
     assert!(!json.contains("utun9"));
     assert!(!json.contains("en0"));
     assert!(!json.contains("DFW"));
     assert!(json.contains("\"isp\": null"));
     assert!(json.contains("\"ip\": null"));
+    assert!(json.contains("\"ipv4\": null"));
+    assert!(json.contains("\"ipv6\": null"));
     assert!(json.contains("\"edge\": null"));
     assert!(json.contains("\"server\": null"));
     assert!(json.contains("\"iface\": \"Wi-Fi\""));
@@ -1318,8 +1328,9 @@ fn test_export_formats_privacy_and_atomic_write() {
     let data_priv = csv_priv.lines().nth(1).unwrap();
     assert!(!data_priv.contains("Acme Fiber"));
     assert!(!data_priv.contains("203.0.113.42"));
+    assert!(!data_priv.contains("2001:db8::42"));
     assert!(!data_priv.contains("░"));
-    assert!(data_priv.ends_with(",,,,Wi-Fi,,,"));
+    assert!(data_priv.ends_with(",,,,,,Wi-Fi,,,"));
 
     // Markdown (privacy ON) renders valid table with ****** masking
     let md = render_export(&[&row], ExportFormat::Markdown, true);
@@ -2745,6 +2756,7 @@ fn test_csv_formula_neutralization() {
         isp: "=HYPERLINK(\"https://evil.example\")".to_string(),
         location: "Berlin, DE".to_string(),
         ip: "198.51.100.1".to_string(),
+        ip_v6: String::new(),
         iface: "Wi-Fi (en0)".to_string(),
         vpn: String::new(),
         down_mb: 50.0,
@@ -4117,6 +4129,8 @@ fn test_download_only_engine_run_skips_upload_offline() {
         isp: "Local".into(),
         location: "Lab".into(),
         ip: "127.0.0.1".into(),
+        ipv4: Some("127.0.0.1".into()),
+        ipv6: None,
         lan_ip: "127.0.0.1".into(),
         iface: "lo0".into(),
         vpn: String::new(),
@@ -5187,6 +5201,7 @@ fn test_tui_history_scoping_serve_vs_regular() {
         isp: isp.to_string(),
         location: "Local".to_string(),
         ip: "N/A".to_string(),
+        ip_v6: String::new(),
         iface: "Wi-Fi".to_string(),
         vpn: String::new(),
         down_mb: 50.0,
@@ -5460,4 +5475,233 @@ fn test_per_phase_timings_full_and_download_only() {
     assert_eq!(dl_only.timings.up_steady_secs, 0.0);
 
     srv.stop();
+}
+
+#[test]
+fn test_dual_stack_ip_parsing_and_splitting() {
+    use crate::engine::{parse_cloudflare_trace_ip, parse_plain_ip_text, split_stored_public_ips};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let cf_v4 = "fl=29f123\nh=1.1.1.1\nip=203.0.113.42\nts=1735300000.123\n";
+    assert_eq!(
+        parse_cloudflare_trace_ip(cf_v4),
+        Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)))
+    );
+    let cf_v6 = "fl=29f123\nh=[2606:4700:4700::1111]\nip=2001:db8::42\nloc=IN\n";
+    assert_eq!(
+        parse_cloudflare_trace_ip(cf_v6),
+        Some(IpAddr::V6("2001:db8::42".parse::<Ipv6Addr>().unwrap()))
+    );
+    assert_eq!(parse_cloudflare_trace_ip("fl=1\nip=not-an-ip\n"), None);
+    assert_eq!(parse_cloudflare_trace_ip("no ip line here"), None);
+
+    assert_eq!(
+        parse_plain_ip_text("  198.51.100.7\n"),
+        Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)))
+    );
+    assert_eq!(
+        parse_plain_ip_text("2001:db8:85a3::8a2e:370:7334\r\n"),
+        Some(IpAddr::V6(
+            "2001:db8:85a3::8a2e:370:7334".parse::<Ipv6Addr>().unwrap()
+        ))
+    );
+    assert_eq!(parse_plain_ip_text("<html>blocked</html>"), None);
+
+    // Dual-stack stored row
+    assert_eq!(
+        split_stored_public_ips("203.0.113.42", "2001:db8::42"),
+        (
+            Some("203.0.113.42".to_string()),
+            Some("2001:db8::42".to_string())
+        )
+    );
+    // Legacy IPv4-only row
+    assert_eq!(
+        split_stored_public_ips("203.0.113.42", ""),
+        (Some("203.0.113.42".to_string()), None)
+    );
+    // Legacy IPv6-only row (stored in `ip` column before `ip_v6` existed)
+    assert_eq!(
+        split_stored_public_ips("2001:db8::99", ""),
+        (None, Some("2001:db8::99".to_string()))
+    );
+    // New IPv6-only row (stored in both `ip` and `ip_v6`)
+    assert_eq!(
+        split_stored_public_ips("2001:db8::99", "2001:db8::99"),
+        (None, Some("2001:db8::99".to_string()))
+    );
+    // Local/LAN/VPN sentinel strings produce (None, None)
+    assert_eq!(split_stored_public_ips("N/A (LAN)", ""), (None, None));
+    assert_eq!(split_stored_public_ips("Unavailable", ""), (None, None));
+}
+
+#[test]
+fn test_format_public_ip_for_width_responsive() {
+    use crate::engine::format_public_ip_for_width;
+
+    let v4 = "203.0.113.42";
+    let v6 = "2001:db8:85a3:1234:5678:8a2e:370:7334";
+
+    // Wide terminal fits full IPv4 + IPv6
+    let wide = format_public_ip_for_width(v4, v6, v4, 60);
+    assert!(wide.contains(v4));
+    assert!(wide.contains(v6));
+    assert!(!wide.contains("(+IPv6)"));
+
+    // Mid-width terminal fits IPv4 + ellipsized IPv6 prefix
+    let mid = format_public_ip_for_width(v4, v6, v4, 34);
+    assert!(mid.starts_with(v4));
+    assert!(mid.contains("2001:db8"));
+    assert!(mid.ends_with("..."));
+    assert!(mid.chars().count() <= 34);
+
+    // Narrow (~80-col) terminal falls back to compact (+IPv6) badge
+    let narrow = format_public_ip_for_width(v4, v6, v4, 24);
+    assert_eq!(narrow, "203.0.113.42 (+IPv6)");
+
+    // Ultra-narrow falls back to bare IPv4
+    let tiny = format_public_ip_for_width(v4, v6, v4, 15);
+    assert_eq!(tiny, v4);
+
+    // Single-stack IPv4, single-stack IPv6, and non-IP labels look identical to single-IP display
+    assert_eq!(format_public_ip_for_width(v4, "", v4, 24), v4);
+    assert_eq!(format_public_ip_for_width("", v6, v6, 24), v6);
+    assert_eq!(
+        format_public_ip_for_width("", "", "N/A (local)", 24),
+        "N/A (local)"
+    );
+}
+
+#[test]
+fn test_sqlite_ip_v6_migration_privacy_and_local_scope() {
+    use crate::cli::format_profile_fields;
+    use crate::engine::SpeedTestRunner;
+    use crate::history::{DelayMetrics, HistoryStore};
+    use crate::servers::{ProviderKind, ServerSpec, TrustTier};
+    use rusqlite::Connection;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db_path = std::env::temp_dir().join(format!("blip_ipv6_test_{nonce}.db"));
+
+    // Seed a legacy database without the `ip_v6` column.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tested_at TEXT NOT NULL,
+                ping_ms REAL NOT NULL,
+                download_mbps REAL NOT NULL,
+                upload_mbps REAL NOT NULL,
+                isp TEXT DEFAULT 'Unknown',
+                location TEXT DEFAULT 'Unknown',
+                ip TEXT DEFAULT ''
+            )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO results (tested_at, ping_ms, download_mbps, upload_mbps, isp, location, ip)
+             VALUES ('2026-12-01 10:00', 12.0, 200.0, 100.0, 'Legacy ISP', 'NYC', '198.51.100.5')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let store = HistoryStore::open(&db_path).unwrap();
+    let legacy = store.fetch_all().unwrap();
+    assert_eq!(legacy.len(), 1);
+    assert_eq!(legacy[0].ip, "198.51.100.5");
+    assert_eq!(legacy[0].ip_v6, "");
+
+    let metrics = DelayMetrics {
+        ip_v6: Some("2001:db8::abcd".to_string()),
+        ..Default::default()
+    };
+    store
+        .save_with_metrics(
+            10.5,
+            500.0,
+            250.0,
+            "DualStack ISP",
+            "Bengaluru, IN",
+            "203.0.113.77",
+            "Wi-Fi (en0)",
+            "",
+            100.0,
+            50.0,
+            "BLR (Bengaluru, IN)",
+            "cloudflare",
+            &metrics,
+        )
+        .unwrap();
+
+    let rows = store.fetch_all().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].ip, "203.0.113.77");
+    assert_eq!(rows[0].ip_v6, "2001:db8::abcd");
+
+    // Verify ProfileFields privacy redaction nulls both ipv4 & ipv6, while unmasked preserves both.
+    let runner = SpeedTestRunner::new();
+    {
+        let mut st = runner.state.lock().unwrap();
+        st.public_isp = "DualStack ISP".to_string();
+        st.public_location = "Bengaluru, IN".to_string();
+        st.public_ip = "203.0.113.77".to_string();
+        st.public_ipv4 = "203.0.113.77".to_string();
+        st.public_ipv6 = "2001:db8::abcd".to_string();
+        st.isp = st.public_isp.clone();
+        st.location = st.public_location.clone();
+        st.ip = st.public_ip.clone();
+        st.ipv4 = st.public_ipv4.clone();
+        st.ipv6 = st.public_ipv6.clone();
+    }
+    let pub_meta = format_profile_fields(&runner, false);
+    assert_eq!(pub_meta.ip, "203.0.113.77");
+    assert_eq!(pub_meta.ipv4.as_deref(), Some("203.0.113.77"));
+    assert_eq!(pub_meta.ipv6.as_deref(), Some("2001:db8::abcd"));
+
+    let priv_meta = format_profile_fields(&runner, true);
+    assert_eq!(priv_meta.ipv4, None);
+    assert_eq!(priv_meta.ipv6, None);
+    assert!(!priv_meta.ip.contains("203.0.113.77"));
+
+    // Switching to loopback `blip --serve` clears active ipv4/ipv6 without losing cached public IPs.
+    let local_spec = ServerSpec {
+        id: "local".into(),
+        name: "Local".into(),
+        host: "127.0.0.1:5210".into(),
+        country: "LOCAL".into(),
+        continent: None,
+        location: "Loopback".into(),
+        provider: ProviderKind::Blip,
+        trust: TrustTier::Custom,
+        capacity: None,
+        down_url: "http://127.0.0.1:5210/__down".into(),
+        up_url: "http://127.0.0.1:5210/__up".into(),
+        ping_url: "http://127.0.0.1:5210/__ping".into(),
+        token: None,
+    };
+    assert!(runner.apply_local_scope_meta(&local_spec));
+    let local_snap = runner.snapshot();
+    assert_eq!(local_snap.ip, "N/A (local)");
+    assert!(local_snap.ipv4.is_empty());
+    assert!(local_snap.ipv6.is_empty());
+
+    // Switching back to a public server restores cached public ipv4 + ipv6.
+    let cf_spec = crate::servers::builtin_servers()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert!(!runner.apply_local_scope_meta(&cf_spec));
+    let restored = runner.snapshot();
+    assert_eq!(restored.ip, "203.0.113.77");
+    assert_eq!(restored.ipv4, "203.0.113.77");
+    assert_eq!(restored.ipv6, "2001:db8::abcd");
+
+    let _ = std::fs::remove_file(&db_path);
 }

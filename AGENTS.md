@@ -89,7 +89,7 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
    - Right (when `width >= 94`): 5-line `SPEED TRENDS` box showing `btop`-style 2-samples-per-cell braille sparklines (`↓`/`↑` in Speed mode, `P`/`J` in `[T]` Latency & Jitter mode, and `LIVE TRENDS` while testing), max peaks, `BOLD | REVERSED` cell highlight, and a `▲` cursor synced to `selected_idx`.
 3. **Two-Column Profile Split (`h=6`):**
    - Left (`CONNECTION PROFILE`, `white` border): `ISP` (with ASN), `Location`, `Interface` + `LAN` IP, `VPN`.
-   - Right (`EDGE & ROUTE`, `accent` border): `Node` (`IATA (City, CC)`), `Server`, `Protocol` (`HTTP/1.1 • TLS 1.3`), `Public IP`.
+   - Right (`EDGE & ROUTE`, `accent` border): `Node` (`IATA (City, CC)`), `Server`, `Protocol` (`HTTP/1.1 • TLS 1.3`), `Public IP` (compact responsive dual-stack `IPv4 • IPv6` on wide terminals or `IPv4 (+IPv6)` on narrow `80`-col terminals; identical single-IP display on single-stack links).
    - **Rule:** Never display `"None"` or `"N/A"` for `VPN` when inactive — leave the value blank.
 4. **Metric Cards (`h=4`):**
    - Three equal-width cards: `LATENCY` (`warn`), `DOWNLOAD (Xs)` (`down`), `UPLOAD (Xs)` (`up`).
@@ -104,7 +104,7 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
    - Responsive color-coded columns including `#`, `Date & Time`, `Ping`, `Jitter`, `↓ Down`, `↑ Up`, `↓/↑ MB`, `↓/↑ Bloat`, `Loss`, `Hint`, and `Score`.
    - Bottom preview bar showing selected run's ISP, Edge Node, Interface, and active VPN.
 7. **Detail Modal (`render_detail_modal`):**
-   - Triggered via `[Enter]`, centered overlay (`Clear` + `Block`) showing full metadata including Public IP, payload sizes, loaded latency distribution (`Med`/`Mean`/`p95`/`Max`/`+Bloat` + loaded jitter), `App Readiness`, gateway diagnosis, `[←/↑]` / `[→/↓]` run stepping, `[E]` Export, and `[P]` Privacy toggle.
+   - Triggered via `[Enter]`, centered overlay (`Clear` + `Block`) showing full metadata including Public IP (or separate `Public IPv4` + `Public IPv6` rows on dual-stack runs), payload sizes, loaded latency distribution (`Med`/`Mean`/`p95`/`Max`/`+Bloat` + loaded jitter), `App Readiness`, gateway diagnosis, `[←/↑]` / `[→/↓]` run stepping, `[E]` Export, and `[P]` Privacy toggle.
 
 ---
 
@@ -116,7 +116,7 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
   2. `Standard (8s)` (Default): 8s/phase (safety cap 1,000 MB down / 500 MB up; legacy `--size 50`)
   3. `Extended (12s)`: 12s/phase (safety cap 2,000 MB down / 1,000 MB up; legacy `--size 100`)
 - **Primary Target (`speed.cloudflare.com`):**
-  - Metadata: `GET /meta` (extracts `asn`, `asOrganization`, `city`, `region`, `country`, `clientIp`, `colo`). Also parses `cf-ray` response headers during tests to keep `colo_code` exact.
+  - Metadata: `GET /meta` (extracts `asn`, `asOrganization`, `city`, `region`, `country`, `clientIp`, `colo`), plus a zero-packet kernel route check and `1.5s` complementary-family probe (`1.1.1.1/cdn-cgi/trace` or `[2606:4700:4700::1111]/cdn-cgi/trace`, falling back to `api4/api6.ipify.org`) to capture dual-stack `ipv4` + `ipv6` (skipped on local/LAN/VPN `blip --serve` targets). Also parses `cf-ray` response headers during tests to keep `colo_code` exact.
   - Latency & Loss: Warm keep-alive `GET /__down?bytes=0` warmup + 16 paced (`>=50 ms`) timed requests with Cloudflare `Server-Timing` (`cfRequestDuration`) subtraction, plus concurrent RFC 5389 UDP STUN packet loss (`stun.cloudflare.com:3478`, `200`/`400` packets → `0.5%`/`0.25%` precision) + loaded UDP loss (`down_loss_pct`/`up_loss_pct`), falling back cleanly to OS ICMP (native Win32 `IcmpSendEcho` on Windows, `LC_ALL=C` `ping` on Unix for `50`/`100` probes at `0.1s` with `0.2s` fallback) and HTTP probe loss.
   - Download & Upload: Adaptive multi-stream (`2 -> 4 -> 6 -> 8 -> 12 -> 16` streams, or fixed `--streams N`) time-bounded transfers (`Methodology M3`) with `1 MB` I/O buffers, Stage-0/Stage-1 synced warmup, `50 -> 100 -> 250 MB` Cloudflare download chunks, download-hinted upload start (`2` streams / `128 KB` on `<500 Mbps`, `4` streams / `512 KB–1 MB` on `>=500 Mbps` / `>=2 Gbps`, plus un-diluted `1.8s` + `3.0s` upload scale checks), auto-stretched ceilings on `>=1 Gbps` links unless `--max-bytes` is explicit, 10% trimmed mean on download, incompressible `xorshift64` upload payloads (`128 KB–24 MB` staggered chunks) scored via OLS regression on server-confirmed (`HTTP 200 OK`) chunk arrivals, a 6-worker fixed-cadence overlapped loaded-latency probe pool (`150 ms`/`100 ms`, `5s` timeout, Hyndman & Fan Type 7 `p95`), `--plan` ≥75% bufferbloat saturation guard, and single-process streaming gateway pings.
 - **Built-in `StaticHttp` Nodes & Automatic Fallback (on HTTP 403 / WAF block):**
@@ -132,7 +132,7 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
   - Cloudflare's `colo` field may arrive as a JSON object, JSON/Python-dict string, or a 3-letter IATA string. Always normalize into `(iata_code, "IATA (City, CC)")` using `iata_city()` as a fallback lookup table.
 
 ### SQLite Storage (`~/.blip/history.db`)
-- Table `results`: `id`, `tested_at`, `ping_ms`, `download_mbps`, `upload_mbps`, `isp`, `location`, `ip`, `iface`, `vpn`, `down_mb`, `up_mb`, `edge`, `server`, `jitter_ms`, `packet_loss_pct`, `ping_min_ms`, `ping_max_ms`, `loss_source`, `down_latency_ms`, `up_latency_ms`, `bufferbloat_grade`, `down_lat_mean_ms`, `down_lat_p95_ms`, `down_lat_max_ms`, `down_lat_jitter_ms`, `up_lat_mean_ms`, `up_lat_p95_ms`, `up_lat_max_ms`, `up_lat_jitter_ms`, `gw_idle_ms`, `gw_down_ms`, `gw_up_ms`, `diagnosis`.
+- Table `results`: `id`, `tested_at`, `ping_ms`, `download_mbps`, `upload_mbps`, `isp`, `location`, `ip`, `ip_v6`, `iface`, `vpn`, `down_mb`, `up_mb`, `edge`, `server`, `jitter_ms`, `packet_loss_pct`, `ping_min_ms`, `ping_max_ms`, `loss_source`, `down_latency_ms`, `up_latency_ms`, `bufferbloat_grade`, `down_lat_mean_ms`, `down_lat_p95_ms`, `down_lat_max_ms`, `down_lat_jitter_ms`, `up_lat_mean_ms`, `up_lat_p95_ms`, `up_lat_max_ms`, `up_lat_jitter_ms`, `gw_idle_ms`, `gw_down_ms`, `gw_up_ms`, `diagnosis`.
 - Table `preferences`: `key`, `value` (persists TUI `size`, `privacy`, `theme`, `trends_mode`, `server`, `glyphs`, `text_weight`, `speed_unit`).
 - Any new columns must be added via idempotent `ALTER TABLE` checks in `HistoryStore::init_and_migrate()` so existing user databases upgrade seamlessly.
 
