@@ -215,12 +215,24 @@ jobs:
                 if (index($0, "## [v" ver "]") == 1 || index($0, "## [" ver "]") == 1) { found=1; next }
               }
               found { print }
-            ' CHANGELOG.md > dist/RELEASE_NOTES.md || true
-            if [ -s dist/RELEASE_NOTES.md ]; then
-              NOTES_ARGS=(--notes-file dist/RELEASE_NOTES.md)
+            ' CHANGELOG.md > dist/RELEASE_BODY.md || true
+            if [ -s dist/RELEASE_BODY.md ]; then
+              NOTES_ARGS=(--notes-file dist/RELEASE_BODY.md)
+              awk '
+                /^### / {
+                  if (in_hi) exit
+                  if (tolower($0) ~ /^### highlights[[:space:]]*$/) { in_hi=1; next }
+                }
+                in_hi { print }
+              ' dist/RELEASE_BODY.md > dist/RELEASE_NOTES.md || true
+              if [ -s dist/RELEASE_NOTES.md ]; then
+                printf "\nFull changelog: https://github.com/picogeeks/blip/releases/tag/%s\n" "${GITHUB_REF_NAME}" >> dist/RELEASE_NOTES.md
+              else
+                cp dist/RELEASE_BODY.md dist/RELEASE_NOTES.md
+              fi
               EXTRA_ASSETS+=(dist/RELEASE_NOTES.md)
             else
-              rm -f dist/RELEASE_NOTES.md
+              rm -f dist/RELEASE_BODY.md dist/RELEASE_NOTES.md
             fi
           fi
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then

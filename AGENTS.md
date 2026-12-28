@@ -175,7 +175,7 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
   - `E`: Open Export Preview modal (`CSV`/`JSON`/`Markdown`, scope `1-3`, `[S]` save, `[Y]` copy, `[P]` privacy)
   - `G`: Open Server / Country picker modal (live filter, `Ctrl+R` refresh, `Ctrl+U` clear)
   - `Esc`: Cancel running test; close modals; dismiss failed live row
-  - `U`: Open Update / Release Notes modal (`[C]` copy, `[O]`/`Enter` open, `[R]` remind)
+  - `U`: Open Update / Release Notes modal (`[C]` copy, `[O]`/`Enter` open, `[D]` Highlights/Details, `[R]` remind)
   - `T`: Cycle top-right header (`Health` → `Latency` → `Speed`; peeks history during `LIVE QUALITY`)
   - `C`: Cycle color theme (`THEME_ORDER`, 10 themes)
   - `Y`: Cycle glyph mode (`Unicode` / `Nerd Font` / `ASCII`, persisted in `preferences`)
