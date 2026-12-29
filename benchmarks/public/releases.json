@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "source": "github-actions",
-  "updated_at": "2026-12-26T08:11:22.918525+00:00",
+  "updated_at": "2026-12-29T00:12:14.118450+00:00",
   "releases": [
     {
       "id": "v0.10.2-v0.10.2-github-actions-\u00b7-ubuntu-x86_64",
@@ -1880,6 +1880,785 @@
           "elapsed_s": 48.06,
           "cpu_pct": 48.35,
           "peak_rss_mb": 21.55,
+          "server": "LibreSpeed Public Node"
+        }
+      ]
+    },
+    {
+      "id": "v0.12.0-71ffca3-github-actions-\u00b7-ubuntu-x86_64",
+      "date": "2026-12-29",
+      "timestamp": "2026-12-29T00:12:14.035780+00:00",
+      "blip_version": "0.12.0",
+      "methodology_version": "M3",
+      "git_sha": "71ffca3",
+      "os": "Linux x86_64",
+      "env_label": "GitHub Actions \u00b7 Ubuntu x86_64",
+      "media_type": "Ethernet",
+      "rounds": 2,
+      "shuffled": true,
+      "ref_tool": "speedtest",
+      "noise": {
+        "ref_tool": "speedtest",
+        "ref_spread_down_pct": 0.2,
+        "ref_spread_up_pct": 8.4,
+        "isp_noisy": false
+      },
+      "remarks": "v0.12.0 (M3): Download-hinted multi-gigabit upload ramp-up (4 streams / 512 KB\u20131 MB initial chunks on >=500 Mbps / >=2 Gbps links), un-diluted post-Stage-1 upload scaling, 3.0s late scale check on >=8s runs, and 24 MB upload chunks at >=3 Gbps.",
+      "ci_run_url": "https://github.com/picogeeks/blip/actions/runs/52411923909",
+      "same_runner_baseline": {
+        "baseline_version": "0.11.1",
+        "baseline_methodology": "M3",
+        "baseline_down_mbps": 13741.99,
+        "baseline_up_mbps": 3788.07,
+        "baseline_down_mb": 10000.1,
+        "baseline_up_mb": 3421.25,
+        "baseline_down_elapsed_s": 6.51,
+        "baseline_up_elapsed_s": 8.43,
+        "candidate_down_mbps": 17519.94,
+        "candidate_up_mbps": 3567.99,
+        "down_delta_pct": 27.49,
+        "up_delta_pct": -5.81,
+        "baseline_stage1_passed": "6/6",
+        "baseline_stage2_passed": null
+      },
+      "regression_gate": {
+        "passed": true,
+        "checks": [
+          {
+            "name": "Stage 1 \u00b7 Synthetic Test",
+            "detail": "6/6 profiles passed",
+            "pass": true
+          },
+          {
+            "name": "Stage 2 \u00b7 Kernel Emulation",
+            "detail": "5/5 profiles passed",
+            "pass": true
+          },
+          {
+            "name": "Download Saturation vs Reference",
+            "detail": "17519.9 vs ref 9378.5 Mbps (+86.8%; Stage 1+2 verified zero inflation)",
+            "pass": true
+          },
+          {
+            "name": "Upload Accuracy vs Reference",
+            "detail": "new |\u0394|=53.4% vs baseline |\u0394|=50.5%",
+            "pass": true
+          },
+          {
+            "name": "Peak Memory Overhead",
+            "detail": "12.1 MB vs 7.0 MB (+72.1%)",
+            "pass": true
+          }
+        ]
+      },
+      "stage1": {
+        "passed": 6,
+        "total": 6,
+        "all_passed": true,
+        "profiles": [
+          {
+            "profile": "dsl-10m-2m",
+            "description": "Slow asymmetric DSL (10 Mbps down / 2 Mbps up, 40 ms RTT) \u2014 stresses SO_SNDBUF upload accuracy",
+            "expected": {
+              "down_mbps": 10.0,
+              "up_mbps": 2.0,
+              "idle_rtt_ms": 40.0,
+              "down_bloat_ms": 0.0,
+              "up_bloat_ms": 0.0,
+              "expected_grade": "A+"
+            },
+            "measured": {
+              "down_mbps": 9.99,
+              "up_mbps": 2.02,
+              "down_mb": 7.6,
+              "up_mb": 1.5,
+              "server_received_up_mb": 1.6,
+              "ping_ms": 40.2,
+              "jitter_ms": 3.1,
+              "down_latency_ms": 40.2,
+              "up_latency_ms": 40.2,
+              "down_bloat_ms": 0.0,
+              "up_bloat_ms": 0.0,
+              "p95_bloat_ms": 0.1,
+              "tail_spike": false,
+              "blip_score": "A+",
+              "down_streams": 4,
+              "up_streams": 2,
+              "down_loss_pct": null,
+              "up_loss_pct": null,
+              "saturation": {
+                "confident": true,
+                "down_pct_of_plan": null,
+                "down_steady_secs": 4.4,
+                "up_pct_of_plan": null,
+                "up_steady_secs": 4.8,
+                "warnings": []
+              }
+            },
+            "errors": {
+              "down_pct": -0.1,
+              "up_pct": 1.0,
+              "ping_ms": 0.2
+            },
+            "pass": true
+          },
+          {
+            "profile": "regional-50m-75ms",
+            "description": "High-RTT regional link (50/50 Mbps, 75 ms RTT) \u2014 stresses Stage-0 scaling & RTT upload overhead",
+            "expected": {
+              "down_mbps": 50.0,
+              "up_mbps": 50.0,
+              "idle_rtt_ms": 75.0,
+              "down_bloat_ms": 0.0,
+              "up_bloat_ms": 0.0,
+              "expected_grade": "A+"
+            },
+            "measured": {
+              "down_mbps": 49.96,
+              "up_mbps": 50.24,
+              "down_mb": 37.7,
+              "up_mb": 36.5,
+              "server_received_up_mb": 36.54,
+              "ping_ms": 76.2,
+              "jitter_ms": 6.8,
+              "down_latency_ms": 75.2,
+              "up_latency_ms": 75.2,
+              "down_bloat_ms": 0.0,
+              "up_bloat_ms": 0.0,
+              "p95_bloat_ms": 0.0,
+              "tail_spike": false,
+              "blip_score": "A+",
+              "down_streams": 4,
+              "up_streams": 4,
+              "down_loss_pct": null,
+              "up_loss_pct": null,
+              "saturation": {
+                "confident": true,
+                "down_pct_of_plan": null,
+                "down_steady_secs": 4.4,
+                "up_pct_of_plan": null,
+                "up_steady_secs": 4.5,
+                "warnings": []
+              }
+            },
+            "errors": {
+              "down_pct": -0.08,
+              "up_pct": 0.48,
+              "ping_ms": 1.2
+            },
+            "pass": true
+          },
+          {
+            "profile": "fiber-100m-20ms",
+            "description": "Symmetric fiber (100/100 Mbps, 20 ms RTT) \u2014 stresses 4->6 stream steady-state accuracy",
+            "expected": {
+              "down_mbps": 100.0,
+              "up_mbps": 100.0,
+              "idle_rtt_ms": 20.0,
+              "down_bloat_ms": 0.0,
+              "up_bloat_ms": 0.0,
+              "expected_grade": "A+"
+            },
+            "measured": {
+              "down_mbps": 99.55,
+              "up_mbps": 100.45,
+              "down_mb": 75.4,
+              "up_mb": 75.4,
+              "server_received_up_mb": 79.15,
+              "ping_ms": 20.7,
+              "jitter_ms": 2.8,
+              "down_latency_ms": 20.2,
+              "up_latency_ms": 20.2,
+              "down_bloat_ms": 0.0,
+              "up_bloat_ms": 0.0,
+              "p95_bloat_ms": 0.0,
+              "tail_spike": false,
+              "blip_score": "A+",
+              "down_streams": 6,
+              "up_streams": 6,
+              "down_loss_pct": null,
+              "up_loss_pct": null,
+              "saturation": {
+                "confident": true,
+                "down_pct_of_plan": null,
+                "down_steady_secs": 4.4,
+                "up_pct_of_plan": null,
+                "up_steady_secs": 4.5,
+                "warnings": []
+              }
+            },
+            "errors": {
+              "down_pct": -0.45,
+              "up_pct": 0.45,
+              "ping_ms": 0.7
+            },
+            "pass": true
+          },
+          {
+            "profile": "bloat-steady-d",
+            "description": "Steady Grade-D bufferbloat (50/25 Mbps, 20 ms idle -> +250 ms loaded)",
+            "expected": {
+              "down_mbps": 50.0,
+              "up_mbps": 25.0,
+              "idle_rtt_ms": 20.0,
+              "down_bloat_ms": 250.0,
+              "up_bloat_ms": 250.0,
+              "expected_grade": "D"
+            },
+            "measured": {
+              "down_mbps": 49.96,
+              "up_mbps": 25.16,
+              "down_mb": 37.7,
+              "up_mb": 18.9,
+              "server_received_up_mb": 19.65,
+              "ping_ms": 20.7,
+              "jitter_ms": 1.9,
+              "down_latency_ms": 270.2,
+              "up_latency_ms": 270.2,
+              "down_bloat_ms": 249.5,
+              "up_bloat_ms": 249.5,
+              "p95_bloat_ms": 249.5,
+              "tail_spike": false,
+              "blip_score": "D",
+              "down_streams": 4,
+              "up_streams": 4,
+              "down_loss_pct": null,
+              "up_loss_pct": null,
+              "saturation": {
+                "confident": true,
+                "down_pct_of_plan": null,
+                "down_steady_secs": 4.4,
+                "up_pct_of_plan": null,
+                "up_steady_secs": 4.5,
+                "warnings": []
+              }
+            },
+            "errors": {
+              "down_pct": -0.08,
+              "up_pct": 0.64,
+              "ping_ms": 0.7
+            },
+            "pass": true
+          },
+          {
+            "profile": "bloat-spiky",
+            "description": "Alternating +320 ms lag spikes (60% duty cycle) \u2014 exposes sequential length-biased under-sampling",
+            "expected": {
+              "down_mbps": 50.0,
+              "up_mbps": 50.0,
+              "idle_rtt_ms": 20.0,
+              "down_bloat_ms": 320.0,
+              "up_bloat_ms": 320.0,
+              "expected_grade": "D"
+            },
+            "measured": {
+              "down_mbps": 49.96,
+              "up_mbps": 50.13,
+              "down_mb": 50.2,
+              "up_mb": 50.2,
+              "server_received_up_mb": 51.52,
+              "ping_ms": 20.7,
+              "jitter_ms": 2.0,
+              "down_latency_ms": 340.2,
+              "up_latency_ms": 340.2,
+              "down_bloat_ms": 319.5,
+              "up_bloat_ms": 319.5,
+              "p95_bloat_ms": 319.5,
+              "tail_spike": false,
+              "blip_score": "D",
+              "down_streams": 4,
+              "up_streams": 4,
+              "down_loss_pct": null,
+              "up_loss_pct": null,
+              "saturation": {
+                "confident": true,
+                "down_pct_of_plan": null,
+                "down_steady_secs": 6.4,
+                "up_pct_of_plan": null,
+                "up_steady_secs": 6.5,
+                "warnings": []
+              }
+            },
+            "errors": {
+              "down_pct": -0.08,
+              "up_pct": 0.26,
+              "ping_ms": 0.7
+            },
+            "pass": true
+          },
+          {
+            "profile": "idle-spike-resilience",
+            "description": "Transient idle Wi-Fi hiccups (+180 ms on 2 idle probes) + steady +110 ms loaded bloat",
+            "expected": {
+              "down_mbps": 50.0,
+              "up_mbps": 50.0,
+              "idle_rtt_ms": 25.0,
+              "down_bloat_ms": 110.0,
+              "up_bloat_ms": 110.0,
+              "expected_grade": "C"
+            },
+            "measured": {
+              "down_mbps": 49.97,
+              "up_mbps": 50.01,
+              "down_mb": 37.7,
+              "up_mb": 37.5,
+              "server_received_up_mb": 38.72,
+              "ping_ms": 26.2,
+              "jitter_ms": 26.1,
+              "down_latency_ms": 135.2,
+              "up_latency_ms": 135.2,
+              "down_bloat_ms": 109.0,
+              "up_bloat_ms": 109.0,
+              "p95_bloat_ms": 109.0,
+              "tail_spike": false,
+              "blip_score": "C",
+              "down_streams": 4,
+              "up_streams": 4,
+              "down_loss_pct": null,
+              "up_loss_pct": null,
+              "saturation": {
+                "confident": true,
+                "down_pct_of_plan": null,
+                "down_steady_secs": 4.4,
+                "up_pct_of_plan": null,
+                "up_steady_secs": 4.5,
+                "warnings": []
+              }
+            },
+            "errors": {
+              "down_pct": -0.06,
+              "up_pct": 0.02,
+              "ping_ms": 1.2
+            },
+            "pass": true
+          }
+        ]
+      },
+      "stage2": {
+        "kernel": "7.0.0-1024-azure",
+        "passed": 5,
+        "total": 5,
+        "all_passed": true,
+        "profiles": [
+          {
+            "profile": "kernel-50m-20ms-fqcodel",
+            "description": "50/25 Mbps, 20 ms RTT, fq_codel SQM \u2014 clean router baseline vs iperf3",
+            "kernel_config": {
+              "down_mbps": 50.0,
+              "up_mbps": 25.0,
+              "rtt_ms": 20.0,
+              "loss_pct": 0.0,
+              "qdisc": "fq_codel",
+              "iperf_streams": 4,
+              "server_backend": "blip --serve"
+            },
+            "ground_truth": {
+              "iperf3_down_mbps": 47.58,
+              "iperf3_up_mbps": 23.33,
+              "irtt": {
+                "rtt_median_ms": 20.06,
+                "packet_loss_pct": 0.0
+              }
+            },
+            "librespeed_cli": null,
+            "blip": {
+              "version": "0.12.0",
+              "methodology_version": "M3",
+              "down_mbps": 47.79,
+              "up_mbps": 23.67,
+              "down_mb": 47.6,
+              "up_mb": 23.7,
+              "down_streams": 4,
+              "up_streams": 4,
+              "down_elapsed_s": 8.01,
+              "up_elapsed_s": 8.01,
+              "ping_ms": 20.1,
+              "jitter_ms": 0.0,
+              "packet_loss_pct": 0.0,
+              "loss_source": "icmp",
+              "down_bloat_ms": 0.1,
+              "up_bloat_ms": 0.4,
+              "p95_bloat_ms": 0.9,
+              "blip_score": "A+"
+            },
+            "pass": true
+          },
+          {
+            "profile": "kernel-100m-40ms-fqcodel",
+            "description": "100/100 Mbps, 40 ms RTT, fq_codel SQM \u2014 higher-BDP fiber saturation vs iperf3",
+            "kernel_config": {
+              "down_mbps": 100.0,
+              "up_mbps": 100.0,
+              "rtt_ms": 40.0,
+              "loss_pct": 0.0,
+              "qdisc": "fq_codel",
+              "iperf_streams": 4,
+              "server_backend": "blip --serve"
+            },
+            "ground_truth": {
+              "iperf3_down_mbps": 93.45,
+              "iperf3_up_mbps": 95.42,
+              "irtt": {
+                "rtt_median_ms": 40.05,
+                "packet_loss_pct": 0.0
+              }
+            },
+            "librespeed_cli": null,
+            "blip": {
+              "version": "0.12.0",
+              "methodology_version": "M3",
+              "down_mbps": 92.7,
+              "up_mbps": 94.66,
+              "down_mb": 89.1,
+              "up_mb": 89.8,
+              "down_streams": 4,
+              "up_streams": 4,
+              "down_elapsed_s": 8.01,
+              "up_elapsed_s": 8.01,
+              "ping_ms": 40.1,
+              "jitter_ms": 0.0,
+              "packet_loss_pct": 0.0,
+              "loss_source": "icmp",
+              "down_bloat_ms": 0.1,
+              "up_bloat_ms": 0.3,
+              "p95_bloat_ms": 0.6,
+              "blip_score": "A+"
+            },
+            "pass": true
+          },
+          {
+            "profile": "kernel-2500m-20ms-fqcodel",
+            "description": "2.5/2.5 Gbps, 20 ms RTT, fq_codel SQM \u2014 multi-gigabit zero-inflation validation vs iperf3 -P 16",
+            "kernel_config": {
+              "down_mbps": 2500.0,
+              "up_mbps": 2500.0,
+              "rtt_ms": 20.0,
+              "loss_pct": 0.0,
+              "qdisc": "fq_codel",
+              "iperf_streams": 16,
+              "server_backend": "blip --serve"
+            },
+            "ground_truth": {
+              "iperf3_down_mbps": 2391.56,
+              "iperf3_up_mbps": 2392.62,
+              "irtt": {
+                "rtt_median_ms": 20.08,
+                "packet_loss_pct": 0.0
+              }
+            },
+            "librespeed_cli": null,
+            "blip": {
+              "version": "0.12.0",
+              "methodology_version": "M3",
+              "down_mbps": 2391.05,
+              "up_mbps": 2393.24,
+              "down_mb": 2348.7,
+              "up_mb": 2351.8,
+              "down_streams": 12,
+              "up_streams": 12,
+              "down_elapsed_s": 8.01,
+              "up_elapsed_s": 8.01,
+              "ping_ms": 20.1,
+              "jitter_ms": 0.0,
+              "packet_loss_pct": 0.0,
+              "loss_source": "icmp",
+              "down_bloat_ms": 0.1,
+              "up_bloat_ms": 0.1,
+              "p95_bloat_ms": 0.2,
+              "blip_score": "A+"
+            },
+            "pass": true
+          },
+          {
+            "profile": "kernel-50m-20ms-bloated-fifo",
+            "description": "50/25 Mbps, 20 ms RTT, deep kernel FIFO queue \u2014 real TCP bufferbloat",
+            "kernel_config": {
+              "down_mbps": 50.0,
+              "up_mbps": 25.0,
+              "rtt_ms": 20.0,
+              "loss_pct": 0.0,
+              "qdisc": "bfifo",
+              "iperf_streams": 4,
+              "server_backend": "blip --serve"
+            },
+            "ground_truth": {
+              "iperf3_down_mbps": 47.84,
+              "iperf3_up_mbps": 23.59,
+              "irtt": {
+                "rtt_median_ms": 20.07,
+                "packet_loss_pct": 0.0
+              }
+            },
+            "librespeed_cli": null,
+            "blip": {
+              "version": "0.12.0",
+              "methodology_version": "M3",
+              "down_mbps": 47.49,
+              "up_mbps": 23.87,
+              "down_mb": 47.7,
+              "up_mb": 23.9,
+              "down_streams": 4,
+              "up_streams": 4,
+              "down_elapsed_s": 8.01,
+              "up_elapsed_s": 8.01,
+              "ping_ms": 20.1,
+              "jitter_ms": 0.0,
+              "packet_loss_pct": 0.0,
+              "loss_source": "icmp",
+              "down_bloat_ms": 216.5,
+              "up_bloat_ms": 11.1,
+              "p95_bloat_ms": 245.4,
+              "blip_score": "D"
+            },
+            "pass": true
+          },
+          {
+            "profile": "kernel-50m-20ms-loss4pct",
+            "description": "50/25 Mbps, 20 ms RTT, 4% real kernel netem packet loss \u2014 validates wire loss detection",
+            "kernel_config": {
+              "down_mbps": 50.0,
+              "up_mbps": 25.0,
+              "rtt_ms": 20.0,
+              "loss_pct": 4.0,
+              "qdisc": "fq_codel",
+              "iperf_streams": 4,
+              "server_backend": "blip --serve"
+            },
+            "ground_truth": {
+              "iperf3_down_mbps": 19.53,
+              "iperf3_up_mbps": 13.63,
+              "irtt": {
+                "rtt_median_ms": 20.07,
+                "packet_loss_pct": 0.0
+              }
+            },
+            "librespeed_cli": null,
+            "blip": {
+              "version": "0.12.0",
+              "methodology_version": "M3",
+              "down_mbps": 20.56,
+              "up_mbps": 14.04,
+              "down_mb": 32.0,
+              "up_mb": 21.1,
+              "down_streams": 4,
+              "up_streams": 4,
+              "down_elapsed_s": 12.01,
+              "up_elapsed_s": 12.01,
+              "ping_ms": 20.1,
+              "jitter_ms": 0.0,
+              "packet_loss_pct": 4.0,
+              "loss_source": "icmp",
+              "down_bloat_ms": 0.0,
+              "up_bloat_ms": 0.0,
+              "p95_bloat_ms": 1.0,
+              "blip_score": "A+"
+            },
+            "pass": true
+          }
+        ]
+      },
+      "stage3": [
+        {
+          "tool": "blip",
+          "samples": 2,
+          "streams": "16\u2193/16\u2191",
+          "down_mbps": 17519.94,
+          "down_delta": "+86.8%",
+          "down_spread_pct": 1.2,
+          "up_mbps": 3567.99,
+          "up_delta": "-53.4%",
+          "up_spread_pct": 32.9,
+          "down_mb": 10000.1,
+          "up_mb": 3166.6,
+          "down_elapsed_s": 5.06,
+          "up_elapsed_s": 8.01,
+          "down_steady_secs": 3.46,
+          "up_steady_secs": 4.41,
+          "ping_ms": 35.75,
+          "jitter_ms": 148.4,
+          "packet_loss_pct": 0.0,
+          "down_latency_ms": 39.45,
+          "up_latency_ms": 42.35,
+          "down_bloat_ms": 3.7,
+          "up_bloat_ms": 6.6,
+          "blip_score": "A",
+          "elapsed_s": 18.33,
+          "cpu_pct": 97.85,
+          "peak_rss_mb": 12.05,
+          "server": "speed.cloudflare.com (Anycast)"
+        },
+        {
+          "tool": "speedtest",
+          "samples": 2,
+          "streams": null,
+          "down_mbps": 9378.52,
+          "down_delta": "ref",
+          "down_spread_pct": 0.2,
+          "up_mbps": 7652.07,
+          "up_delta": "ref",
+          "up_spread_pct": 8.4,
+          "down_mb": 9774.95,
+          "up_mb": 9550.75,
+          "down_elapsed_s": 8.41,
+          "up_elapsed_s": 10.4,
+          "down_steady_secs": null,
+          "up_steady_secs": null,
+          "ping_ms": 9.49,
+          "jitter_ms": 0.14,
+          "packet_loss_pct": 0.0,
+          "down_latency_ms": 13.0,
+          "up_latency_ms": 9.8,
+          "down_bloat_ms": null,
+          "up_bloat_ms": null,
+          "blip_score": null,
+          "elapsed_s": 20.51,
+          "cpu_pct": 81.95,
+          "peak_rss_mb": 12.95,
+          "server": "Ookla Nearest Server"
+        },
+        {
+          "tool": "speedtest-go",
+          "samples": 2,
+          "streams": null,
+          "down_mbps": 2815.35,
+          "down_delta": "-70.0%",
+          "down_spread_pct": 19.6,
+          "up_mbps": 1851.59,
+          "up_delta": "-75.8%",
+          "up_spread_pct": 8.8,
+          "down_mb": null,
+          "up_mb": null,
+          "down_elapsed_s": null,
+          "up_elapsed_s": null,
+          "down_steady_secs": null,
+          "up_steady_secs": null,
+          "ping_ms": 12.96,
+          "jitter_ms": 0.1,
+          "packet_loss_pct": 0.0,
+          "down_latency_ms": null,
+          "up_latency_ms": null,
+          "down_bloat_ms": null,
+          "up_bloat_ms": null,
+          "blip_score": null,
+          "elapsed_s": 24.84,
+          "cpu_pct": 52.85,
+          "peak_rss_mb": 18.9,
+          "server": "Ookla Server (speedtest-go)"
+        },
+        {
+          "tool": "cfspeedtest",
+          "samples": 2,
+          "streams": null,
+          "down_mbps": 1498.19,
+          "down_delta": "-84.0%",
+          "down_spread_pct": 58.7,
+          "up_mbps": 456.02,
+          "up_delta": "-94.0%",
+          "up_spread_pct": 103.9,
+          "down_mb": null,
+          "up_mb": null,
+          "down_elapsed_s": null,
+          "up_elapsed_s": null,
+          "down_steady_secs": null,
+          "up_steady_secs": null,
+          "ping_ms": 40.66,
+          "jitter_ms": 122.16,
+          "packet_loss_pct": null,
+          "down_latency_ms": null,
+          "up_latency_ms": null,
+          "down_bloat_ms": null,
+          "up_bloat_ms": null,
+          "blip_score": null,
+          "elapsed_s": 17.56,
+          "cpu_pct": 5.3,
+          "peak_rss_mb": 44.4,
+          "server": "speed.cloudflare.com (Anycast)"
+        },
+        {
+          "tool": "cloudflare-speed-cli",
+          "samples": 2,
+          "streams": "6\u2193/6\u2191",
+          "down_mbps": 3774.39,
+          "down_delta": "-59.8%",
+          "down_spread_pct": 29.0,
+          "up_mbps": 1521.06,
+          "up_delta": "-80.1%",
+          "up_spread_pct": 34.0,
+          "down_mb": 3752.35,
+          "up_mb": 1506.8,
+          "down_elapsed_s": null,
+          "up_elapsed_s": null,
+          "down_steady_secs": null,
+          "up_steady_secs": null,
+          "ping_ms": 37.31,
+          "jitter_ms": 287.34,
+          "packet_loss_pct": 0.0,
+          "down_latency_ms": 37.5,
+          "up_latency_ms": 40.8,
+          "down_bloat_ms": null,
+          "up_bloat_ms": null,
+          "blip_score": null,
+          "elapsed_s": 27.35,
+          "cpu_pct": 36.9,
+          "peak_rss_mb": 13.85,
+          "server": "speed.cloudflare.com (Anycast)"
+        },
+        {
+          "tool": "ndt7-client",
+          "samples": 2,
+          "streams": null,
+          "down_mbps": 2489.51,
+          "down_delta": "-73.5%",
+          "down_spread_pct": 3.7,
+          "up_mbps": 1687.88,
+          "up_delta": "-77.9%",
+          "up_spread_pct": 10.9,
+          "down_mb": null,
+          "up_mb": null,
+          "down_elapsed_s": null,
+          "up_elapsed_s": null,
+          "down_steady_secs": null,
+          "up_steady_secs": null,
+          "ping_ms": 9.87,
+          "jitter_ms": null,
+          "packet_loss_pct": 0.0,
+          "down_latency_ms": null,
+          "up_latency_ms": null,
+          "down_bloat_ms": null,
+          "up_bloat_ms": null,
+          "blip_score": null,
+          "elapsed_s": 20.45,
+          "cpu_pct": 20.15,
+          "peak_rss_mb": 21.0,
+          "server": "M-Lab ndt7 Server"
+        },
+        {
+          "tool": "librespeed-cli",
+          "samples": 2,
+          "streams": null,
+          "down_mbps": 5265.43,
+          "down_delta": "-43.9%",
+          "down_spread_pct": 10.2,
+          "up_mbps": 1160.24,
+          "up_delta": "-84.8%",
+          "up_spread_pct": 2.1,
+          "down_mb": 10269.8,
+          "up_mb": 2262.8,
+          "down_elapsed_s": null,
+          "up_elapsed_s": null,
+          "down_steady_secs": null,
+          "up_steady_secs": null,
+          "ping_ms": 10.68,
+          "jitter_ms": 0.1,
+          "packet_loss_pct": null,
+          "down_latency_ms": null,
+          "up_latency_ms": null,
+          "down_bloat_ms": null,
+          "up_bloat_ms": null,
+          "blip_score": null,
+          "elapsed_s": 48.14,
+          "cpu_pct": 32.95,
+          "peak_rss_mb": 21.2,
           "server": "LibreSpeed Public Node"
         }
       ]
